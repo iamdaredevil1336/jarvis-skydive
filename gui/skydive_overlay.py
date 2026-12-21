@@ -280,6 +280,8 @@ class SkydiveFloatingBar(QWidget):
         self._mode = "off"
         self._effective_mode = "off"
         self._paused = False
+        self._screen_sharing = False
+        self._stream_target = ""
         self._drag_offset: QPoint | None = None
 
         outer = QVBoxLayout(self)
@@ -299,6 +301,10 @@ class SkydiveFloatingBar(QWidget):
         self._badge = QLabel("SKYDIVE · OFF")
         self._badge.setFont(px_font(11, QFont.Weight.Bold, spacing=1.0))
         row.addWidget(self._badge)
+
+        self._share_pill = QLabel("○ SCREEN PRIVATE")
+        self._share_pill.setFont(px_font(10, QFont.Weight.DemiBold, spacing=0.6))
+        row.addWidget(self._share_pill)
 
         self._caption = QLabel("Ctrl+Shift+Space · 2×Esc Panic")
         self._caption.setFont(px_font(11))
@@ -351,6 +357,8 @@ class SkydiveFloatingBar(QWidget):
         self._mode = str(state.get("mode") or "off").lower()
         self._effective_mode = str(state.get("effective_mode") or ("guide" if self._mode == "auto" else self._mode)).lower()
         self._paused = bool(state.get("paused", False))
+        self._screen_sharing = bool(state.get("screen_sharing", False)) and not self._paused and self._mode != "off"
+        self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
         self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
         self._apply_visual_state()
@@ -394,6 +402,17 @@ class SkydiveFloatingBar(QWidget):
 
         self._badge.setText(badge_txt)
         self._badge.setStyleSheet(f"color: {badge_col}; padding-right: 4px;")
+        if self._screen_sharing:
+            dest = self._stream_target or "MODEL"
+            self._share_pill.setText(f"● LIVE → {dest}")
+            self._share_pill.setStyleSheet(
+                f"color: {C.ACC2}; border: 1px solid {C.ACC2}; padding: 1px 6px;"
+            )
+        else:
+            self._share_pill.setText("○ SCREEN PRIVATE")
+            self._share_pill.setStyleSheet(
+                f"color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; padding: 1px 6px;"
+            )
         self._btn_pause.setText("RESUME" if self._paused else "PAUSE")
 
         for mode_name, btn, accent in (

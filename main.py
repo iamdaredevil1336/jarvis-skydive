@@ -1945,13 +1945,17 @@ class JarvisLive:
             fps = get_skydive_stream_fps()
             interval = 1.0 / max(0.2, fps)
             if not self._skydive.is_active():
+                self._skydive.set_stream_status(False)
                 self._skydive_streamer.reset()
                 err_streak = 0
                 await asyncio.sleep(0.5)
                 continue
-            if self._skydive.paused or self.session is None or self._engine_caps is not None:
+            if self._skydive.paused or self._skydive.stopped_locked or self.session is None or self._engine_caps is not None:
+                self._skydive.set_stream_status(False)
                 await asyncio.sleep(0.5)
                 continue
+            target_label = f"Gemini ({LIVE_MODEL.split('/')[-1]})"
+            self._skydive.set_stream_status(True, target_label)
             try:
                 jpeg, _rect, _mad, _changed = await asyncio.to_thread(
                     self._skydive_streamer.capture_if_changed
@@ -1960,6 +1964,7 @@ class JarvisLive:
                     await self._send_video_frame(jpeg)
                 err_streak = 0
             except asyncio.CancelledError:
+                self._skydive.set_stream_status(False)
                 raise
             except Exception as e:
                 err_streak += 1

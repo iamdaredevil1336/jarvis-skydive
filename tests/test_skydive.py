@@ -381,9 +381,12 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         bar = SkydiveFloatingBar()
         requested = []
         bar.mode_requested.connect(requested.append)
-        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": False, "caption": "Auto guide"})
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": False, "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Auto guide"})
         self.assertTrue(bar.isVisible())
         self.assertIn("AUTO→GUIDE", bar._badge.text())
+        self.assertIn("LIVE → Gemini Live", bar._share_pill.text())
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
+        self.assertIn("SCREEN PRIVATE", bar._share_pill.text())
         bar._btn_auto.click()
         bar._btn_act.click()
         self.assertEqual(requested, ["auto", "act"])

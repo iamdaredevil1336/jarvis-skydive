@@ -1,6 +1,6 @@
 # Mark LVIII Live Progress
 
-- **Current task ID & status:** `P1.8` (`in_progress`) — Add visible screen-sharing indicator (`screen_sharing`, `stream_target`) to `SkydiveController`, `SkydiveFloatingBar`, `MainWindow`, and `main.py`, then run full Phase 1 verification.
+- **Current task ID & status:** `P1` COMPLETE — Awaiting user review/approval before starting Phase 2 (`P2.1`).
 - **Done so far:**
   - `40ef62f` — `baseline: Mark LVII`
   - `3daf59d` — `AGENTS.md` note
@@ -11,8 +11,9 @@
   - `f59212f` — `[P1.4] enforce startup-OFF and user-only resume after emergency stop`
   - `93fe282` — `[P1.5] check mode/pause before focus_app and ignore Ctrl+Shift+Space in PTT`
   - `9ffb61f` — `[P1.6] add code-level risk check, password block, and confirm countdown`
-  - `P1.7` (committing) — `core/skydive_hooks.py` (`TakeoverMonitor`, `Win32LowLevelHook`, `SKYDIVE_INPUT_TAG` in `screenact.py`).
-- **Files being edited now:** `core/skydive.py`, `gui/skydive_overlay.py`, `gui/window.py`, `main.py`, `tests/test_skydive.py`
-- **Next exact step:** Wire live screen-sharing indicator + run full offline Phase 1 verification (`py_compile`, `test_skydive.py`, `code_checks`, `providers._tests`), tick `P1.8`, commit `[P1.8]`, and report Phase 1.
-- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `14/14 OK` (`1.131s`).
-- **Open problems & questions for user:** Awaiting approval to remove 14 fake episodes (`id 1..14`) from real `memory/jarvis_memory.db`.
+  - `b746a75` — `[P1.7] add tagged Win32 WH_KEYBOARD_LL/WH_MOUSE_LL takeover and double-Esc hooks`
+  - `P1.8` (committing) — live screen-sharing indicator + Phase 1 verification complete.
+- **Files being edited now:** None (Phase 1 finished cleanly).
+- **Next exact step:** Wait for user approval to begin `P2.1` (extending `LineParser` command grammar) and decision on deleting the 14 fake episodes (`id 1..14`) in `memory/jarvis_memory.db`.
+- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `14/14 OK` (`0.941s`); `py_compile` -> `102` files OK; `static_problems` -> `{}`; `Real DB episodes before=14 after=14`; `Win32LowLevelHook` install/stop on Windows -> `True`.
+- **Open problems & questions for user:** Approve removal of the 14 existing fake episodes (`id 1..14`) from `memory/jarvis_memory.db` and approve starting Phase 2 (`P2.1`).

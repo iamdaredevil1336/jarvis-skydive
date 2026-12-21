@@ -1345,10 +1345,16 @@ class MainWindow(QMainWindow):
             sd_item = (f"SKYDIVE · {sd_mode}", "PRI")
         else:
             sd_item = ("SKYDIVE · OFF", "TEXT_DIM")
+        if sd_state.get("screen_sharing") and not sd_state.get("paused") and sd_mode != "OFF":
+            dest = str(sd_state.get("stream_target") or "MODEL")
+            share_item = (f"SCREEN → {dest}", "ACC2")
+        else:
+            share_item = ("SCREEN · PRIVATE", "TEXT_DIM")
         self._status_strip.set_items([
             (f"ENGINE · {getattr(self, '_engine_label', 'GEMINI LIVE')}", "GREEN"),
             mic,
             sd_item,
+            share_item,
             (f"PROTOCOL · {APP_PROTOCOL}", "PRI"),
         ])
 

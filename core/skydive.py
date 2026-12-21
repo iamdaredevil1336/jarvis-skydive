@@ -269,6 +269,8 @@ class SkydiveState:
     effective_mode: str = "off"  # in auto mode tracks active sub-mode: guide | act | dry_run
     paused: bool = False
     stopped_locked: bool = False  # set by emergency_stop/Stop; cleared ONLY by direct user action
+    screen_sharing: bool = False
+    stream_target: str = ""
     pause_reason: str = ""
     caption: str = ""
     active_task: str = ""
@@ -321,6 +323,8 @@ class SkydiveController:
                 "effective_mode": self._state.effective_mode,
                 "paused": self._state.paused,
                 "stopped_locked": self._state.stopped_locked,
+                "screen_sharing": self._state.screen_sharing,
+                "stream_target": self._state.stream_target,
                 "pause_reason": self._state.pause_reason,
                 "caption": self._state.caption,
                 "active_task": self._state.active_task,
@@ -439,6 +443,8 @@ class SkydiveController:
                 self._ai_cursor = None
                 self._human_watch_until = 0.0
                 self._state.caption = ""
+                self._state.screen_sharing = False
+                self._state.stream_target = ""
             snap = self.snapshot()
         if persist and self._persist_fn is not None:
             try:
@@ -464,6 +470,20 @@ class SkydiveController:
                 else (preferred_mode if preferred_mode in ("auto", "guide", "act", "dry_run") else self._last_nonzero_mode)
             )
         return self.set_mode(target, by_user=by_user)
+
+    def set_stream_status(self, sharing: bool, target: str = "") -> None:
+        clean_target = str(target or "").strip()[:48] if sharing else ""
+        with self._lock:
+            changed = (
+                self._state.screen_sharing != bool(sharing)
+                or self._state.stream_target != clean_target
+            )
+            if not changed:
+                return
+            self._state.screen_sharing = bool(sharing)
+            self._state.stream_target = clean_target
+            snap = self.snapshot()
+        self._emit_state(snap)
 
     def set_caption(self, text: str, *, task: str | None = None) -> None:
         with self._lock:
@@ -507,6 +527,8 @@ class SkydiveController:
         with self._lock:
             self._state.stopped_locked = True
             self._state.paused = True
+            self._state.screen_sharing = False
+            self._state.stream_target = ""
             self._state.pause_reason = reason
             self._state.caption = "Emergency stop — user resume required"
             self._ai_acting = False

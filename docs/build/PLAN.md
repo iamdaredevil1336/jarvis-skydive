@@ -26,7 +26,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 - [x] **P1.7 — Tagged Win32 takeover & double-Esc hooks**
   - Add Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` listener (plus `OUR_TAG` `dwExtraInfo` tagging on injected `SendInput` events, inspired by FreeFall MIT) in `core/skydive_hooks.py` / `core/hotkey.py` with clean non-Windows fallback.
   - Ensure Drive pauses immediately on user mouse or keyboard input (even mid-action) without AI's own injected events triggering takeover or double-Esc.
-- [ ] **P1.8 — Live screen-sharing indicator + P1 verification**
+- [x] **P1.8 — Live screen-sharing indicator + P1 verification**
   - Add visible UI indicator on floating bar & main HUD showing live screen capture transmission status and active destination/recipient (`Gemini Live` / configured planner).
   - Run full offscreen test suite (fake input/hooks, zero real mouse/keyboard actuation) and report P1 results.
 
