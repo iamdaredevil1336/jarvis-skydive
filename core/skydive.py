@@ -1,0 +1,650 @@
+"""
+core/skydive.py — Windows-native Skydive / FreeFall runtime, safety guard & capture.
+
+Implements the non-UI half of real-time desktop assistance:
+  - SkydiveController: thread-safe mode state (off / guide / act / dry_run),
+    panic release of held modifier keys, and human-mouse-override detection.
+  - ScreenStreamer: change-gated mss capture scaled to <=1280x720 JPEG frames
+    plus normalized [0..1000] <-> Windows logical coordinate helpers.
+  - LineParser: incremental streaming line parser for action directives used
+    by prompt-only / BYOM fallback pipelines.
+
+MUST NOT import PyQt6.QtWidgets or QtGui (actions/ and core/ run on worker
+threads; all overlay rendering goes through signal-backed JarvisUI methods).
+"""
+
+from __future__ import annotations
+
+import ctypes
+import io
+import math
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import Callable
+
+import numpy as np
+from PIL import Image
+
+from memory.config_manager import (
+    SKYDIVE_MODES,
+    get_skydive_mode,
+    save_skydive_mode,
+)
+
+# Windows virtual-key codes released during emergency stop so an interrupted
+# shortcut never leaves Ctrl/Shift/Alt/Win stuck down.
+_MODIFIER_VKS = (0x10, 0x11, 0x12, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x5B, 0x5C)
+_KEYEVENTF_KEYUP = 0x0002
+
+
+class _POINT(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
+
+
+def get_cursor_pos() -> tuple[int, int] | None:
+    """Return current Windows cursor coordinates (logical pixels), or None."""
+    if sys.platform != "win32":
+        return None
+    try:
+        pt = _POINT()
+        if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
+            return int(pt.x), int(pt.y)
+    except Exception:
+        pass
+    return None
+
+
+def release_held_modifiers() -> None:
+    """Release any stuck Shift/Ctrl/Alt/Win keys on Windows."""
+    if sys.platform != "win32":
+        return
+    try:
+        user32 = ctypes.windll.user32
+        for vk in _MODIFIER_VKS:
+            # Only emit KEYUP if the key currently reports down.
+            if user32.GetAsyncKeyState(vk) & 0x8000:
+                user32.keybd_event(vk, 0, _KEYEVENTF_KEYUP, 0)
+    except Exception:
+        pass
+
+
+def primary_logical_rect() -> tuple[int, int, int, int]:
+    """Return (left, top, width, height) of the primary monitor in logical pixels."""
+    try:
+        from core.screenview import monitor_rect
+
+        r = monitor_rect(1)
+        return int(r["left"]), int(r["top"]), int(r["width"]), int(r["height"])
+    except Exception:
+        if sys.platform == "win32":
+            try:
+                user32 = ctypes.windll.user32
+                return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+            except Exception:
+                pass
+        return 0, 0, 1920, 1080
+
+
+def normalized_to_logical(
+    x: float,
+    y: float,
+    w: float = 0.0,
+    h: float = 0.0,
+    *,
+    rect: tuple[int, int, int, int] | None = None,
+    coord_space: str = "normalized",
+) -> tuple[int, int, int, int]:
+    """Convert [0..1000] normalized screen coords (or logical px) to desktop logical px."""
+    left, top, width, height = rect or primary_logical_rect()
+    if coord_space == "logical":
+        return int(round(x)), int(round(y)), max(0, int(round(w))), max(0, int(round(h)))
+    nx = max(0.0, min(1000.0, float(x))) / 1000.0
+    ny = max(0.0, min(1000.0, float(y))) / 1000.0
+    nw = max(0.0, min(1000.0, float(w))) / 1000.0
+    nh = max(0.0, min(1000.0, float(h))) / 1000.0
+    return (
+        int(round(left + nx * width)),
+        int(round(top + ny * height)),
+        max(0, int(round(nw * width))),
+        max(0, int(round(nh * height))),
+    )
+
+
+def logical_to_normalized(
+    x: float,
+    y: float,
+    w: float = 0.0,
+    h: float = 0.0,
+    *,
+    rect: tuple[int, int, int, int] | None = None,
+) -> tuple[int, int, int, int]:
+    """Convert logical desktop coordinates to [0..1000] normalized integers."""
+    left, top, width, height = rect or primary_logical_rect()
+    width = max(1, width)
+    height = max(1, height)
+    return (
+        int(round(((float(x) - left) / width) * 1000.0)),
+        int(round(((float(y) - top) / height) * 1000.0)),
+        max(0, int(round((float(w) / width) * 1000.0))),
+        max(0, int(round((float(h) / height) * 1000.0))),
+    )
+
+
+_MODE_ALIASES = {
+    "auto": "auto",
+    "smart": "auto",
+    "automode": "auto",
+    "on": "auto",
+    "start": "auto",
+    "enable": "auto",
+    "enabled": "auto",
+    "guidance": "guide",
+    "live": "act",
+    "control": "act",
+    "dry": "dry_run",
+    "dry-run": "dry_run",
+    "dryrun": "dry_run",
+    "preview": "dry_run",
+    "simulate": "dry_run",
+    "stop": "off",
+    "disable": "off",
+    "disabled": "off",
+}
+
+
+def normalize_skydive_mode(mode: str | None) -> str:
+    raw = str(mode or "off").strip().lower().replace(" ", "_")
+    raw = _MODE_ALIASES.get(raw, raw)
+    return raw if raw in SKYDIVE_MODES else "off"
+
+
+@dataclass
+class SkydiveState:
+    mode: str = "off"
+    effective_mode: str = "off"  # in auto mode tracks active sub-mode: guide | act | dry_run
+    paused: bool = False
+    pause_reason: str = ""
+    caption: str = ""
+    active_task: str = ""
+
+
+class SkydiveController:
+    """Thread-safe state machine and human-override safety guard for Skydive."""
+
+    def __init__(
+        self,
+        *,
+        initial_mode: str | None = None,
+        persist_fn: Callable[[str], None] | None = save_skydive_mode,
+    ):
+        mode = (initial_mode if initial_mode is not None else get_skydive_mode()).strip().lower()
+        if mode not in SKYDIVE_MODES:
+            mode = "off"
+        self._lock = threading.RLock()
+        eff = "guide" if mode == "auto" else mode
+        self._state = SkydiveState(mode=mode, effective_mode=eff)
+        self._persist_fn = persist_fn
+        self._last_nonzero_mode = mode if mode != "off" else "auto"
+
+        # AI cursor tracking for physical-mouse override detection.
+        self._ai_cursor: tuple[int, int] | None = None
+        self._ai_acting: bool = False
+        self._ai_guard_until: float = 0.0
+        self._human_watch_until: float = 0.0
+
+        # UI / session callbacks (set by JarvisLive).
+        self.on_state_change: Callable[[dict], None] | None = None
+        self.on_annotate: Callable[[dict], None] | None = None
+        self.on_clear_annotations: Callable[[], None] | None = None
+        self.on_panic: Callable[[str], None] | None = None
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "mode": self._state.mode,
+                "effective_mode": self._state.effective_mode,
+                "paused": self._state.paused,
+                "pause_reason": self._state.pause_reason,
+                "caption": self._state.caption,
+                "active_task": self._state.active_task,
+                "active": self._state.mode != "off",
+            }
+
+    @property
+    def mode(self) -> str:
+        with self._lock:
+            return self._state.mode
+
+    @property
+    def effective_mode(self) -> str:
+        with self._lock:
+            return self._state.effective_mode
+
+    @property
+    def paused(self) -> bool:
+        with self._lock:
+            return self._state.paused
+
+    def is_active(self) -> bool:
+        with self._lock:
+            return self._state.mode != "off"
+
+    def resolve_execution_mode(
+        self,
+        *,
+        intent: str = "",
+        risk: str = "normal",
+        confirm_required: bool = False,
+    ) -> tuple[str, bool]:
+        """Resolve (effective_mode, needs_confirm) for the current action.
+
+        In `auto` mode:
+          - Safest default is `guide` (Cyan highlights only).
+          - Explicit `intent='act'` executes via `act` (Green) unless high-risk.
+          - High-risk / destructive tasks (`risk in ('sensitive','destructive')` or
+            `confirm_required=True`) trigger a `dry_run` preview when `intent=='dry_run'`
+            or enforce confirmation gate in `act`.
+        """
+        with self._lock:
+            mode = self._state.mode
+        clean_intent = str(intent or "").strip().lower()
+        clean_risk = str(risk or "normal").strip().lower()
+
+        if mode in ("guide", "dry_run", "off"):
+            eff = mode
+            need_conf = False
+        elif mode == "act":
+            eff = "act"
+            need_conf = bool(confirm_required or clean_risk in ("sensitive", "destructive"))
+        else:  # mode == "auto"
+            if clean_intent in ("dry", "dry_run", "preview", "simulate"):
+                eff = "dry_run"
+                need_conf = False
+            elif clean_intent in ("act", "execute", "do", "click", "type", "automate"):
+                if clean_risk == "destructive" and not confirm_required:
+                    eff = "dry_run"
+                    need_conf = True
+                else:
+                    eff = "act"
+                    need_conf = bool(confirm_required or clean_risk in ("sensitive", "destructive"))
+            else:
+                # Safest default in auto mode: GUIDE (Cyan highlights, no cursor control).
+                eff = "guide"
+                need_conf = False
+
+        with self._lock:
+            if self._state.mode == "auto" and self._state.effective_mode != eff:
+                self._state.effective_mode = eff
+                snap = self.snapshot()
+            else:
+                snap = None
+        if snap is not None:
+            self._emit_state(snap)
+        return eff, need_conf
+
+    def can_act(self, *, intent: str = "") -> tuple[bool, str]:
+        with self._lock:
+            if self._state.mode == "off":
+                return False, "Skydive mode is off."
+            if self._state.mode == "guide":
+                return False, "Skydive is in GUIDE mode (visual annotations only)."
+            if self._state.mode == "dry_run":
+                return False, "Skydive is in DRY-RUN mode (actions simulated only)."
+            if self._state.mode == "auto" and str(intent or "").lower() not in ("act", "execute", "do", "click", "type", "automate"):
+                return False, "Skydive AUTO defaulted to GUIDE (pass intent='act' for hands-free actuation)."
+            if self._state.paused:
+                reason = self._state.pause_reason or "paused by user"
+                return False, f"Skydive actuation is paused ({reason})."
+            return True, ""
+
+    def set_mode(self, mode: str, *, persist: bool = True) -> str:
+        m = normalize_skydive_mode(mode)
+        with self._lock:
+            if m != "off":
+                self._last_nonzero_mode = m
+            self._state.mode = m
+            self._state.effective_mode = "guide" if m == "auto" else m
+            self._state.paused = False
+            self._state.pause_reason = ""
+            if m == "off":
+                self._ai_cursor = None
+                self._human_watch_until = 0.0
+                self._state.caption = ""
+            snap = self.snapshot()
+        if persist and self._persist_fn is not None:
+            try:
+                self._persist_fn(m)
+            except Exception:
+                pass
+        if m == "off" and self.on_clear_annotations is not None:
+            try:
+                self.on_clear_annotations()
+            except Exception:
+                pass
+        self._emit_state(snap)
+        return m
+
+    def toggle_active(self, preferred_mode: str | None = None) -> str:
+        with self._lock:
+            current = self._state.mode
+            target = (
+                "off"
+                if current != "off"
+                else (preferred_mode if preferred_mode in ("auto", "guide", "act", "dry_run") else self._last_nonzero_mode)
+            )
+        return self.set_mode(target)
+
+    def set_caption(self, text: str, *, task: str | None = None) -> None:
+        with self._lock:
+            self._state.caption = str(text or "")[:160]
+            if task is not None:
+                self._state.active_task = str(task or "")[:80]
+            snap = self.snapshot()
+        self._emit_state(snap)
+
+    def pause(self, reason: str = "human_override") -> dict:
+        with self._lock:
+            was_paused = self._state.paused
+            self._state.paused = True
+            self._state.pause_reason = str(reason or "paused")
+            self._state.caption = f"Paused: {self._state.pause_reason.replace('_', ' ')}"
+            self._human_watch_until = 0.0
+            snap = self.snapshot()
+        if not was_paused:
+            self._emit_state(snap)
+        return snap
+
+    def resume(self) -> dict:
+        with self._lock:
+            self._state.paused = False
+            self._state.pause_reason = ""
+            self._state.caption = f"Resumed {self._state.mode.upper()} mode"
+            snap = self.snapshot()
+        self._emit_state(snap)
+        return snap
+
+    def emergency_stop(self, reason: str = "double_esc") -> dict:
+        """Immediately halt AI input, release held modifiers, and clear annotations."""
+        release_held_modifiers()
+        with self._lock:
+            self._state.paused = True
+            self._state.pause_reason = reason
+            self._state.caption = "Emergency stop (Ctrl/Alt/Shift released)"
+            self._ai_acting = False
+            self._ai_cursor = None
+            self._human_watch_until = 0.0
+            snap = self.snapshot()
+        if self.on_clear_annotations is not None:
+            try:
+                self.on_clear_annotations()
+            except Exception:
+                pass
+        if self.on_panic is not None:
+            try:
+                self.on_panic(reason)
+            except Exception:
+                pass
+        self._emit_state(snap)
+        return snap
+
+    def begin_ai_action(self, settle_s: float = 0.5) -> None:
+        """Mark the start of an automated pointer/keyboard action."""
+        with self._lock:
+            self._ai_acting = True
+            self._ai_guard_until = time.monotonic() + max(0.1, float(settle_s))
+
+    def end_ai_action(self, cursor_pos: tuple[int, int] | None = None, watch_s: float = 6.0) -> None:
+        """Record final cursor position after AI moves the pointer and arm override watch."""
+        pos = cursor_pos if cursor_pos is not None else get_cursor_pos()
+        now = time.monotonic()
+        with self._lock:
+            self._ai_acting = False
+            self._ai_cursor = pos
+            self._ai_guard_until = now + 0.18
+            self._human_watch_until = now + max(1.0, float(watch_s))
+
+    def check_human_mouse_move(self, cur_x: int, cur_y: int, *, threshold_px: float = 28.0) -> bool:
+        """Return True and pause ACT mode if human physically moved the cursor away."""
+        now = time.monotonic()
+        should_pause = False
+        with self._lock:
+            if (
+                self._state.mode in ("act", "auto")
+                and self._state.effective_mode == "act"
+                and not self._state.paused
+                and not self._ai_acting
+                and self._ai_cursor is not None
+                and now >= self._ai_guard_until
+                and now <= self._human_watch_until
+            ):
+                dist = math.hypot(cur_x - self._ai_cursor[0], cur_y - self._ai_cursor[1])
+                if dist >= float(threshold_px):
+                    should_pause = True
+        if should_pause:
+            self.pause("mouse_override")
+            return True
+        return False
+
+    def emit_annotation(self, payload: dict) -> None:
+        if self.on_annotate is not None:
+            try:
+                self.on_annotate(payload)
+            except Exception:
+                pass
+
+    def _emit_state(self, snap: dict) -> None:
+        if self.on_state_change is not None:
+            try:
+                self.on_state_change(snap)
+            except Exception:
+                pass
+
+
+class ScreenStreamer:
+    """Change-gated desktop screen capture producing <=1280x720 JPEG bytes."""
+
+    def __init__(
+        self,
+        *,
+        max_width: int = 1280,
+        max_height: int = 720,
+        jpeg_quality: int = 68,
+        diff_threshold: float = 2.4,
+        heartbeat_s: float = 12.0,
+        monitor_index: int = 1,
+    ):
+        self.max_width = int(max_width)
+        self.max_height = int(max_height)
+        self.jpeg_quality = int(jpeg_quality)
+        self.diff_threshold = float(diff_threshold)
+        self.heartbeat_s = float(heartbeat_s)
+        self.monitor_index = int(monitor_index)
+        self._prev_thumb: np.ndarray | None = None
+        self._last_sent_ts: float = 0.0
+        self._tls = threading.local()
+
+    def reset(self) -> None:
+        self._prev_thumb = None
+        self._last_sent_ts = 0.0
+
+    def _get_sct(self):
+        import mss
+
+        sct = getattr(self._tls, "sct", None)
+        if sct is None:
+            sct = mss.mss()
+            self._tls.sct = sct
+        return sct
+
+    def _reset_sct(self) -> None:
+        sct = getattr(self._tls, "sct", None)
+        if sct is not None:
+            self._tls.sct = None
+            try:
+                sct.close()
+            except Exception:
+                pass
+
+    def close(self) -> None:
+        self._reset_sct()
+
+    def _encode_rgb_image(self, img: Image.Image) -> bytes:
+        scaled = img if img.mode == "RGB" else img.convert("RGB")
+        if scaled.width > self.max_width or scaled.height > self.max_height:
+            scaled = scaled.copy()
+            scaled.thumbnail((self.max_width, self.max_height), Image.Resampling.BILINEAR)
+        buf = io.BytesIO()
+        scaled.save(buf, format="JPEG", quality=self.jpeg_quality)
+        return buf.getvalue()
+
+    def evaluate_image(
+        self,
+        img: Image.Image,
+        *,
+        now: float | None = None,
+    ) -> tuple[bytes | None, float, bool]:
+        """Return (jpeg_bytes_or_none, mad_score, changed) for a PIL RGB image.
+
+        Exposed separately from mss so unit tests can verify diff gating and
+        encoding deterministically without touching the display server.
+        """
+        t = time.monotonic() if now is None else float(now)
+        thumb = np.asarray(img.convert("L").resize((160, 90), Image.Resampling.BILINEAR), dtype=np.int16)
+        if self._prev_thumb is None:
+            mad = 255.0
+            changed = True
+        else:
+            mad = float(np.mean(np.abs(thumb - self._prev_thumb)))
+            changed = mad >= self.diff_threshold
+
+        heartbeat_due = (t - self._last_sent_ts) >= self.heartbeat_s
+        if not changed and not heartbeat_due:
+            return None, mad, False
+
+        self._prev_thumb = thumb
+        self._last_sent_ts = t
+        return self._encode_rgb_image(img), mad, changed
+
+    def capture_if_changed(self) -> tuple[bytes | None, tuple[int, int, int, int], float, bool]:
+        """Capture the Windows screen via reusable mss and fast NumPy diff gating."""
+        rect = primary_logical_rect()
+        try:
+            sct = self._get_sct()
+            idx = self.monitor_index if 0 <= self.monitor_index < len(sct.monitors) else 1
+            mon = sct.monitors[idx]
+            shot = sct.grab(mon)
+        except Exception:
+            # Display lock / resolution change / stale GDI handle -> recreate mss once.
+            self._reset_sct()
+            sct = self._get_sct()
+            idx = self.monitor_index if 0 <= self.monitor_index < len(sct.monitors) else 1
+            mon = sct.monitors[idx]
+            shot = sct.grab(mon)
+
+        w, h = shot.size
+        step_x = max(1, w // 160)
+        step_y = max(1, h // 90)
+        arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(h, w, 4)
+        sub = arr[::step_y, ::step_x, :3]
+        # Integer luma approximation avoids allocating a full-frame PIL.Image on static frames.
+        thumb = ((sub[:, :, 2].astype(np.int16) * 77 + sub[:, :, 1].astype(np.int16) * 150 + sub[:, :, 0].astype(np.int16) * 29) >> 8)
+        if thumb.shape[0] > 90 or thumb.shape[1] > 160:
+            thumb = thumb[:90, :160]
+
+        now = time.monotonic()
+        if self._prev_thumb is None or self._prev_thumb.shape != thumb.shape:
+            mad = 255.0
+            changed = True
+        else:
+            mad = float(np.mean(np.abs(thumb - self._prev_thumb)))
+            changed = mad >= self.diff_threshold
+
+        heartbeat_due = (now - self._last_sent_ts) >= self.heartbeat_s
+        if not changed and not heartbeat_due:
+            return None, rect, mad, False
+
+        self._prev_thumb = thumb
+        self._last_sent_ts = now
+        img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+        return self._encode_rgb_image(img), rect, mad, changed
+
+
+_LINE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("click", re.compile(r"^CLICK\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(.*))?$", re.IGNORECASE)),
+    ("double_click", re.compile(r"^DOUBLE_CLICK\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(.*))?$", re.IGNORECASE)),
+    ("right_click", re.compile(r"^RIGHT_CLICK\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(.*))?$", re.IGNORECASE)),
+    ("highlight", re.compile(r"^HIGHLIGHT\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)(?:\s+(.*))?$", re.IGNORECASE)),
+    ("scroll", re.compile(r"^SCROLL\s+(up|down|left|right)(?:\s+(\d+))?$", re.IGNORECASE)),
+    ("press", re.compile(r"^PRESS\s+(.+)$", re.IGNORECASE)),
+    ("type", re.compile(r"^TYPE\s+(.+)$", re.IGNORECASE)),
+    ("clear", re.compile(r"^CLEAR(?:\s+ANNOTATIONS)?$", re.IGNORECASE)),
+]
+
+
+class LineParser:
+    """Streaming newline parser for FreeFall-style inline action directives."""
+
+    def __init__(self):
+        self._buf = ""
+
+    def feed(self, chunk: str) -> list[dict]:
+        if not chunk:
+            return []
+        self._buf += chunk
+        cmds: list[dict] = []
+        while "\n" in self._buf:
+            line, self._buf = self._buf.split("\n", 1)
+            parsed = self.parse_line(line)
+            if parsed is not None:
+                cmds.append(parsed)
+        return cmds
+
+    def flush(self) -> list[dict]:
+        if not self._buf.strip():
+            self._buf = ""
+            return []
+        parsed = self.parse_line(self._buf)
+        self._buf = ""
+        return [parsed] if parsed is not None else []
+
+    @staticmethod
+    def parse_line(raw: str) -> dict | None:
+        line = raw.strip()
+        if not line:
+            return None
+        for kind, rx in _LINE_PATTERNS:
+            m = rx.match(line)
+            if not m:
+                continue
+            if kind in ("click", "double_click", "right_click"):
+                return {
+                    "action": kind,
+                    "x": float(m.group(1)),
+                    "y": float(m.group(2)),
+                    "label": (m.group(3) or "").strip(),
+                }
+            if kind == "highlight":
+                return {
+                    "action": "highlight",
+                    "x": float(m.group(1)),
+                    "y": float(m.group(2)),
+                    "w": float(m.group(3)),
+                    "h": float(m.group(4)),
+                    "label": (m.group(5) or "").strip(),
+                }
+            if kind == "scroll":
+                return {
+                    "action": "scroll",
+                    "direction": m.group(1).lower(),
+                    "amount": int(m.group(2) or 3),
+                }
+            if kind == "press":
+                return {"action": "press", "keys": m.group(1).strip()}
+            if kind == "type":
+                return {"action": "type", "text": m.group(1)}
+            if kind == "clear":
+                return {"action": "clear_highlights"}
+        return None

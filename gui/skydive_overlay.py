@@ -1,0 +1,433 @@
+"""
+gui/skydive_overlay.py — Click-through Windows HUD annotation overlay & floating pill bar.
+
+Implements the visual Skydive / FreeFall layer on Windows:
+  - SkydiveAnnotationOverlay: full-screen transparent, click-through overlay
+    painting chamfered bounding boxes, pulsing rings, step badges, and labels.
+  - SkydiveFloatingBar: compact draggable top-center HUD pill bar showing live
+    mode (GUIDE / ACT / DRY-RUN / PAUSED), caption, quick mode switches, and
+    emergency stop.
+
+Both top-level tool windows apply Windows `WDA_EXCLUDEFROMCAPTURE` (0x11) on
+Win10 2004+ / Win11 so `mss` screen capture never feeds JARVIS's own overlay
+back into Gemini Live.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import sys
+import time
+import uuid
+
+from PyQt6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtWidgets import (
+    QApplication,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from core.skydive import primary_logical_rect
+from gui.style import chamfer, px_font, with_alpha
+from gui.theme import C, qcol
+
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+def apply_exclude_from_capture(widget: QWidget) -> bool:
+    """Exclude this window from Windows screen capture (WDA_EXCLUDEFROMCAPTURE)."""
+    if sys.platform != "win32":
+        return False
+    try:
+        hwnd = int(widget.winId())
+        if hwnd:
+            return bool(ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE))
+    except Exception:
+        pass
+    return False
+
+
+def _palette_for_color(name: str) -> QColor:
+    key = str(name or "cyan").strip().lower()
+    if key in ("green", "act"):
+        return QColor(C.GREEN)
+    if key in ("amber", "warn", "dry_run"):
+        return QColor(C.ACC2)
+    if key in ("red", "panic", "stop"):
+        return QColor(C.RED)
+    if key in ("orange", "acc"):
+        return QColor(C.ACC)
+    return QColor(C.PRI)
+
+
+class SkydiveAnnotationOverlay(QWidget):
+    """Transparent click-through overlay spanning the desktop for live highlights."""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._items: list[dict] = []
+        self._desktop_rect: tuple[int, int, int, int] = primary_logical_rect()
+        self._prev_dirty: QRect = QRect()
+        self._tick = QTimer(self)
+        self._tick.setInterval(140)
+        self._tick.timeout.connect(self._on_tick)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_exclude_from_capture(self)
+
+    def add_annotation(self, payload: dict) -> None:
+        """Add or replace a screen-space annotation and show the overlay."""
+        now = time.monotonic()
+        aid = str(payload.get("aid") or uuid.uuid4().hex[:8])
+        ttl = max(0.5, float(payload.get("ttl_s", 8.0)))
+        label = str(payload.get("label") or "").strip()
+        if len(label) > 64:
+            label = label[:61] + "..."
+        item = {
+            "aid": aid,
+            "kind": str(payload.get("kind") or "box").lower(),
+            "x": int(payload.get("x", 0)),
+            "y": int(payload.get("y", 0)),
+            "w": max(0, int(payload.get("w", 0))),
+            "h": max(0, int(payload.get("h", 0))),
+            "label": label,
+            "step": payload.get("step"),
+            "color": str(payload.get("color") or "cyan"),
+            "created": now,
+            "expires": now + ttl,
+        }
+        self._items = [it for it in self._items if it["aid"] != aid]
+        self._items.append(item)
+        self._sync_geometry()
+        if not self.isVisible():
+            self.show()
+            apply_exclude_from_capture(self)
+        if not self._tick.isActive():
+            self._tick.start()
+        self._update_dirty()
+
+    def clear_annotations(self) -> None:
+        self._items.clear()
+        self._prev_dirty = QRect()
+        self._tick.stop()
+        if self.isVisible():
+            self.hide()
+
+    def _dirty_rect(self) -> QRect:
+        """Tight widget-space rect covering all active boxes, rings, and badges."""
+        if not self._items:
+            return QRect()
+        dl, dt, dw, dh = self._desktop_rect
+        sx = float(max(1, self.width())) / float(max(1, int(dw)))
+        sy = float(max(1, self.height())) / float(max(1, int(dh)))
+        union = QRect()
+        for it in self._items:
+            lx = int((float(it["x"]) - dl) * sx)
+            ly = int((float(it["y"]) - dt) * sy)
+            w = max(48, int(float(it["w"]) * sx))
+            h = max(48, int(float(it["h"]) * sy))
+            # Generous padding for ring radius + callout badge pill.
+            r = QRect(lx - 60, ly - 56, w + 420, h + 112)
+            union = r if union.isNull() else union.united(r)
+        return union.intersected(self.rect())
+
+    def _update_dirty(self) -> None:
+        cur = self._dirty_rect()
+        region = cur if self._prev_dirty.isNull() else (self._prev_dirty if cur.isNull() else cur.united(self._prev_dirty))
+        self._prev_dirty = cur
+        if region.isValid() and not region.isEmpty():
+            self.update(region)
+        else:
+            self.update()
+
+    def annotation_count(self) -> int:
+        return len(self._items)
+
+    def _sync_geometry(self) -> None:
+        self._desktop_rect = primary_logical_rect()
+        app = QApplication.instance()
+        if app is None:
+            return
+        scr = app.primaryScreen()
+        if scr is not None:
+            geom = scr.virtualGeometry()
+            if geom.isValid() and geom.width() > 0 and geom.height() > 0:
+                self.setGeometry(geom)
+                return
+        self.setGeometry(0, 0, 1920, 1080)
+
+    def _on_tick(self) -> None:
+        now = time.monotonic()
+        self._items = [it for it in self._items if it["expires"] > now]
+        if not self._items:
+            self._prev_dirty = QRect()
+            self._tick.stop()
+            self.hide()
+            return
+        self._update_dirty()
+
+    def paintEvent(self, event):
+        if not self._items:
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        dl, dt, dw, dh = self._desktop_rect
+        dw = max(1, int(dw))
+        dh = max(1, int(dh))
+        sx = float(max(1, self.width())) / float(dw)
+        sy = float(max(1, self.height())) / float(dh)
+        now = time.monotonic()
+
+        for it in self._items:
+            col = _palette_for_color(it["color"])
+            kind = it["kind"]
+            lx = (float(it["x"]) - dl) * sx
+            ly = (float(it["y"]) - dt) * sy
+            w = float(it["w"]) * sx
+            h = float(it["h"]) * sy
+            pulse = 0.72 + 0.28 * abs((now * 2.4) % 2.0 - 1.0)
+            pen_col = with_alpha(col, 0.92 * pulse)
+
+            if kind in ("ring", "cursor") or (w <= 0 and h <= 0):
+                cx = lx + (w / 2.0 if w > 0 else 0.0)
+                cy = ly + (h / 2.0 if h > 0 else 0.0)
+                r_outer = 24.0 + 4.0 * pulse
+                p.setPen(QPen(pen_col, 2.5))
+                p.setBrush(with_alpha(col, 0.12))
+                p.drawEllipse(QPoint(int(cx), int(cy)), int(r_outer), int(r_outer))
+                p.setBrush(pen_col)
+                p.drawEllipse(QPoint(int(cx), int(cy)), 5, 5)
+                label_anchor_x = int(cx + r_outer + 8)
+                label_anchor_y = int(cy - 12)
+            else:
+                rect = QRectF(lx, ly, max(18, w), max(18, h))
+                poly = chamfer(rect, min(10.0, rect.width() * 0.15, rect.height() * 0.2))
+                p.setPen(QPen(pen_col, 2.5))
+                p.setBrush(with_alpha(col, 0.10))
+                p.drawPolygon(poly)
+
+                # Corner accent ticks
+                p.setPen(QPen(QColor(C.WHITE), 2.0))
+                tk = min(10.0, rect.width() * 0.25, rect.height() * 0.25)
+                p.drawLine(int(rect.left()), int(rect.top()), int(rect.left() + tk), int(rect.top()))
+                p.drawLine(int(rect.left()), int(rect.top()), int(rect.left()), int(rect.top() + tk))
+                p.drawLine(int(rect.right()), int(rect.bottom()), int(rect.right() - tk), int(rect.bottom()))
+                p.drawLine(int(rect.right()), int(rect.bottom()), int(rect.right()), int(rect.bottom() - tk))
+
+                label_anchor_x = int(rect.left())
+                label_anchor_y = int(rect.top() - 26 if rect.top() > 34 else rect.bottom() + 6)
+
+            badge_text = ""
+            if it.get("step") is not None:
+                badge_text += f"#{it['step']} "
+            badge_text += it["label"]
+            badge_text = badge_text.strip()
+            if badge_text:
+                f = px_font(12, QFont.Weight.DemiBold)
+                p.setFont(f)
+                fm = p.fontMetrics()
+                tw = fm.horizontalAdvance(badge_text) + 16
+                th = fm.height() + 8
+                bx = max(8, min(self.width() - tw - 8, label_anchor_x))
+                by = max(8, min(self.height() - th - 8, label_anchor_y))
+                pill = QRectF(bx, by, tw, th)
+                p.setPen(QPen(col, 1.5))
+                p.setBrush(qcol(C.PANEL, 232))
+                p.drawPolygon(chamfer(pill, 6.0))
+                p.setPen(QColor(C.WHITE))
+                p.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        p.end()
+
+
+class SkydiveFloatingBar(QWidget):
+    """Compact always-on-top Skydive HUD pill bar excluded from screen capture."""
+
+    mode_requested = pyqtSignal(str)
+    pause_toggled = pyqtSignal(bool)
+    stop_requested = pyqtSignal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+
+        self._mode = "off"
+        self._effective_mode = "off"
+        self._paused = False
+        self._drag_offset: QPoint | None = None
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(6, 6, 6, 6)
+
+        frame = QWidget(self)
+        frame.setObjectName("SkydiveBarFrame")
+        frame.setStyleSheet(
+            f"#SkydiveBarFrame {{ background: {C.PANEL}; border: 1px solid {C.BORDER_B}; }}"
+        )
+        outer.addWidget(frame)
+
+        row = QHBoxLayout(frame)
+        row.setContentsMargins(10, 6, 10, 6)
+        row.setSpacing(6)
+
+        self._badge = QLabel("SKYDIVE · OFF")
+        self._badge.setFont(px_font(11, QFont.Weight.Bold, spacing=1.0))
+        row.addWidget(self._badge)
+
+        self._caption = QLabel("Ctrl+Shift+Space · 2×Esc Panic")
+        self._caption.setFont(px_font(11))
+        self._caption.setStyleSheet(f"color: {C.TEXT_MED}; padding: 0 4px;")
+        self._caption.setMaximumWidth(260)
+        row.addWidget(self._caption)
+
+        self._btn_auto = self._mk_btn("AUTO", lambda: self.mode_requested.emit("auto"))
+        self._btn_guide = self._mk_btn("GUIDE", lambda: self.mode_requested.emit("guide"))
+        self._btn_act = self._mk_btn("ACT", lambda: self.mode_requested.emit("act"))
+        self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
+        self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
+        self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
+
+        for b in (self._btn_auto, self._btn_guide, self._btn_act, self._btn_dry, self._btn_pause, self._btn_stop):
+            row.addWidget(b)
+
+        self._apply_visual_state()
+
+    def _mk_btn(self, text: str, slot) -> QPushButton:
+        b = QPushButton(text)
+        b.setFixedHeight(24)
+        b.setFont(px_font(10, QFont.Weight.DemiBold, spacing=0.8))
+        b.setCursor(Qt.CursorShape.PointingHandCursor)
+        b.clicked.connect(slot)
+        return b
+
+    def _emit_pause_toggle(self) -> None:
+        self.pause_toggled.emit(not self._paused)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_exclude_from_capture(self)
+        self._position_top_center()
+
+    def _position_top_center(self) -> None:
+        app = QApplication.instance()
+        if app is None:
+            return
+        scr = app.primaryScreen()
+        if scr is None:
+            return
+        avail = scr.availableGeometry()
+        self.adjustSize()
+        x = avail.x() + max(0, (avail.width() - self.width()) // 2)
+        y = avail.y() + 10
+        self.move(x, y)
+
+    def set_state(self, state: dict) -> None:
+        self._mode = str(state.get("mode") or "off").lower()
+        self._effective_mode = str(state.get("effective_mode") or ("guide" if self._mode == "auto" else self._mode)).lower()
+        self._paused = bool(state.get("paused", False))
+        caption = str(state.get("caption") or "").strip()
+        self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
+        self._apply_visual_state()
+
+        if self._mode == "off":
+            if self.isVisible():
+                self.hide()
+        else:
+            self.adjustSize()
+            if not self.isVisible():
+                self.show()
+                apply_exclude_from_capture(self)
+
+    def _apply_visual_state(self) -> None:
+        eff = self._effective_mode if self._mode == "auto" else self._mode
+        if self._paused:
+            badge_col = C.RED
+            badge_txt = f"SKYDIVE · PAUSED ({self._mode.upper()})"
+        elif self._mode == "auto":
+            if eff == "act":
+                badge_col = C.GREEN
+                badge_txt = "SKYDIVE · AUTO→ACT"
+            elif eff == "dry_run":
+                badge_col = C.ACC2
+                badge_txt = "SKYDIVE · AUTO→DRY"
+            else:
+                badge_col = C.PRI
+                badge_txt = "SKYDIVE · AUTO→GUIDE"
+        elif self._mode == "act":
+            badge_col = C.GREEN
+            badge_txt = "SKYDIVE · ACT"
+        elif self._mode == "dry_run":
+            badge_col = C.ACC2
+            badge_txt = "SKYDIVE · DRY-RUN"
+        elif self._mode == "guide":
+            badge_col = C.PRI
+            badge_txt = "SKYDIVE · GUIDE"
+        else:
+            badge_col = C.TEXT_DIM
+            badge_txt = "SKYDIVE · OFF"
+
+        self._badge.setText(badge_txt)
+        self._badge.setStyleSheet(f"color: {badge_col}; padding-right: 4px;")
+        self._btn_pause.setText("RESUME" if self._paused else "PAUSE")
+
+        for mode_name, btn, accent in (
+            ("auto", self._btn_auto, C.WHITE),
+            ("guide", self._btn_guide, C.PRI),
+            ("act", self._btn_act, C.GREEN),
+            ("dry_run", self._btn_dry, C.ACC2),
+        ):
+            active = self._mode == mode_name
+            bg = C.PRI_GHO if active else C.PANEL2
+            fg = accent if active else C.TEXT_DIM
+            bd = accent if active else C.BORDER
+            btn.setStyleSheet(
+                f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {bd}; padding: 0 8px; }}"
+                f"QPushButton:hover {{ color: {C.WHITE}; border-color: {accent}; }}"
+            )
+
+        self._btn_pause.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.ACC2 if self._paused else C.TEXT_MED}; "
+            f"border: 1px solid {C.BORDER_B}; padding: 0 8px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
+        self._btn_stop.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.RED}; "
+            f"border: 1px solid {C.RED}; padding: 0 8px; }}"
+            f"QPushButton:hover {{ background: {C.RED}; color: {C.BG}; }}"
+        )
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_offset = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if self._drag_offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            event.accept()
+
+    def mouseReleaseEvent(self, event):
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)

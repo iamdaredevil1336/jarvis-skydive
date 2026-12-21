@@ -1,0 +1,413 @@
+"""Offscreen verification suite for Windows Skydive / FreeFall integration."""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from PIL import Image, ImageDraw
+from PyQt6.QtWidgets import QApplication
+
+from actions import skydive_control
+from core import screenact, screenview
+from core.hotkey import SkydiveWatcher
+from core.skydive import (
+    LineParser,
+    ScreenStreamer,
+    SkydiveController,
+    logical_to_normalized,
+    normalized_to_logical,
+)
+from gui.skydive_overlay import SkydiveAnnotationOverlay, SkydiveFloatingBar
+from memory import config_manager, memory_manager
+
+
+class SkydiveConfigTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_dir = config_manager.CONFIG_DIR
+        self._orig_file = config_manager.CONFIG_FILE
+        config_manager.CONFIG_DIR = Path(self._tmp.name)
+        config_manager.CONFIG_FILE = config_manager.CONFIG_DIR / "api_keys.json"
+        config_manager.CONFIG_FILE.write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        config_manager.CONFIG_DIR = self._orig_dir
+        config_manager.CONFIG_FILE = self._orig_file
+        self._tmp.cleanup()
+
+    def test_defaults_and_persistence(self):
+        self.assertEqual(config_manager.get_skydive_mode(), "off")
+        self.assertAlmostEqual(config_manager.get_skydive_stream_fps(), 1.0)
+        self.assertTrue(config_manager.get_skydive_barge_in())
+
+        config_manager.save_skydive_mode("guide")
+        self.assertEqual(config_manager.get_skydive_mode(), "guide")
+
+        config_manager.save_skydive_mode("invalid_value")
+        self.assertEqual(config_manager.get_skydive_mode(), "off")
+
+        config_manager.save_skydive_barge_in(False)
+        self.assertFalse(config_manager.get_skydive_barge_in())
+
+
+class MemoryDatabaseTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self._orig_mem = memory_manager.MEMORY_PATH
+        self._orig_db = memory_manager.DB_PATH
+        self._orig_mig = memory_manager._migrated_for
+        base = Path(self._tmp.name)
+        memory_manager.MEMORY_PATH = base / "long_term.json"
+        memory_manager.DB_PATH = base / "jarvis_memory.db"
+        memory_manager._migrated_for = None
+        memory_manager.MEMORY_PATH.write_text(
+            '{"identity":{"name":{"value":"Alex","updated":"2026-12-01"}},"preferences":{"editor":{"value":"VS Code","updated":"2026-12-01"}},"projects":{},"relationships":{},"wishes":{},"notes":{}}',
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = self._orig_mem
+        memory_manager.DB_PATH = self._orig_db
+        memory_manager._migrated_for = self._orig_mig
+        self._tmp.cleanup()
+
+    def test_sqlite_migration_fts_and_episodes(self):
+        mem = memory_manager.load_memory()
+        self.assertEqual(mem["identity"]["name"]["value"], "Alex")
+        self.assertTrue(memory_manager.DB_PATH.exists())
+
+        memory_manager.remember("browser", "Chrome", "preferences", importance=3, tags="web")
+        res = memory_manager.search_memory("Chrome")
+        self.assertIn("preferences/browser: Chrome", res)
+
+        memory_manager.record_task_episode(
+            "Open Windows Display Settings",
+            mode_used="guide",
+            app_name="SystemSettings.exe",
+            outcome_status="done",
+            steps=["highlight: Display"],
+        )
+        eps = memory_manager.recall_task_episodes("Display")
+        self.assertEqual(len(eps), 1)
+        self.assertEqual(eps[0]["mode_used"], "guide")
+
+        res_ep = memory_manager.search_memory("Display")
+        self.assertIn("Open Windows Display Settings", res_ep)
+
+        prompt_blk = memory_manager.format_memory_for_prompt(memory_manager.load_memory())
+        self.assertIn("Alex", prompt_blk)
+        self.assertIn("RECENT TASK WORKFLOWS", prompt_blk)
+
+        memory_manager.save_session_summary("Tested Skydive automode", language="English")
+        popped = memory_manager.pop_last_session()
+        self.assertIsNotNone(popped)
+        self.assertIn("automode", popped["summary"])
+
+        self.assertIn("Forgotten", memory_manager.forget("browser", "preferences"))
+        self.assertEqual([e["key"] for e in memory_manager.all_entries_for_ui()], ["editor", "name"])
+
+
+class SkydiveCoreTests(unittest.TestCase):
+    def test_controller_modes_and_panic(self):
+        events = []
+        cleared = []
+        panics = []
+        ctrl = SkydiveController(initial_mode="off", persist_fn=None)
+        ctrl.on_state_change = events.append
+        ctrl.on_clear_annotations = lambda: cleared.append(True)
+        ctrl.on_panic = panics.append
+
+        self.assertFalse(ctrl.is_active())
+        self.assertFalse(ctrl.can_act()[0])
+
+        self.assertEqual(ctrl.toggle_active(), "auto")
+        self.assertTrue(ctrl.is_active())
+        self.assertEqual(ctrl.effective_mode, "guide")
+        self.assertEqual(ctrl.resolve_execution_mode(), ("guide", False))
+        self.assertEqual(ctrl.resolve_execution_mode(intent="act"), ("act", False))
+        self.assertEqual(ctrl.resolve_execution_mode(intent="act", risk="destructive"), ("dry_run", True))
+        self.assertFalse(ctrl.can_act()[0])
+        self.assertTrue(ctrl.can_act(intent="act")[0])
+
+        ctrl.set_mode("dry-run")
+        self.assertEqual(ctrl.mode, "dry_run")
+        ctrl.set_mode("on")
+        self.assertEqual(ctrl.mode, "auto")
+        ctrl.set_mode("guidance")
+        self.assertEqual(ctrl.mode, "guide")
+        ctrl.set_mode("live")
+        self.assertEqual(ctrl.mode, "act")
+        ctrl.set_mode("stop")
+        self.assertEqual(ctrl.mode, "off")
+        ctrl.set_mode("act")
+        self.assertTrue(ctrl.can_act()[0])
+
+        ctrl.emergency_stop("double_esc")
+        self.assertTrue(ctrl.paused)
+        self.assertFalse(ctrl.can_act()[0])
+        self.assertEqual(len(cleared), 2)
+        self.assertEqual(panics, ["double_esc"])
+
+        ctrl.resume()
+        self.assertFalse(ctrl.paused)
+        self.assertTrue(ctrl.can_act()[0])
+
+        self.assertEqual(ctrl.toggle_active(), "off")
+        self.assertFalse(ctrl.is_active())
+
+    def test_mouse_override_guard(self):
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        ctrl.begin_ai_action(settle_s=0.05)
+        # While AI is acting, cursor movement does not pause.
+        self.assertFalse(ctrl.check_human_mouse_move(900, 900))
+        ctrl.end_ai_action(cursor_pos=(500, 500), watch_s=5.0)
+        # Wait past the 0.18s post-action settle window.
+        time.sleep(0.22)
+        # Small jitter stays allowed.
+        self.assertFalse(ctrl.check_human_mouse_move(510, 510, threshold_px=28.0))
+        # Large physical move pauses ACT mode.
+        self.assertTrue(ctrl.check_human_mouse_move(620, 500, threshold_px=28.0))
+        self.assertTrue(ctrl.paused)
+        self.assertEqual(ctrl.snapshot()["pause_reason"], "mouse_override")
+
+    def test_coord_round_trip(self):
+        rect = (100, 50, 2000, 1000)
+        lx, ly, lw, lh = normalized_to_logical(500, 250, 100, 200, rect=rect)
+        self.assertEqual((lx, ly, lw, lh), (1100, 300, 200, 200))
+        nx, ny, nw, nh = logical_to_normalized(lx, ly, lw, lh, rect=rect)
+        self.assertEqual((nx, ny, nw, nh), (500, 250, 100, 200))
+
+    def test_screen_streamer_diff_gating_and_resize(self):
+        streamer = ScreenStreamer(
+            max_width=1280, max_height=720, diff_threshold=2.0, heartbeat_s=10.0
+        )
+        img1 = Image.new("RGB", (2560, 1440), (15, 25, 40))
+        jpg1, _mad1, ch1 = streamer.evaluate_image(img1, now=1.0)
+        self.assertIsNotNone(jpg1)
+        self.assertTrue(ch1)
+
+        with Image.open(os.path.join(tempfile.gettempdir(), "check.jpg")) if False else mock.MagicMock():
+            pass
+        # Verify resized JPEG stays <= 1280x720
+        import io
+        decoded = Image.open(io.BytesIO(jpg1))
+        self.assertLessEqual(decoded.width, 1280)
+        self.assertLessEqual(decoded.height, 720)
+
+        # Identical frame within heartbeat is skipped
+        jpg2, mad2, ch2 = streamer.evaluate_image(img1, now=3.0)
+        self.assertIsNone(jpg2)
+        self.assertFalse(ch2)
+        self.assertAlmostEqual(mad2, 0.0, places=3)
+
+        # Significant change triggers frame
+        img_changed = img1.copy()
+        draw = ImageDraw.Draw(img_changed)
+        draw.rectangle((400, 200, 1800, 1000), fill=(240, 240, 240))
+        jpg3, mad3, ch3 = streamer.evaluate_image(img_changed, now=4.0)
+        self.assertIsNotNone(jpg3)
+        self.assertTrue(ch3)
+        self.assertGreater(mad3, 2.0)
+
+        # Heartbeat sends even static frame after heartbeat_s
+        jpg4, _mad4, ch4 = streamer.evaluate_image(img_changed, now=15.0)
+        self.assertIsNotNone(jpg4)
+        self.assertFalse(ch4)
+
+    def test_line_parser_streaming_chunks(self):
+        parser = LineParser()
+        cmds = parser.feed("HIGHLIGHT 100 200 80 40 Sign ")
+        self.assertEqual(cmds, [])
+        cmds += parser.feed("In\nCLICK 140 220 Submit\nPRESS ctrl+s\nTYPE hello ")
+        self.assertEqual(len(cmds), 3)
+        self.assertEqual(cmds[0], {"action": "highlight", "x": 100.0, "y": 200.0, "w": 80.0, "h": 40.0, "label": "Sign In"})
+        self.assertEqual(cmds[1], {"action": "click", "x": 140.0, "y": 220.0, "label": "Submit"})
+        self.assertEqual(cmds[2], {"action": "press", "keys": "ctrl+s"})
+        cmds += parser.feed("world\nCLEAR\n")
+        self.assertEqual(cmds[3], {"action": "type", "text": "hello world"})
+        self.assertEqual(cmds[4], {"action": "clear_highlights"})
+
+    def test_watcher_start_stop(self):
+        polled = []
+        watcher = SkydiveWatcher(
+            on_toggle=lambda: None,
+            on_panic=lambda _r: None,
+            on_mouse_poll=lambda x, y: polled.append((x, y)),
+            should_poll_mouse=lambda: False,
+        )
+        self.assertEqual(watcher.toggle_label, "Ctrl+Shift+Space")
+        scope = watcher.start()
+        self.assertIn(scope, ("global", "window"))
+        time.sleep(0.08)
+        watcher.stop()
+        self.assertEqual(polled, [])
+
+
+class SkydiveOverlayQtTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._app = QApplication.instance() or QApplication(sys.argv)
+
+    def test_annotation_overlay_and_bar(self):
+        overlay = SkydiveAnnotationOverlay()
+        overlay._desktop_rect = (0, 0, 1920, 1200)
+        overlay.resize(1463, 914)
+        overlay.add_annotation(
+            {"aid": "a1", "kind": "box", "x": 1600, "y": 1000, "w": 220, "h": 80, "label": "A" * 90, "step": 1, "color": "cyan", "ttl_s": 5.0}
+        )
+        overlay.add_annotation(
+            {"aid": "a2", "kind": "ring", "x": 450, "y": 300, "label": "Here", "color": "green", "ttl_s": 5.0}
+        )
+        self.assertEqual(overlay.annotation_count(), 2)
+        self.assertLessEqual(len(overlay._items[0]["label"]), 64)
+        self.assertFalse(overlay._dirty_rect().isEmpty())
+        pm = overlay.grab()
+        self.assertFalse(pm.isNull())
+        overlay.clear_annotations()
+        self.assertEqual(overlay.annotation_count(), 0)
+        overlay.close()
+
+        bar = SkydiveFloatingBar()
+        requested = []
+        bar.mode_requested.connect(requested.append)
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": False, "caption": "Auto guide"})
+        self.assertTrue(bar.isVisible())
+        self.assertIn("AUTO→GUIDE", bar._badge.text())
+        bar._btn_auto.click()
+        bar._btn_act.click()
+        self.assertEqual(requested, ["auto", "act"])
+        bar.set_state({"mode": "off", "paused": False, "caption": ""})
+        self.assertFalse(bar.isVisible())
+        bar.close()
+
+
+class SkydiveActionToolTests(unittest.TestCase):
+    def test_modes_and_guards(self):
+        ctrl = SkydiveController(initial_mode="off", persist_fn=None)
+        annots = []
+        ctrl.on_annotate = annots.append
+        skydive_control.bind_controller(ctrl)
+
+        # OFF refuses click
+        res_off = skydive_control.skydive_control({"action": "click", "x": 500, "y": 500})
+        self.assertIn("status=failed", res_off)
+
+        # GUIDE converts click into highlight without calling screenact.click
+        res_set_g = skydive_control.skydive_control({"action": "set_mode", "mode": "guide"})
+        self.assertIn("status=done", res_set_g)
+        self.assertIn("mode=guide", res_set_g)
+        with mock.patch.object(screenact, "click") as m_click:
+            res_guide = skydive_control.skydive_control(
+                {"action": "click", "x": 500, "y": 500, "label": "Open Menu", "step": 1}
+            )
+        self.assertIn("status=done", res_guide)
+        self.assertIn("guided_only=true", res_guide)
+        m_click.assert_not_called()
+        self.assertEqual(annots[-1]["color"], "cyan")
+
+        # DRY-RUN simulates in amber
+        skydive_control.skydive_control({"action": "set_mode", "mode": "dry_run"})
+        with mock.patch.object(screenact, "click") as m_click:
+            res_dry = skydive_control.skydive_control(
+                {"action": "click", "x": 300, "y": 400, "label": "Delete"}
+            )
+        self.assertIn("status=done", res_dry)
+        self.assertIn("simulated=true", res_dry)
+        m_click.assert_not_called()
+        self.assertEqual(annots[-1]["color"], "amber")
+
+        # AUTO mode defaults safely to GUIDE unless intent='act', and previews destructive in DRY-RUN
+        skydive_control.skydive_control({"action": "set_mode", "mode": "auto"})
+        with mock.patch.object(screenact, "click") as m_click:
+            res_auto_safe = skydive_control.skydive_control(
+                {"action": "click", "x": 400, "y": 400, "label": "Show Button", "step": 1}
+            )
+        self.assertIn("guided_only=true", res_auto_safe)
+        m_click.assert_not_called()
+
+        with mock.patch.object(screenact, "click") as m_click:
+            res_auto_risk = skydive_control.skydive_control(
+                {"action": "click", "x": 400, "y": 400, "intent": "act", "risk": "destructive", "label": "Erase"}
+            )
+        self.assertIn("simulated=true", res_auto_risk)
+        m_click.assert_not_called()
+
+        ok_auto = screenact.Act(ok=True, action="click", detail="clicked", origin="vision", point=(400, 400))
+        with mock.patch.object(screenact, "click", return_value=ok_auto) as m_click:
+            res_auto_act = skydive_control.skydive_control(
+                {"action": "click", "x": 400, "y": 400, "intent": "act", "label": "Open"}
+            )
+        self.assertIn("status=done", res_auto_act)
+        m_click.assert_called_once()
+
+        # ACT executes screenact.click cleanly, and blocks protected typing
+        skydive_control.skydive_control({"action": "set_mode", "mode": "act"})
+        ok_act = screenact.Act(ok=True, action="click", detail="clicked", origin="vision", point=(500, 500))
+        with mock.patch.object(screenact, "click", return_value=ok_act) as m_click:
+            res_act = skydive_control.skydive_control({"action": "click", "x": 500, "y": 500})
+        self.assertIn("status=done", res_act)
+        m_click.assert_called_once()
+
+        # Inspect returns normalized boxes cleanly
+        prot_el = screenview.Element(
+            eid=7, role="edit", name="Password", value="", left=100, top=100,
+            width=200, height=32, enabled=True, focused=False, scrollable=False,
+            depth=1, protected=True,
+        )
+        fake_view = screenview.View(
+            source="uia", degraded=False, app="app.exe", title="Login", elements=[prot_el],
+        )
+        with mock.patch.object(screenview, "look", return_value=fake_view):
+            res_insp = skydive_control.skydive_control({"action": "inspect"})
+            self.assertIn("status=done", res_insp)
+            self.assertIn("Password", res_insp)
+            res_prot = skydive_control.skydive_control({"action": "type", "eid": 7, "text": "secret"})
+        self.assertIn("status=failed", res_prot)
+        self.assertIn("protected=true", res_prot)
+
+        # Self-window fallback includes open_windows + hint
+        self_view = screenview.View(
+            source="self", degraded=True, app="python.exe", title="JARVIS",
+            elements=[], windows=[("Code.exe", "Editor")],
+        )
+        with mock.patch.object(screenview, "look", return_value=self_view):
+            res_self = skydive_control.skydive_control({"action": "inspect"})
+        self.assertIn("open_windows=", res_self)
+        self.assertIn("Code.exe", res_self)
+
+        # Paused ACT blocks execution
+        ctrl.pause("mouse_override")
+        with mock.patch.object(screenact, "click") as m_click:
+            res_paused = skydive_control.skydive_control({"action": "click", "x": 500, "y": 500})
+        self.assertIn("status=failed", res_paused)
+        self.assertIn("paused=true", res_paused)
+        m_click.assert_not_called()
+
+        # Drag records end_pt as AI cursor (does not trigger false mouse_override at end coords)
+        ctrl.resume()
+        ok_drag = screenact.Act(ok=True, action="drag", detail="dragged", origin="vision")
+        with mock.patch.object(screenact, "drag", return_value=ok_drag):
+            res_drag = skydive_control.skydive_control(
+                {"action": "drag", "x": 100, "y": 100, "end_x": 800, "end_y": 800}
+            )
+        self.assertIn("status=done", res_drag)
+        time.sleep(0.22)
+        ex, ey, _, _ = normalized_to_logical(800, 800)
+        self.assertFalse(ctrl.check_human_mouse_move(ex, ey))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
