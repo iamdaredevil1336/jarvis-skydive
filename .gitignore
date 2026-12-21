@@ -30,7 +30,7 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.so
-build/
+/build/
 dist/
 *.egg-info/
 .eggs/
