@@ -23,6 +23,7 @@ from actions import skydive_control
 from core import confirm, screenact, screenview
 from core.skydive_safety import assess_action, wrap_untrusted_screen_text
 from core.hotkey import _VK, SkydiveWatcher, chord_matches
+from core.skydive_hooks import TakeoverMonitor
 from core.skydive import (
     LineParser,
     ScreenStreamer,
@@ -293,6 +294,46 @@ class SkydiveCoreTests(unittest.TestCase):
         # Ctrl+Shift+Space down -> must NOT fire PushToTalk
         ctrl_shift_space = {_VK["ctrl"], _VK["shift"], _VK["space"]}
         self.assertFalse(chord_matches(lambda vk: vk in ctrl_shift_space))
+
+    def test_tagged_hooks_takeover_and_double_esc(self):
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        panics = []
+        takeovers = []
+        ctrl.on_panic = panics.append
+        mon = TakeoverMonitor(
+            on_panic=lambda r: (ctrl.emergency_stop(r), panics.append(r)),
+            on_takeover=lambda r: (ctrl.pause(r), takeovers.append(r)),
+            should_watch_takeover=lambda: ctrl.effective_mode == "act" and not ctrl.paused and not ctrl.stopped_locked,
+            double_esc_window_s=1.0,
+            mouse_move_threshold_px=10.0,
+        )
+
+        # Tagged AI keystrokes (including Esc) and tagged AI mouse events must NEVER trigger takeover/panic
+        self.assertIsNone(mon.handle_key_down(0x41, tagged=True, now=1.0))
+        self.assertIsNone(mon.handle_key_down(0x1B, tagged=True, now=1.1))
+        self.assertIsNone(mon.handle_key_down(0x1B, tagged=True, now=1.2))
+        self.assertIsNone(mon.handle_mouse_event("mouse_down", tagged=True, x=300, y=300))
+        self.assertFalse(ctrl.paused)
+        self.assertEqual(takeovers, [])
+
+        # Physical keyboard input in Drive pauses immediately, even mid-AI-action
+        ctrl.begin_ai_action(settle_s=2.0)
+        self.assertEqual(mon.handle_key_down(0x41, tagged=False, now=2.0), "takeover")
+        self.assertTrue(ctrl.paused)
+        self.assertEqual(takeovers, ["keyboard_override"])
+
+        # Resume, then physical mouse move pauses immediately
+        ctrl.user_resume()
+        self.assertIsNone(mon.handle_mouse_event("mouse_move", tagged=False, x=100, y=100))
+        self.assertEqual(mon.handle_mouse_event("mouse_move", tagged=False, x=130, y=100), "takeover")
+        self.assertTrue(ctrl.paused)
+
+        # Double Esc within 1.0s triggers emergency stop; >1.0s does not
+        ctrl.user_resume()
+        self.assertIsNone(mon.handle_key_down(0x1B, tagged=False, now=5.0))
+        self.assertIsNone(mon.handle_key_down(0x1B, tagged=False, now=6.2))  # >1.0s window
+        self.assertEqual(mon.handle_key_down(0x1B, tagged=False, now=6.7), "panic")  # within 0.5s
+        self.assertTrue(ctrl.stopped_locked)
 
 
 class SkydiveOverlayQtTests(unittest.TestCase):

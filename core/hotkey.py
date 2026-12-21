@@ -52,7 +52,7 @@ _QT_NAME = {"ctrl": "Ctrl", "shift": "Shift", "alt": "Alt", "esc": "Esc",
             "space": "Space", "f8": "F8", "f9": "F9", "f10": "F10",
             "capslock": "CapsLock", "insert": "Ins"}
 
-_DOUBLE_ESC_WINDOW_S = 0.85
+_DOUBLE_ESC_WINDOW_S = 1.0
 
 _POLL_HZ = 30.0
 # A key has to be down this long before we call it speech. It stops a stray
@@ -211,14 +211,19 @@ class SkydiveWatcher:
         on_toggle: Callable[[], None] | None = None,
         on_panic: Callable[[str], None] | None = None,
         on_mouse_poll: Callable[[int, int], None] | None = None,
+        on_takeover: Callable[[str], None] | None = None,
         should_poll_mouse: Callable[[], bool] | None = None,
         toggle_chord: tuple[str, ...] = ("ctrl", "shift", "space"),
+        enable_ll_hooks: bool = True,
     ):
         self._on_toggle = on_toggle
         self._on_panic = on_panic
         self._on_mouse_poll = on_mouse_poll
+        self._on_takeover = on_takeover
         self._should_poll_mouse = should_poll_mouse
         self._chord = tuple(toggle_chord)
+        self._enable_ll_hooks = bool(enable_ll_hooks)
+        self._ll_hook = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
         self._scope = "window"
@@ -235,6 +240,20 @@ class SkydiveWatcher:
         self.stop()
         self._stop.clear()
         if _OS == "Windows" and self._can_poll():
+            if self._enable_ll_hooks:
+                try:
+                    from core.skydive_hooks import TakeoverMonitor, Win32LowLevelHook
+
+                    mon = TakeoverMonitor(
+                        on_panic=self._on_panic,
+                        on_takeover=self._on_takeover,
+                        should_watch_takeover=self._should_poll_mouse,
+                    )
+                    hook = Win32LowLevelHook(mon)
+                    if hook.start():
+                        self._ll_hook = hook
+                except Exception:
+                    self._ll_hook = None
             self._scope = "global"
             self._thread = threading.Thread(
                 target=self._poll_loop, name="skydive-watcher", daemon=True
@@ -246,6 +265,12 @@ class SkydiveWatcher:
 
     def stop(self) -> None:
         self._stop.set()
+        h, self._ll_hook = self._ll_hook, None
+        if h is not None:
+            try:
+                h.stop()
+            except Exception:
+                pass
         t, self._thread = self._thread, None
         if t is not None and t.is_alive():
             t.join(timeout=1.0)
@@ -299,21 +324,22 @@ class SkydiveWatcher:
                 toggle_down_since = 0.0
                 toggle_fired = False
 
-            # 2) Double-Esc emergency stop (two distinct presses within window)
-            if esc_down and not esc_was_down:
-                if last_esc_press > 0.0 and (now - last_esc_press) <= _DOUBLE_ESC_WINDOW_S:
-                    last_esc_press = 0.0
-                    if self._on_panic is not None:
-                        try:
-                            self._on_panic("double_esc")
-                        except Exception:
-                            pass
-                else:
-                    last_esc_press = now
-            esc_was_down = esc_down
+            # 2) Fallback double-Esc emergency stop (when LL hook is inactive)
+            if self._ll_hook is None or not self._ll_hook.active:
+                if esc_down and not esc_was_down:
+                    if last_esc_press > 0.0 and (now - last_esc_press) <= _DOUBLE_ESC_WINDOW_S:
+                        last_esc_press = 0.0
+                        if self._on_panic is not None:
+                            try:
+                                self._on_panic("double_esc")
+                            except Exception:
+                                pass
+                    else:
+                        last_esc_press = now
+                esc_was_down = esc_down
 
-            # 3) Mouse movement override polling (only when actively watching)
-            if self._on_mouse_poll is not None:
+            # 3) Fallback mouse movement polling (when LL hook is inactive)
+            if (self._ll_hook is None or not self._ll_hook.active) and self._on_mouse_poll is not None:
                 want_mouse = True
                 if self._should_poll_mouse is not None:
                     try:

@@ -684,6 +684,7 @@ class JarvisLive:
             on_toggle=self._toggle_skydive_hotkey,
             on_panic=lambda reason: self._skydive.emergency_stop(reason),
             on_mouse_poll=self._skydive.check_human_mouse_move,
+            on_takeover=lambda reason: self._skydive.pause(reason),
             should_poll_mouse=lambda: self._skydive.effective_mode == "act" and not self._skydive.paused,
         )
         self._skydive_watcher.start()

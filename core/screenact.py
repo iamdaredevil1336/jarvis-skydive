@@ -817,7 +817,7 @@ def _type_windows(text: str) -> Optional[str]:
     def key(vk: int = 0, scan: int = 0, flags: int = 0) -> None:
         record = INPUT(type=INPUT_KEYBOARD)
         record.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0,
-                               dwExtraInfo=0)
+                               dwExtraInfo=0x4D4C5638)  # SKYDIVE_INPUT_TAG ('MLV8')
         records.append(record)
 
     for ch in text.replace("\r\n", "\n").replace("\r", "\n"):

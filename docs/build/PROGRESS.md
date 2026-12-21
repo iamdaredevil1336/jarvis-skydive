@@ -1,6 +1,6 @@
 # Mark LVIII Live Progress
 
-- **Current task ID & status:** `P1.7` (`in_progress`) — Tagged Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` human takeover & double-`Esc` hooks (`core/skydive_hooks.py`), `dwExtraInfo` tagging in `core/screenact.py`, and `SkydiveWatcher` integration.
+- **Current task ID & status:** `P1.8` (`in_progress`) — Add visible screen-sharing indicator (`screen_sharing`, `stream_target`) to `SkydiveController`, `SkydiveFloatingBar`, `MainWindow`, and `main.py`, then run full Phase 1 verification.
 - **Done so far:**
   - `40ef62f` — `baseline: Mark LVII`
   - `3daf59d` — `AGENTS.md` note
@@ -10,8 +10,9 @@
   - `6a60cdc` — `[P1.3] support multi-monitor virtual desktop and DPI scaling in overlay`
   - `f59212f` — `[P1.4] enforce startup-OFF and user-only resume after emergency stop`
   - `93fe282` — `[P1.5] check mode/pause before focus_app and ignore Ctrl+Shift+Space in PTT`
-  - `P1.6` (committing) — `core/skydive_safety.py`, password redaction/deny, `ConfirmBanner` countdown.
-- **Files being edited now:** `core/skydive_hooks.py`, `core/screenact.py`, `core/hotkey.py`, `main.py`, `tests/test_skydive.py`
-- **Next exact step:** Implement `TakeoverMonitor` + `Win32LowLevelHook` in `core/skydive_hooks.py`, tag `SendInput` in `core/screenact.py`, wire into `SkydiveWatcher`, run fake-input tests, and commit `[P1.7]`.
-- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `13/13 OK` (`0.949s`).
+  - `9ffb61f` — `[P1.6] add code-level risk check, password block, and confirm countdown`
+  - `P1.7` (committing) — `core/skydive_hooks.py` (`TakeoverMonitor`, `Win32LowLevelHook`, `SKYDIVE_INPUT_TAG` in `screenact.py`).
+- **Files being edited now:** `core/skydive.py`, `gui/skydive_overlay.py`, `gui/window.py`, `main.py`, `tests/test_skydive.py`
+- **Next exact step:** Wire live screen-sharing indicator + run full offline Phase 1 verification (`py_compile`, `test_skydive.py`, `code_checks`, `providers._tests`), tick `P1.8`, commit `[P1.8]`, and report Phase 1.
+- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `14/14 OK` (`1.131s`).
 - **Open problems & questions for user:** Awaiting approval to remove 14 fake episodes (`id 1..14`) from real `memory/jarvis_memory.db`.

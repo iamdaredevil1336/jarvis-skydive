@@ -23,7 +23,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 - [x] **P1.6 — Code-level risk check & confirmation gate**
   - Create `core/skydive_safety.py`: deterministic risk classifier run on every command (blocks `protected`/password fields, flags send/delete/pay/credentials/close-window/quit-app/destructive shell as `confirm_required` regardless of model claims, treats on-screen text strictly as untrusted data).
   - Enhance `gui/window.py` / `core/confirm.py` confirmation banner with visible countdown, exact action preview, Cancel & Confirm, and default-deny on timeout (model cannot confirm).
-- [ ] **P1.7 — Tagged Win32 takeover & double-Esc hooks**
+- [x] **P1.7 — Tagged Win32 takeover & double-Esc hooks**
   - Add Win32 `WH_KEYBOARD_LL` + `WH_MOUSE_LL` listener (plus `OUR_TAG` `dwExtraInfo` tagging on injected `SendInput` events, inspired by FreeFall MIT) in `core/skydive_hooks.py` / `core/hotkey.py` with clean non-Windows fallback.
   - Ensure Drive pauses immediately on user mouse or keyboard input (even mid-action) without AI's own injected events triggering takeover or double-Esc.
 - [ ] **P1.8 — Live screen-sharing indicator + P1 verification**
