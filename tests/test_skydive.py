@@ -295,6 +295,31 @@ class SkydiveOverlayQtTests(unittest.TestCase):
 
 
 class SkydiveActionToolTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self._orig_mem = memory_manager.MEMORY_PATH
+        self._orig_db = memory_manager.DB_PATH
+        self._orig_mig = memory_manager._migrated_for
+        self._orig_cfg_dir = config_manager.CONFIG_DIR
+        self._orig_cfg_file = config_manager.CONFIG_FILE
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = base / "long_term.json"
+        memory_manager.DB_PATH = base / "jarvis_memory.db"
+        memory_manager._migrated_for = None
+        config_manager.CONFIG_DIR = base
+        config_manager.CONFIG_FILE = base / "api_keys.json"
+        config_manager.CONFIG_FILE.write_text("{}", encoding="utf-8")
+
+    def tearDown(self):
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = self._orig_mem
+        memory_manager.DB_PATH = self._orig_db
+        memory_manager._migrated_for = self._orig_mig
+        config_manager.CONFIG_DIR = self._orig_cfg_dir
+        config_manager.CONFIG_FILE = self._orig_cfg_file
+        self._tmp.cleanup()
+
     def test_modes_and_guards(self):
         ctrl = SkydiveController(initial_mode="off", persist_fn=None)
         annots = []

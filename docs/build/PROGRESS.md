@@ -1,16 +1,12 @@
 # Mark LVIII Live Progress
 
-- **Current task ID & status:** `P1` planning — Section 1 & Section 2 setup complete; awaiting user approval of `docs/build/PLAN.md` before writing code.
+- **Current task ID & status:** `P1.2` (`in_progress`) — Fix `primary_logical_rect()` in `core/skydive.py` (remove broken `monitor_rect(1)` call) and add `monitors_logical()` / `virtual_logical_rect()` with multi-monitor + DPI support.
 - **Done so far:**
-  - Copied `Mark-LVII-main` to sibling folder `C:\Users\Siddh\.gemini\antigravity\scratch\Mark-LVIII`.
-  - Updated `.gitignore` (`config/api_keys.json`, `config/certs/`, `config/whatsapp_web/`, `memory/*.json`, `memory/*.db`, `memory/*.db-wal`, `memory/*.db-shm`).
-  - `40ef62f` — `baseline: Mark LVII` (113 files, verified zero secrets/personal data).
-  - Updated `AGENTS.md` with `PROGRESS.md` rule.
-  - Saved `docs/build/PROMPT.md`, `docs/build/DECISIONS.md`, `docs/build/FREEFALL_NOTES.md`, `docs/build/PLAN.md`, and `docs/build/PROGRESS.md`.
-  - Inspected all target files (`core/skydive.py`, `actions/skydive_control.py`, `gui/skydive_overlay.py`, `core/hotkey.py`, `core/screenact.py`, `core/screenview.py`, `core/confirm.py`, `tests/test_skydive.py`, `main.py`, `ui.py`, `gui/window.py`) and studied `walidboulanouar/freefall`.
-- **Files being edited now:** None (waiting for PLAN.md approval per Section 2).
-- **Next exact step:** After user approves `PLAN.md` (and decides on the 14 existing fake episodes in `memory/jarvis_memory.db`), begin **P1.1** (`tests/test_skydive.py` DB isolation verification + real DB cleanup if approved), updating `PROGRESS.md` before any code edit.
-- **Last test command & result:** Not run in `Mark-LVIII` yet (baseline imported from verified Mark LVII where `python3.14 tests\test_skydive.py` passed `10/10`).
-- **Open problems & questions for user:**
-  1. Approval to proceed with `docs/build/PLAN.md` starting at **P1.1**.
-  2. Approval to delete the 14 test episodes (`id 1..14`: `'Open Menu'`, `'Delete'`, `'Show Button'`, `'Erase'`, `'Open'`) found in real `memory/jarvis_memory.db` (created before test DB isolation).
+  - `40ef62f` — `baseline: Mark LVII`
+  - `3daf59d` — `AGENTS.md` note
+  - `b5ddc16` — `docs/build/` setup
+  - `P1.1` (ready to commit) — `tests/test_skydive.py` DB/config isolation verified (`before=14 after=14`).
+- **Files being edited now:** `core/skydive.py`, `tests/test_skydive.py`
+- **Next exact step:** Replace `primary_logical_rect()` in `core/skydive.py` using `screenview.monitors()`, `virtual_rect()`, `scale_factor()`, and Win32 `EnumDisplayMonitors`, then test multi-monitor + negative origin cases.
+- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `10/10 OK` (`0.831s`), real DB unchanged (`14 -> 14`).
+- **Open problems & questions for user:** Awaiting approval to remove 14 fake episodes (`id 1..14`) from real `memory/jarvis_memory.db`.

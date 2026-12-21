@@ -6,7 +6,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 
 ## Phase 1 (`P1`): Fixes and Safety
 
-- [ ] **P1.1 — DB isolation & episode audit**
+- [x] **P1.1 — DB isolation & episode audit**
   - Verify `tests/test_skydive.py` isolates `DB_PATH`, `MEMORY_PATH`, and `CONFIG_FILE` to temp dirs across all tests.
   - Report the 14 existing test episodes found in real `memory/jarvis_memory.db` to user and remove only if approved.
 - [ ] **P1.2 — Fix `primary_logical_rect()` and multi-monitor/DPI geometry**
