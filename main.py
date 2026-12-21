@@ -1378,17 +1378,17 @@ class JarvisLive:
             pass
 
     def _on_skydive_mode_change(self, mode: str) -> None:
-        actual = self._skydive.set_mode(mode)
+        actual = self._skydive.set_mode(mode, by_user=True)
         self.ui.write_log(f"SYS: Skydive mode → {actual.upper()}.")
 
     def _on_skydive_pause_toggle(self, want_pause: bool) -> None:
         if want_pause:
             self._skydive.pause("user_button")
         else:
-            self._skydive.resume()
+            self._skydive.resume(by_user=True)
 
     def _toggle_skydive_hotkey(self) -> None:
-        actual = self._skydive.toggle_active()
+        actual = self._skydive.toggle_active(by_user=True)
         self.ui.write_log(f"SYS: Skydive hotkey → {actual.upper()}.")
 
     def _sync_skydive_to_session(self, snap: dict) -> None:

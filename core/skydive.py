@@ -268,6 +268,7 @@ class SkydiveState:
     mode: str = "off"
     effective_mode: str = "off"  # in auto mode tracks active sub-mode: guide | act | dry_run
     paused: bool = False
+    stopped_locked: bool = False  # set by emergency_stop/Stop; cleared ONLY by direct user action
     pause_reason: str = ""
     caption: str = ""
     active_task: str = ""
@@ -282,9 +283,19 @@ class SkydiveController:
         initial_mode: str | None = None,
         persist_fn: Callable[[str], None] | None = save_skydive_mode,
     ):
-        mode = (initial_mode if initial_mode is not None else get_skydive_mode()).strip().lower()
-        if mode not in SKYDIVE_MODES:
+        # Safety startup-OFF rule: never start with Skydive active on restart.
+        if initial_mode is None:
             mode = "off"
+            if persist_fn is not None:
+                try:
+                    if get_skydive_mode() != "off":
+                        persist_fn("off")
+                except Exception:
+                    pass
+        else:
+            mode = str(initial_mode).strip().lower()
+            if mode not in SKYDIVE_MODES:
+                mode = "off"
         self._lock = threading.RLock()
         eff = "guide" if mode == "auto" else mode
         self._state = SkydiveState(mode=mode, effective_mode=eff)
@@ -309,11 +320,17 @@ class SkydiveController:
                 "mode": self._state.mode,
                 "effective_mode": self._state.effective_mode,
                 "paused": self._state.paused,
+                "stopped_locked": self._state.stopped_locked,
                 "pause_reason": self._state.pause_reason,
                 "caption": self._state.caption,
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
+
+    @property
+    def stopped_locked(self) -> bool:
+        with self._lock:
+            return self._state.stopped_locked
 
     @property
     def mode(self) -> str:
@@ -389,6 +406,8 @@ class SkydiveController:
 
     def can_act(self, *, intent: str = "") -> tuple[bool, str]:
         with self._lock:
+            if self._state.stopped_locked:
+                return False, "Skydive is emergency-stopped. Only direct user action can resume."
             if self._state.mode == "off":
                 return False, "Skydive mode is off."
             if self._state.mode == "guide":
@@ -402,9 +421,14 @@ class SkydiveController:
                 return False, f"Skydive actuation is paused ({reason})."
             return True, ""
 
-    def set_mode(self, mode: str, *, persist: bool = True) -> str:
+    def set_mode(self, mode: str, *, persist: bool = True, by_user: bool = False) -> str:
         m = normalize_skydive_mode(mode)
         with self._lock:
+            if self._state.stopped_locked and not by_user:
+                # Emergency stop lock: tool calls (including set_mode) cannot clear it.
+                return self._state.mode
+            if by_user:
+                self._state.stopped_locked = False
             if m != "off":
                 self._last_nonzero_mode = m
             self._state.mode = m
@@ -429,15 +453,17 @@ class SkydiveController:
         self._emit_state(snap)
         return m
 
-    def toggle_active(self, preferred_mode: str | None = None) -> str:
+    def toggle_active(self, preferred_mode: str | None = None, *, by_user: bool = False) -> str:
         with self._lock:
+            if self._state.stopped_locked and not by_user:
+                return self._state.mode
             current = self._state.mode
             target = (
                 "off"
                 if current != "off"
                 else (preferred_mode if preferred_mode in ("auto", "guide", "act", "dry_run") else self._last_nonzero_mode)
             )
-        return self.set_mode(target)
+        return self.set_mode(target, by_user=by_user)
 
     def set_caption(self, text: str, *, task: str | None = None) -> None:
         with self._lock:
@@ -459,8 +485,11 @@ class SkydiveController:
             self._emit_state(snap)
         return snap
 
-    def resume(self) -> dict:
+    def resume(self, *, by_user: bool = False) -> dict:
         with self._lock:
+            if self._state.stopped_locked and not by_user:
+                return self.snapshot()
+            self._state.stopped_locked = False
             self._state.paused = False
             self._state.pause_reason = ""
             self._state.caption = f"Resumed {self._state.mode.upper()} mode"
@@ -468,13 +497,18 @@ class SkydiveController:
         self._emit_state(snap)
         return snap
 
+    def user_resume(self) -> dict:
+        """Explicit user-triggered resume (clears emergency stop lockout)."""
+        return self.resume(by_user=True)
+
     def emergency_stop(self, reason: str = "double_esc") -> dict:
-        """Immediately halt AI input, release held modifiers, and clear annotations."""
+        """Immediately halt AI input, release held modifiers, lock against tool resume, and clear annotations."""
         release_held_modifiers()
         with self._lock:
+            self._state.stopped_locked = True
             self._state.paused = True
             self._state.pause_reason = reason
-            self._state.caption = "Emergency stop (Ctrl/Alt/Shift released)"
+            self._state.caption = "Emergency stop — user resume required"
             self._ai_acting = False
             self._ai_cursor = None
             self._human_watch_until = 0.0

@@ -14,7 +14,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
   - Add per-monitor + virtual-desktop coordinate tests.
 - [x] **P1.3 — Overlay multi-monitor & HiDPI scaling**
   - Update `gui/skydive_overlay.py` (`SkydiveAnnotationOverlay`) to handle negative secondary-monitor origins and per-screen `devicePixelRatio` / `QT_SCALE_FACTOR` accurately across multiple displays.
-- [ ] **P1.4 — Emergency stop lockout & startup-OFF rules**
+- [x] **P1.4 — Emergency stop lockout & startup-OFF rules**
   - Ensure `SkydiveController` always boots in `off` (startup-OFF rule; never auto-restore active Skydive across restarts).
   - After `emergency_stop` (`2×Esc` or `Stop`), lock `stopped_locked=True` so no tool call (including `set_mode` or `resume` from non-UI callers) can clear it — only explicit direct user action (`resume_by_user()` / UI button / user hotkey).
 - [ ] **P1.5 — Stop focusing app before mode/pause checks + Push-to-talk conflict fix**

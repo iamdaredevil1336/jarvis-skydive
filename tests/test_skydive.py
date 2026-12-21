@@ -160,15 +160,25 @@ class SkydiveCoreTests(unittest.TestCase):
 
         ctrl.emergency_stop("double_esc")
         self.assertTrue(ctrl.paused)
+        self.assertTrue(ctrl.stopped_locked)
         self.assertFalse(ctrl.can_act()[0])
         self.assertEqual(len(cleared), 2)
         self.assertEqual(panics, ["double_esc"])
 
+        # Tool / non-user calls must NOT clear emergency stop lockout
+        ctrl.set_mode("act")
+        self.assertTrue(ctrl.stopped_locked)
+        self.assertFalse(ctrl.can_act()[0])
         ctrl.resume()
+        self.assertTrue(ctrl.stopped_locked)
+
+        # Direct user resume clears lockout
+        ctrl.user_resume()
+        self.assertFalse(ctrl.stopped_locked)
         self.assertFalse(ctrl.paused)
         self.assertTrue(ctrl.can_act()[0])
 
-        self.assertEqual(ctrl.toggle_active(), "off")
+        self.assertEqual(ctrl.toggle_active(by_user=True), "off")
         self.assertFalse(ctrl.is_active())
 
     def test_mouse_override_guard(self):
@@ -439,6 +449,20 @@ class SkydiveActionToolTests(unittest.TestCase):
             res_self = skydive_control.skydive_control({"action": "inspect"})
         self.assertIn("open_windows=", res_self)
         self.assertIn("Code.exe", res_self)
+
+        # Tool set_mode must NOT clear emergency stop lockout
+        ctrl.emergency_stop("double_esc")
+        res_locked = skydive_control.skydive_control({"action": "set_mode", "mode": "act"})
+        self.assertIn("status=failed", res_locked)
+        self.assertIn("stopped_locked=true", res_locked)
+        self.assertTrue(ctrl.stopped_locked)
+        ctrl.set_mode("act", by_user=True)
+        self.assertFalse(ctrl.stopped_locked)
+
+        # Startup-OFF rule: fresh controller boots OFF even if config saved 'act'
+        config_manager.save_skydive_mode("act")
+        fresh_ctrl = SkydiveController()
+        self.assertEqual(fresh_ctrl.mode, "off")
 
         # Paused ACT blocks execution
         ctrl.pause("mouse_override")

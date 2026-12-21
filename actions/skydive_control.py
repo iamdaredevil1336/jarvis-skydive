@@ -341,7 +341,13 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
 
     if action == "set_mode":
         want = str(params.get("mode") or "auto").strip().lower()
-        actual = ctrl.set_mode(want)
+        if ctrl.stopped_locked:
+            return outcome.failed(
+                "skydive_control",
+                "Skydive was stopped by user/emergency stop. Only direct user action can resume.",
+                stopped_locked=True,
+            )
+        actual = ctrl.set_mode(want, by_user=False)
         if player is not None and hasattr(player, "set_skydive_state"):
             try:
                 player.set_skydive_state(ctrl.snapshot())
