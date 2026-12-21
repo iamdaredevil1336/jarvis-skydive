@@ -12,7 +12,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 - [x] **P1.2 — Fix `primary_logical_rect()` and multi-monitor/DPI geometry**
   - Fix `core/skydive.py:primary_logical_rect()` (stop calling broken `monitor_rect(1)`; use `screenview.monitors()` + `screenview.virtual_rect()` + DPI scaling cleanly, with Win32 `EnumDisplayMonitors` fallback).
   - Add per-monitor + virtual-desktop coordinate tests.
-- [ ] **P1.3 — Overlay multi-monitor & HiDPI scaling**
+- [x] **P1.3 — Overlay multi-monitor & HiDPI scaling**
   - Update `gui/skydive_overlay.py` (`SkydiveAnnotationOverlay`) to handle negative secondary-monitor origins and per-screen `devicePixelRatio` / `QT_SCALE_FACTOR` accurately across multiple displays.
 - [ ] **P1.4 — Emergency stop lockout & startup-OFF rules**
   - Ensure `SkydiveController` always boots in `off` (startup-OFF rule; never auto-restore active Skydive across restarts).

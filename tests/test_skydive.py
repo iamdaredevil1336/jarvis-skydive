@@ -283,14 +283,21 @@ class SkydiveOverlayQtTests(unittest.TestCase):
 
     def test_annotation_overlay_and_bar(self):
         overlay = SkydiveAnnotationOverlay()
-        overlay._desktop_rect = (0, 0, 1920, 1200)
-        overlay.resize(1463, 914)
-        overlay.add_annotation(
-            {"aid": "a1", "kind": "box", "x": 1600, "y": 1000, "w": 220, "h": 80, "label": "A" * 90, "step": 1, "color": "cyan", "ttl_s": 5.0}
-        )
-        overlay.add_annotation(
-            {"aid": "a2", "kind": "ring", "x": 450, "y": 300, "label": "Here", "color": "green", "ttl_s": 5.0}
-        )
+        overlay._desktop_rect = (-1920, 0, 3840, 1200)
+        overlay.resize(3072, 960)
+        # Test negative secondary-monitor origin + right-side primary monitor DPI scaling
+        wx, wy, ww, wh = overlay._to_widget_rect(-960, 300, 200, 100)
+        self.assertAlmostEqual(wx, 768.0, places=1)
+        self.assertAlmostEqual(wy, 240.0, places=1)
+        self.assertAlmostEqual(ww, 160.0, places=1)
+        self.assertAlmostEqual(wh, 80.0, places=1)
+        with mock.patch.object(overlay, "_sync_geometry"):
+            overlay.add_annotation(
+                {"aid": "a1", "kind": "box", "x": -960, "y": 300, "w": 220, "h": 80, "label": "A" * 90, "step": 1, "color": "cyan", "ttl_s": 5.0}
+            )
+            overlay.add_annotation(
+                {"aid": "a2", "kind": "ring", "x": 450, "y": 300, "label": "Here", "color": "green", "ttl_s": 5.0}
+            )
         self.assertEqual(overlay.annotation_count(), 2)
         self.assertLessEqual(len(overlay._items[0]["label"]), 64)
         self.assertFalse(overlay._dirty_rect().isEmpty())

@@ -31,7 +31,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from core.skydive import primary_logical_rect
+from core.skydive import virtual_logical_rect
 from gui.style import chamfer, px_font, with_alpha
 from gui.theme import C, qcol
 
@@ -80,7 +80,7 @@ class SkydiveAnnotationOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._items: list[dict] = []
-        self._desktop_rect: tuple[int, int, int, int] = primary_logical_rect()
+        self._desktop_rect: tuple[int, int, int, int] = virtual_logical_rect()
         self._prev_dirty: QRect = QRect()
         self._tick = QTimer(self)
         self._tick.setInterval(140)
@@ -128,19 +128,30 @@ class SkydiveAnnotationOverlay(QWidget):
         if self.isVisible():
             self.hide()
 
+    def _to_widget_rect(self, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
+        """Map desktop logical coords (including negative multi-monitor origins) into widget Qt space."""
+        dl, dt, dw, dh = self._desktop_rect
+        dw = max(1, int(dw))
+        dh = max(1, int(dh))
+        sx = float(max(1, self.width())) / float(dw)
+        sy = float(max(1, self.height())) / float(dh)
+        return (
+            (float(x) - dl) * sx,
+            (float(y) - dt) * sy,
+            float(w) * sx,
+            float(h) * sy,
+        )
+
     def _dirty_rect(self) -> QRect:
         """Tight widget-space rect covering all active boxes, rings, and badges."""
         if not self._items:
             return QRect()
-        dl, dt, dw, dh = self._desktop_rect
-        sx = float(max(1, self.width())) / float(max(1, int(dw)))
-        sy = float(max(1, self.height())) / float(max(1, int(dh)))
         union = QRect()
         for it in self._items:
-            lx = int((float(it["x"]) - dl) * sx)
-            ly = int((float(it["y"]) - dt) * sy)
-            w = max(48, int(float(it["w"]) * sx))
-            h = max(48, int(float(it["h"]) * sy))
+            fx, fy, fw, fh = self._to_widget_rect(it["x"], it["y"], it["w"], it["h"])
+            lx, ly = int(fx), int(fy)
+            w = max(48, int(fw))
+            h = max(48, int(fh))
             # Generous padding for ring radius + callout badge pill.
             r = QRect(lx - 60, ly - 56, w + 420, h + 112)
             union = r if union.isNull() else union.united(r)
@@ -159,7 +170,7 @@ class SkydiveAnnotationOverlay(QWidget):
         return len(self._items)
 
     def _sync_geometry(self) -> None:
-        self._desktop_rect = primary_logical_rect()
+        self._desktop_rect = virtual_logical_rect()
         app = QApplication.instance()
         if app is None:
             return
@@ -169,7 +180,8 @@ class SkydiveAnnotationOverlay(QWidget):
             if geom.isValid() and geom.width() > 0 and geom.height() > 0:
                 self.setGeometry(geom)
                 return
-        self.setGeometry(0, 0, 1920, 1080)
+        dl, dt, dw, dh = self._desktop_rect
+        self.setGeometry(dl, dt, max(1, dw), max(1, dh))
 
     def _on_tick(self) -> None:
         now = time.monotonic()
@@ -186,20 +198,12 @@ class SkydiveAnnotationOverlay(QWidget):
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        dl, dt, dw, dh = self._desktop_rect
-        dw = max(1, int(dw))
-        dh = max(1, int(dh))
-        sx = float(max(1, self.width())) / float(dw)
-        sy = float(max(1, self.height())) / float(dh)
         now = time.monotonic()
 
         for it in self._items:
             col = _palette_for_color(it["color"])
             kind = it["kind"]
-            lx = (float(it["x"]) - dl) * sx
-            ly = (float(it["y"]) - dt) * sy
-            w = float(it["w"]) * sx
-            h = float(it["h"]) * sy
+            lx, ly, w, h = self._to_widget_rect(it["x"], it["y"], it["w"], it["h"])
             pulse = 0.72 + 0.28 * abs((now * 2.4) % 2.0 - 1.0)
             pen_col = with_alpha(col, 0.92 * pulse)
 
