@@ -9,7 +9,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 - [x] **P1.1 — DB isolation & episode audit**
   - Verify `tests/test_skydive.py` isolates `DB_PATH`, `MEMORY_PATH`, and `CONFIG_FILE` to temp dirs across all tests.
   - Report the 14 existing test episodes found in real `memory/jarvis_memory.db` to user and remove only if approved.
-- [ ] **P1.2 — Fix `primary_logical_rect()` and multi-monitor/DPI geometry**
+- [x] **P1.2 — Fix `primary_logical_rect()` and multi-monitor/DPI geometry**
   - Fix `core/skydive.py:primary_logical_rect()` (stop calling broken `monitor_rect(1)`; use `screenview.monitors()` + `screenview.virtual_rect()` + DPI scaling cleanly, with Win32 `EnumDisplayMonitors` fallback).
   - Add per-monitor + virtual-desktop coordinate tests.
 - [ ] **P1.3 — Overlay multi-monitor & HiDPI scaling**

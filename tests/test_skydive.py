@@ -27,7 +27,10 @@ from core.skydive import (
     ScreenStreamer,
     SkydiveController,
     logical_to_normalized,
+    monitors_logical,
     normalized_to_logical,
+    primary_logical_rect,
+    virtual_logical_rect,
 )
 from gui.skydive_overlay import SkydiveAnnotationOverlay, SkydiveFloatingBar
 from memory import config_manager, memory_manager
@@ -189,6 +192,23 @@ class SkydiveCoreTests(unittest.TestCase):
         self.assertEqual((lx, ly, lw, lh), (1100, 300, 200, 200))
         nx, ny, nw, nh = logical_to_normalized(lx, ly, lw, lh, rect=rect)
         self.assertEqual((nx, ny, nw, nh), (500, 250, 100, 200))
+
+    def test_multimonitor_and_primary_logical_rect(self):
+        fake_mons = [
+            {"left": -1920, "top": 0, "width": 3840, "height": 1200},
+            {"left": 0, "top": 0, "width": 1920, "height": 1200},
+            {"left": -1920, "top": 0, "width": 1920, "height": 1080},
+        ]
+        with mock.patch.object(screenview, "monitors", return_value=fake_mons), \
+             mock.patch.object(screenview, "virtual_rect", return_value=fake_mons[0]), \
+             mock.patch.object(screenview, "scale_factor", return_value=0.8), \
+             mock.patch("core.skydive._win32_primary_physical_rect", return_value=fake_mons[1]):
+            pri = primary_logical_rect()
+            virt = virtual_logical_rect()
+            mons = monitors_logical()
+        self.assertEqual(pri, (0, 0, 1536, 960))
+        self.assertEqual(virt, (-1536, 0, 3072, 960))
+        self.assertEqual(mons, [(0, 0, 1536, 960), (-1536, 0, 1536, 864)])
 
     def test_screen_streamer_diff_gating_and_resize(self):
         streamer = ScreenStreamer(

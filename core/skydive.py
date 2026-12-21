@@ -71,21 +71,123 @@ def release_held_modifiers() -> None:
         pass
 
 
+def _scale_rect(r: dict, scale: float) -> tuple[int, int, int, int]:
+    s = float(scale) if scale and scale > 0 else 1.0
+    return (
+        int(round(float(r.get("left", 0)) * s)),
+        int(round(float(r.get("top", 0)) * s)),
+        max(0, int(round(float(r.get("width", 0)) * s))),
+        max(0, int(round(float(r.get("height", 0)) * s))),
+    )
+
+
+def _win32_primary_physical_rect() -> dict | None:
+    """Query Win32 EnumDisplayMonitors for the true MONITORINFOF_PRIMARY rect."""
+    if sys.platform != "win32":
+        return None
+    try:
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+
+        class _MINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("rcMonitor", wintypes.RECT),
+                ("rcWork", wintypes.RECT),
+                ("dwFlags", wintypes.DWORD),
+            ]
+
+        proc_type = ctypes.WINFUNCTYPE(
+            wintypes.BOOL,
+            wintypes.HMONITOR,
+            wintypes.HDC,
+            ctypes.POINTER(wintypes.RECT),
+            wintypes.LPARAM,
+        )
+        found: list[dict] = []
+
+        def _cb(hmon, _hdc, _rect, _lparam):
+            info = _MINFO()
+            info.cbSize = ctypes.sizeof(_MINFO)
+            if user32.GetMonitorInfoW(hmon, ctypes.byref(info)) and (info.dwFlags & 1):
+                rc = info.rcMonitor
+                found.append(
+                    {
+                        "left": int(rc.left),
+                        "top": int(rc.top),
+                        "width": int(rc.right - rc.left),
+                        "height": int(rc.bottom - rc.top),
+                    }
+                )
+                return False
+            return True
+
+        user32.EnumDisplayMonitors(None, None, proc_type(_cb), 0)
+        return found[0] if found else None
+    except Exception:
+        return None
+
+
+def monitors_logical() -> list[tuple[int, int, int, int]]:
+    """Return per-display (left, top, width, height) in logical mouse coordinates."""
+    try:
+        from core.screenview import monitors, scale_factor
+
+        scale = scale_factor()
+        mons = monitors()
+        screens = mons[1:] if len(mons) > 1 else mons
+        rects = [_scale_rect(m, scale) for m in screens if m.get("width", 0) > 0 and m.get("height", 0)]
+        if rects:
+            return rects
+    except Exception:
+        pass
+    return [primary_logical_rect()]
+
+
+def virtual_logical_rect() -> tuple[int, int, int, int]:
+    """Return the combined multi-monitor bounding rect in logical coordinates."""
+    try:
+        from core.screenview import scale_factor, virtual_rect
+
+        vr = virtual_rect()
+        if vr.get("width", 0) > 0 and vr.get("height", 0):
+            return _scale_rect(vr, scale_factor())
+    except Exception:
+        pass
+    return primary_logical_rect()
+
+
 def primary_logical_rect() -> tuple[int, int, int, int]:
     """Return (left, top, width, height) of the primary monitor in logical pixels."""
     try:
-        from core.screenview import monitor_rect
+        from core.screenview import monitor_rect, monitors, scale_factor
 
-        r = monitor_rect(1)
-        return int(r["left"]), int(r["top"]), int(r["width"]), int(r["height"])
+        scale = scale_factor()
+        win_pri = _win32_primary_physical_rect()
+        if win_pri is not None and win_pri.get("width", 0) > 0:
+            return _scale_rect(win_pri, scale)
+
+        mons = monitors()
+        screens = mons[1:] if len(mons) > 1 else mons
+        # Prefer the screen anchored at (0, 0), else first individual screen, else monitor_rect().
+        for m in screens:
+            if m.get("left", 0) == 0 and m.get("top", 0) == 0 and m.get("width", 0) > 0:
+                return _scale_rect(m, scale)
+        if screens and screens[0].get("width", 0) > 0:
+            return _scale_rect(screens[0], scale)
+        r = monitor_rect()
+        if r.get("width", 0) > 0:
+            return _scale_rect(r, scale)
     except Exception:
-        if sys.platform == "win32":
-            try:
-                user32 = ctypes.windll.user32
-                return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
-            except Exception:
-                pass
-        return 0, 0, 1920, 1080
+        pass
+    if sys.platform == "win32":
+        try:
+            user32 = ctypes.windll.user32
+            return 0, 0, int(user32.GetSystemMetrics(0)), int(user32.GetSystemMetrics(1))
+        except Exception:
+            pass
+    return 0, 0, 1920, 1080
 
 
 def normalized_to_logical(
