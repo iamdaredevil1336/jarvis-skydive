@@ -21,7 +21,7 @@ from PyQt6.QtWidgets import QApplication
 
 from actions import skydive_control
 from core import screenact, screenview
-from core.hotkey import SkydiveWatcher
+from core.hotkey import _VK, SkydiveWatcher, chord_matches
 from core.skydive import (
     LineParser,
     ScreenStreamer,
@@ -285,6 +285,14 @@ class SkydiveCoreTests(unittest.TestCase):
         watcher.stop()
         self.assertEqual(polled, [])
 
+    def test_ptt_ignores_ctrl_shift_space(self):
+        # Ctrl+Space down -> matches PushToTalk
+        ctrl_space = {_VK["ctrl"], _VK["space"]}
+        self.assertTrue(chord_matches(lambda vk: vk in ctrl_space))
+        # Ctrl+Shift+Space down -> must NOT fire PushToTalk
+        ctrl_shift_space = {_VK["ctrl"], _VK["shift"], _VK["space"]}
+        self.assertFalse(chord_matches(lambda vk: vk in ctrl_shift_space))
+
 
 class SkydiveOverlayQtTests(unittest.TestCase):
     @classmethod
@@ -464,13 +472,17 @@ class SkydiveActionToolTests(unittest.TestCase):
         fresh_ctrl = SkydiveController()
         self.assertEqual(fresh_ctrl.mode, "off")
 
-        # Paused ACT blocks execution
+        # Paused ACT blocks execution AND never focuses target app first
         ctrl.pause("mouse_override")
-        with mock.patch.object(screenact, "click") as m_click:
-            res_paused = skydive_control.skydive_control({"action": "click", "x": 500, "y": 500})
+        with mock.patch.object(screenact, "click") as m_click, \
+             mock.patch.object(screenact, "focus_app") as m_focus:
+            res_paused = skydive_control.skydive_control(
+                {"action": "click", "app_name": "Notepad", "target_text": "Save"}
+            )
         self.assertIn("status=failed", res_paused)
         self.assertIn("paused=true", res_paused)
         m_click.assert_not_called()
+        m_focus.assert_not_called()
 
         # Drag records end_pt as AI cursor (does not trigger false mouse_override at end coords)
         ctrl.resume()

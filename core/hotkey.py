@@ -70,6 +70,23 @@ def qt_sequence(chord=DEFAULT_CHORD) -> str:
     return "+".join(_QT_NAME.get(k, k.title()) for k in chord)
 
 
+_EXCLUDED_MODIFIER_NAMES = ("shift", "alt", "ctrl")
+
+
+def chord_matches(is_down: Callable[[int], bool], chord=DEFAULT_CHORD) -> bool:
+    """Return True iff every key in `chord` is down and extra modifiers aren't.
+
+    Prevents `Ctrl+Shift+Space` (Skydive toggle) from triggering PushToTalk
+    when `PushToTalk` is bound to `Ctrl+Space`.
+    """
+    if not all(is_down(_VK[k]) for k in chord):
+        return False
+    for mod in _EXCLUDED_MODIFIER_NAMES:
+        if mod not in chord and is_down(_VK[mod]):
+            return False
+    return True
+
+
 class PushToTalk:
     """Calls `on_change(held: bool)` whenever the chord is pressed or released.
 
@@ -157,7 +174,10 @@ class PushToTalk:
         while not self._stop.is_set():
             try:
                 # The high bit of the return value is "currently down".
-                down = all(user32.GetAsyncKeyState(c) & 0x8000 for c in codes)
+                down = chord_matches(
+                    lambda c: bool(user32.GetAsyncKeyState(c) & 0x8000),
+                    self._chord,
+                )
             except Exception:
                 break     # driver or session teardown — fall back to windowed
             now = time.monotonic()

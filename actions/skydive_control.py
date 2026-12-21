@@ -68,7 +68,7 @@ def _clear_overlay(ctrl: SkydiveController, player) -> None:
             pass
 
 
-def _resolve_target(params: dict) -> tuple[screenview.Element | None, screenact.Point | None, tuple[int, int, int, int] | None]:
+def _resolve_target(params: dict, *, allow_focus: bool = False) -> tuple[screenview.Element | None, screenact.Point | None, tuple[int, int, int, int] | None]:
     """Resolve an Element, Point, and logical bounding rect from params."""
     eid = params.get("eid")
     target_text = str(params.get("target_text") or "").strip()
@@ -76,7 +76,7 @@ def _resolve_target(params: dict) -> tuple[screenview.Element | None, screenact.
     want_app = str(params.get("app_name") or "").strip()
 
     if eid is not None or target_text:
-        if want_app:
+        if want_app and allow_focus:
             screenact.focus_app(want_app)
         view = screenview.look(budget_s=1.2, allow_ocr=True)
         el = None
@@ -365,9 +365,18 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
         return outcome.done("skydive_control", cleared=True)
 
     if action == "inspect":
+        if ctrl.stopped_locked or ctrl.mode == "off":
+            return outcome.failed(
+                "skydive_control",
+                "Skydive is inactive or emergency-stopped; inspect refused before changing focus.",
+                mode=ctrl.mode,
+                stopped_locked=ctrl.stopped_locked,
+            )
         want_app = str(params.get("app_name") or "").strip()
         if want_app:
-            screenact.focus_app(want_app)
+            can_focus, _why = ctrl.can_act(intent=str(params.get("intent") or "act"))
+            if can_focus:
+                screenact.focus_app(want_app)
         view = screenview.look(budget_s=1.2, allow_ocr=True)
         rect = primary_logical_rect()
         items = []
@@ -408,9 +417,22 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
             **extra,
         )
 
-    el, pt, box = _resolve_target(params)
+    if ctrl.stopped_locked:
+        return outcome.failed(
+            "skydive_control",
+            "Skydive is emergency-stopped. Only direct user action can resume.",
+            stopped_locked=True,
+        )
+
+    mode = ctrl.mode
+    if mode == "off":
+        return outcome.failed(
+            "skydive_control",
+            "Skydive mode is OFF. Call set_mode('auto'|'guide'|'act'|'dry_run') first.",
+        )
 
     if action == "highlight":
+        el, pt, box = _resolve_target(params, allow_focus=False)
         if box is None and pt is None:
             return outcome.failed("skydive_control", "highlight requires eid, target_text, or x/y.")
         bx, by, bw, bh = box if box is not None else (pt.x, pt.y, 0, 0)
@@ -429,13 +451,6 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
         ctrl.set_caption(payload["label"], task="highlight")
         return outcome.done("skydive_control", highlighted=payload["label"], x=bx, y=by, w=bw, h=bh)
 
-    mode = ctrl.mode
-    if mode == "off":
-        return outcome.failed(
-            "skydive_control",
-            "Skydive mode is OFF. Call set_mode('auto'|'guide'|'act'|'dry_run') first.",
-        )
-
     eff_mode, need_confirm = ctrl.resolve_execution_mode(
         intent=str(params.get("intent") or ""),
         risk=str(params.get("risk") or "normal"),
@@ -443,10 +458,17 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
     )
 
     if eff_mode in ("guide", "dry_run"):
+        el, pt, box = _resolve_target(params, allow_focus=False)
         res = _guide_or_dry_run(eff_mode, action, params, ctrl, player, el, pt, box)
         _record_episode(params, eff_mode, action, el, res)
         return res
 
+    # Only check target resolution & allow focusing once mode/pause/lockout all permit acting.
+    allowed, reason = ctrl.can_act(intent=str(params.get("intent") or "act"))
+    if not allowed:
+        return outcome.failed("skydive_control", reason, mode=ctrl.mode, paused=ctrl.paused)
+
+    el, pt, box = _resolve_target(params, allow_focus=True)
     res = _execute_act(
         action, params, ctrl, player, el, pt, box, force_confirm=need_confirm
     )
