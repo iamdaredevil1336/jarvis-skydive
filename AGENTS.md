@@ -1,5 +1,7 @@
 # Rules for coding agents working on JARVIS
 
+Before any Mark LVIII work, read `docs/build/PROGRESS.md`.
+
 The built-in coding agent (`actions/dev_agent.py`) reads this file before every
 change it makes to this project, and so should any other agent or contributor.
 Each rule below exists because breaking it produced code that looked right,
