@@ -707,10 +707,43 @@ class ConfirmBanner(_HudOverlay):
         row.addWidget(no)
         lay.addLayout(row)
 
+        self._remaining_s = 90
+        self._countdown_lbl = QLabel(f"Auto-cancels in {self._remaining_s}s (no answer = cancel)")
+        self._countdown_lbl.setFont(hud_font(8))
+        self._countdown_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
+        lay.addWidget(self._countdown_lbl)
+
+        self._timer = QTimer(self)
+        self._timer.setInterval(1000)
+        self._timer.timeout.connect(self._tick_countdown)
+        self._timer.start()
+
+        def _finish(ans: bool):
+            self._timer.stop()
+            self.answered.emit(ans)
+
+        yes.clicked.disconnect()
+        no.clicked.disconnect()
+        yes.clicked.connect(lambda: _finish(True))
+        no.clicked.connect(lambda: _finish(False))
+
         # Default focus on CANCEL: if someone hits Enter without reading, the
         # safe answer wins.
         no.setDefault(True)
         no.setFocus()
+
+    def _tick_countdown(self) -> None:
+        self._remaining_s -= 1
+        if self._remaining_s <= 0:
+            self._timer.stop()
+            self.answered.emit(False)
+            return
+        self._countdown_lbl.setText(f"Auto-cancels in {self._remaining_s}s (no answer = cancel)")
+
+    def closeEvent(self, event):
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        super().closeEvent(event)
 
 
 class AudioDeviceOverlay(_HudOverlay):

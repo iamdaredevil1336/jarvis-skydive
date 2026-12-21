@@ -15,6 +15,7 @@ import json
 import threading
 
 from core import confirm, outcome, screenact, screenview
+from core.skydive_safety import assess_action, wrap_untrusted_screen_text
 from core.skydive import (
     SkydiveController,
     get_cursor_pos,
@@ -192,14 +193,23 @@ def _execute_act(
     if not allowed:
         return outcome.failed("skydive_control", reason, mode=ctrl.mode, paused=ctrl.paused)
 
-    # Refuse blind typing into password/protected UIA fields unless confirmed.
-    if action == "type" and el is not None and getattr(el, "protected", False):
-        if not params.get("confirm_required"):
-            return outcome.failed(
-                "skydive_control",
-                "Target input appears protected (password/credential field). Ask user to confirm or type manually.",
-                protected=True,
-            )
+    verdict = assess_action(
+        action,
+        params,
+        element=el,
+        target_text=str(params.get("target_text") or ""),
+        label=str(params.get("label") or ""),
+    )
+    if verdict.decision == "deny":
+        return outcome.failed(
+            "skydive_control",
+            verdict.reason,
+            safety_decision="deny",
+            category=verdict.category,
+            protected=verdict.category == "protected_field",
+        )
+    if verdict.decision == "confirm":
+        force_confirm = True
 
     label = str(params.get("label") or (el.name if el else "") or action.upper())
     ttl_s = float(params.get("ttl_s") or 2.5)
@@ -382,12 +392,14 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
         items = []
         for el in view.elements[:60]:
             nx, ny, nw, nh = logical_to_normalized(*el.rect, rect=rect)
+            # Safety rule: never read or transmit password/protected field values.
+            safe_val = "" if el.protected else el.value
             items.append(
                 {
                     "eid": el.eid,
                     "role": el.role,
                     "name": el.name,
-                    "value": el.value,
+                    "value": safe_val,
                     "norm_box": [nx, ny, nw, nh],
                     "interactable": el.interactable,
                     "protected": el.protected,
@@ -409,11 +421,11 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
             paused=ctrl.paused,
             source=view.source,
             app=view.app,
-            title=view.title,
+            title=wrap_untrusted_screen_text(view.title, "window_title"),
             screen_w=rect[2],
             screen_h=rect[3],
             total_elements=len(view.elements),
-            elements=json.dumps(items, separators=(",", ":")),
+            elements=wrap_untrusted_screen_text(json.dumps(items, separators=(",", ":")), "screen"),
             **extra,
         )
 

@@ -20,7 +20,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 - [x] **P1.5 — Stop focusing app before mode/pause checks + Push-to-talk conflict fix**
   - Move mode/pause/lockout verification in `actions/skydive_control.py` *before* `screenact.focus_app(...)` (currently `_resolve_target` focuses before checking mode/pause!).
   - Fix `core/hotkey.py` `PushToTalk` (`Ctrl+Space`) so holding `Ctrl+Shift+Space` (Skydive toggle) does **not** trigger Push-to-Talk.
-- [ ] **P1.6 — Code-level risk check & confirmation gate**
+- [x] **P1.6 — Code-level risk check & confirmation gate**
   - Create `core/skydive_safety.py`: deterministic risk classifier run on every command (blocks `protected`/password fields, flags send/delete/pay/credentials/close-window/quit-app/destructive shell as `confirm_required` regardless of model claims, treats on-screen text strictly as untrusted data).
   - Enhance `gui/window.py` / `core/confirm.py` confirmation banner with visible countdown, exact action preview, Cancel & Confirm, and default-deny on timeout (model cannot confirm).
 - [ ] **P1.7 — Tagged Win32 takeover & double-Esc hooks**
