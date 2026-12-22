@@ -40,7 +40,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
   - Build `core/skydive_executor.py`: single async/threaded cancellable queue running parsed commands through the safety gate (`P1.6`), cancelling planner + queue + typing and releasing held keys/buttons on `2×Esc` / `Stop` / user takeover.
 - [x] **P2.3 — Instant command matcher**
   - Build `core/skydive_instant.py`: deterministic fast-path matcher (`scroll down/up`, `next/prev tab`, `open <app>`, `type <text>`, etc.) skipping the planner LLM while always going through the safety gate and executor queue.
-- [ ] **P2.4 — Configurable streaming fast vision planner**
+- [x] **P2.4 — Configurable streaming fast vision planner**
   - Check current Gemini vision/Flash model docs (`core/gemini.py` + config setting in `memory/config_manager.py`).
   - Build `core/skydive_planner.py`: change-gated, timestamped frame buffer (`own_window_rects` excluded), streams one command per line to `LineParser`, drops commands planned from stale frames, and feeds each complete line straight into the executor queue.
 - [ ] **P2.5 — Step verification & replanning loop**

@@ -67,6 +67,12 @@ class SkydiveConfigTests(unittest.TestCase):
         config_manager.save_skydive_barge_in(False)
         self.assertFalse(config_manager.get_skydive_barge_in())
 
+        self.assertEqual(config_manager.get_skydive_planner_model(), config_manager.DEFAULT_SKYDIVE_PLANNER_MODEL)
+        config_manager.save_skydive_planner_model("gemini-3.5-flash-lite")
+        self.assertEqual(config_manager.get_skydive_planner_model(), "gemini-3.5-flash-lite")
+        config_manager.save_skydive_planner_model("")
+        self.assertEqual(config_manager.get_skydive_planner_model(), config_manager.DEFAULT_SKYDIVE_PLANNER_MODEL)
+
 
 class MemoryDatabaseTests(unittest.TestCase):
     def setUp(self):
@@ -462,6 +468,129 @@ class SkydiveCoreTests(unittest.TestCase):
             self.assertTrue(res_close.get("confirmation_pending"))
             self.assertEqual(len(confirms), 1)
             self.assertEqual(len(drv.calls), 1)  # ctrl+w NOT sent without user confirmation
+        finally:
+            ex.shutdown()
+
+    def test_screen_history_and_streaming_vision_planner(self):
+        from PIL import Image, ImageDraw
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import ScreenHistory, VisionPlanner, build_planner_prompt
+
+        # 1) ScreenHistory masks own windows so JARVIS overlay changes don't trigger diff/leak
+        base_img = Image.new("RGB", (640, 360), (24, 30, 40))
+        overlay_changed = base_img.copy()
+        ImageDraw.Draw(overlay_changed).rectangle((420, 20, 620, 140), fill=(250, 50, 50))
+        app_changed = base_img.copy()
+        ImageDraw.Draw(app_changed).rectangle((40, 40, 320, 260), fill=(240, 240, 240))
+
+        frames_seq = [base_img, overlay_changed, app_changed]
+        idx = {"i": 0}
+        mon = {"left": 0, "top": 0, "width": 640, "height": 360}
+        def fake_capture():
+            im = frames_seq[idx["i"]]
+            idx["i"] += 1
+            return im, dict(mon), 1.0
+
+        own_rects = [(420, 20, 200, 120)]
+        hist = ScreenHistory(min_interval_s=0.1, mad_threshold=2.0, heartbeat_s=20.0)
+        f1 = hist.capture_frame(capture_fn=fake_capture, own_rects_fn=lambda: own_rects, now=1.0)
+        self.assertIsNotNone(f1)
+        self.assertEqual(f1.masked_rects, [(420, 20, 620, 140)])
+
+        # Second frame changed ONLY inside own window rect -> masked out -> dropped (None)
+        f2 = hist.capture_frame(capture_fn=fake_capture, own_rects_fn=lambda: own_rects, now=2.0)
+        self.assertIsNone(f2)
+
+        # Third frame changed outside own window -> emitted cleanly
+        prot_el = screenview.Element(
+            eid=1, role="button", name="Next Page", value="v", left=100, top=100, width=80, height=30,
+            enabled=True, focused=False, scrollable=False, depth=1, protected=False,
+        )
+        secret_el = screenview.Element(
+            eid=2, role="edit", name="Password", value="topsecret123", left=100, top=150, width=180, height=30,
+            enabled=True, focused=False, scrollable=False, depth=1, protected=True,
+        )
+        fake_view = screenview.View(source="uia", degraded=False, app="Code.exe", title="Auth", elements=[prot_el, secret_el])
+        f3 = hist.capture_frame(capture_fn=fake_capture, own_rects_fn=lambda: own_rects, look_fn=lambda: fake_view, now=3.0)
+        self.assertIsNotNone(f3)
+        self.assertEqual(len(f3.elements), 2)
+
+        prompt_txt = build_planner_prompt("Click Submit", f3, mode="act", custom_instructions="Speak Hindi")
+        self.assertIn("<<<UNTRUSTED source=screen>>>", prompt_txt)
+        self.assertIn("Speak Hindi", prompt_txt)
+        self.assertNotIn("topsecret123", prompt_txt)
+
+        # 2) VisionPlanner streams commands incrementally BEFORE stream ends
+        class FakeDriver:
+            def __init__(self):
+                self.calls = []
+            def click(self, target, button="left", clicks=1):
+                self.calls.append(("click", getattr(target, "eid", None), getattr(target, "x", None)))
+                return screenact.Act(ok=True, action="click")
+            def type_text(self, text, target=None, clear_first=False):
+                self.calls.append(("type", text))
+                return screenact.Act(ok=True, action="type")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        drv = FakeDriver()
+        ex = SkydiveExecutor(ctrl, driver=drv)
+        try:
+            # Make frame fresh right now
+            f3.captured_at = time.monotonic()
+            seen_first_before_end = {"flag": False}
+
+            def fake_stream(model, prompt, frame, cancel_ev):
+                self.assertEqual(model, "gemini-3.8-flash")
+                yield "click #1\n"
+                # Wait briefly to confirm line #1 executes before second chunk finishes stream
+                deadline = time.monotonic() + 0.5
+                while time.monotonic() < deadline and len(drv.calls) < 1:
+                    time.sleep(0.01)
+                if len(drv.calls) == 1:
+                    seen_first_before_end["flag"] = True
+                yield 'say "Clicked"\n'
+                yield 'done "Finished"\n'
+
+            planner = VisionPlanner(ctrl, ex, model_fn=lambda: "gemini-3.8-flash", stream_fn=fake_stream)
+            with mock.patch.object(screenview, "look", return_value=fake_view):
+                res = planner.plan_and_stream("Click Next Page", f3, mode="act")
+                results = [fut.result(timeout=2) for fut in res.futures]
+            self.assertTrue(all(r.get("ok") for r in results), f"Executor results failed: {results}")
+            self.assertTrue(res.ok, f"Plan failed: {res}")
+            self.assertTrue(seen_first_before_end["flag"], f"drv.calls={drv.calls} results={results} res={res}")
+            self.assertEqual(len(res.commands), 3)
+
+            # 3) Stale frame dropped BEFORE invoking model
+            f3.captured_at = time.monotonic() - 25.0
+            called_stale = {"n": 0}
+            planner_stale = VisionPlanner(
+                ctrl, ex,
+                stream_fn=lambda m, p, fr, ev: (called_stale.__setitem__("n", 1), iter([]))[1],
+            )
+            res_stale = planner_stale.plan_and_stream("Click", f3)
+            self.assertFalse(res_stale.ok)
+            self.assertTrue(res_stale.stale)
+            self.assertEqual(called_stale["n"], 0)
+
+            # 4) Cancelling mid-stream stops further commands
+            f3.captured_at = time.monotonic()
+            def cancel_mid_stream(model, prompt, frame, cancel_ev):
+                yield "click #1\n"
+                planner_c.cancel("user_stop")
+                yield "click 500 500\n"
+            planner_c = VisionPlanner(ctrl, ex, stream_fn=cancel_mid_stream)
+            with mock.patch.object(screenview, "look", return_value=fake_view):
+                res_c = planner_c.plan_and_stream("Click twice", f3)
+            self.assertTrue(res_c.cancelled)
+            self.assertEqual(len(res_c.commands), 1)
         finally:
             ex.shutdown()
 

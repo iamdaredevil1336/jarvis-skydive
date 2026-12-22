@@ -222,6 +222,20 @@ def save_skydive_barge_in(enabled: bool) -> None:
     _save_flag("skydive_barge_in", bool(enabled))
 
 
+DEFAULT_SKYDIVE_PLANNER_MODEL = "gemini-3.8-flash"
+
+
+def get_skydive_planner_model() -> str:
+    """Fast vision model id (or ``prov:<id>``) used by Skydive's streaming planner."""
+    val = str(load_api_keys().get("skydive_planner_model", DEFAULT_SKYDIVE_PLANNER_MODEL) or "").strip()
+    return val or DEFAULT_SKYDIVE_PLANNER_MODEL
+
+
+def save_skydive_planner_model(model: str) -> None:
+    m = str(model or "").strip() or DEFAULT_SKYDIVE_PLANNER_MODEL
+    _save_flag("skydive_planner_model", m)
+
+
 HUD_STYLES = ("face", "core")
 
 
