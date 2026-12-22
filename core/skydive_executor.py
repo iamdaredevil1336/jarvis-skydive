@@ -1,0 +1,390 @@
+"""
+core/skydive_executor.py — Single cancellable executor queue for Skydive commands.
+
+All desktop commands (from InstantMatcher, StreamingPlanner, or tool calls)
+flow sequentially through this single queue so two actions never race over the
+pointer or keyboard. Before executing each item:
+  1. Verifies controller mode / pause / emergency-stop lockout.
+  2. Drops stale commands planned against an outdated screen timestamp.
+  3. Re-checks target (UIA -> OCR -> coords) when needed.
+  4. Runs deterministic code-level `assess_action()` safety check.
+  5. Supports instant `cancel_all()` draining pending jobs, interrupting active
+     sleeps/waits, and releasing any held modifier keys/buttons.
+"""
+
+from __future__ import annotations
+
+import queue
+import threading
+import time
+from concurrent.futures import Future
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from core import confirm, outcome, screenact, screenview
+from core.skydive import (
+    SkydiveController,
+    get_cursor_pos,
+    normalized_to_logical,
+    primary_logical_rect,
+    release_held_modifiers,
+)
+from core.skydive_safety import assess_action
+
+_OVERLAY_VERBS = frozenset({"point", "circle", "arrow", "highlight", "note", "clear_highlights"})
+_DIALOGUE_VERBS = frozenset({"say", "done", "wait"})
+_INPUT_VERBS = frozenset(
+    {"move", "click", "double_click", "right_click", "drag", "scroll", "type", "press", "open", "focus_app"}
+)
+
+
+@dataclass
+class ExecutorJob:
+    cmd: dict[str, Any]
+    frame_ts: float | None = None
+    generation: int = 0
+    future: Future = field(default_factory=Future)
+
+
+class ScreenActDriver:
+    """Default real-OS input driver backed by core.screenact & open_app."""
+
+    def move(self, target) -> Any:
+        return screenact.hover(target)
+
+    def click(self, target, button: str = "left", clicks: int = 1) -> Any:
+        return screenact.click(target, button=button, clicks=clicks)
+
+    def double_click(self, target) -> Any:
+        return screenact.double_click(target)
+
+    def right_click(self, target) -> Any:
+        return screenact.right_click(target)
+
+    def drag(self, start, end) -> Any:
+        return screenact.drag(start, end)
+
+    def scroll(self, direction: str, amount: int, target=None) -> Any:
+        return screenact.scroll(direction, amount, target=target)
+
+    def type_text(self, text: str, target=None, clear_first: bool = False) -> Any:
+        return screenact.type_text(text, target=target, clear_first=clear_first)
+
+    def press(self, keys: str) -> Any:
+        return screenact.press(keys)
+
+    def focus_app(self, app_name: str) -> Any:
+        return screenact.focus_app(app_name)
+
+    def open_target(self, target: str) -> Any:
+        from actions.open_app import open_app
+
+        res = open_app({"app_name": target})
+        ok = "status=failed" not in str(res)
+        return screenact.Act(ok=ok, action="open", detail=str(res), error="" if ok else str(res))
+
+
+class SkydiveExecutor:
+    """Single-worker sequential cancellable queue for Skydive actions."""
+
+    def __init__(
+        self,
+        controller: SkydiveController,
+        *,
+        driver: Any | None = None,
+        on_say: Callable[[str], None] | None = None,
+        on_done: Callable[[str], None] | None = None,
+        on_annotate: Callable[[dict], None] | None = None,
+        on_clear: Callable[[], None] | None = None,
+        confirm_handler: Callable[[str, str, str, Callable[[], str]], str] | None = None,
+        max_frame_age_s: float = 15.0,
+    ):
+        self.controller = controller
+        self.driver = driver or ScreenActDriver()
+        self.on_say = on_say
+        self.on_done = on_done
+        self.on_annotate = on_annotate
+        self.on_clear = on_clear
+        self.confirm_handler = confirm_handler or confirm.request
+        self.max_frame_age_s = float(max_frame_age_s)
+
+        self._q: queue.Queue[ExecutorJob | None] = queue.Queue()
+        self._lock = threading.RLock()
+        self._generation = 0
+        self._cancel_event = threading.Event()
+        self._latest_frame_ts: float | None = None
+        self._stop_worker = False
+        self._thread = threading.Thread(target=self._run_loop, name="skydive-executor", daemon=True)
+        self._thread.start()
+
+    def note_screen_frame(self, frame_ts: float) -> None:
+        with self._lock:
+            self._latest_frame_ts = float(frame_ts)
+
+    @property
+    def generation(self) -> int:
+        with self._lock:
+            return self._generation
+
+    def pending_count(self) -> int:
+        return self._q.qsize()
+
+    def submit(self, cmd: dict[str, Any], *, frame_ts: float | None = None) -> Future:
+        """Enqueue one parsed command; returns a Future resolving to a result dict."""
+        with self._lock:
+            self._cancel_event.clear()
+            gen = self._generation
+        job = ExecutorJob(cmd=dict(cmd or {}), frame_ts=frame_ts, generation=gen)
+        self._q.put(job)
+        return job.future
+
+    def cancel_all(self, reason: str = "cancelled") -> int:
+        """Cancel active waits and drain all pending commands immediately."""
+        release_held_modifiers()
+        with self._lock:
+            self._generation += 1
+            self._cancel_event.set()
+        drained = 0
+        while True:
+            try:
+                item = self._q.get_nowait()
+            except queue.Empty:
+                break
+            if item is not None and not item.future.done():
+                item.future.set_result(
+                    {"ok": False, "cancelled": True, "reason": reason, "action": item.cmd.get("action", "")}
+                )
+                drained += 1
+        return drained
+
+    def shutdown(self) -> None:
+        self._stop_worker = True
+        self.cancel_all("shutdown")
+        self._q.put(None)
+        if self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+
+    def _is_cancelled(self, gen: int) -> bool:
+        with self._lock:
+            return self._cancel_event.is_set() or gen != self._generation or self._stop_worker
+
+    def _is_stale(self, frame_ts: float | None) -> tuple[bool, str]:
+        if frame_ts is None:
+            return False, ""
+        now = time.monotonic()
+        if (now - frame_ts) > self.max_frame_age_s:
+            return True, f"Command dropped: planned from stale frame ({now - frame_ts:.1f}s old)."
+        with self._lock:
+            latest = self._latest_frame_ts
+        if latest is not None and (latest - frame_ts) > 2.5:
+            return True, "Command dropped: screen changed significantly since planning."
+        return False, ""
+
+    def _run_loop(self) -> None:
+        while not self._stop_worker:
+            job = self._q.get()
+            if job is None:
+                break
+            if job.future.done():
+                continue
+            if self._is_cancelled(job.generation):
+                job.future.set_result({"ok": False, "cancelled": True, "reason": "cancelled"})
+                continue
+            try:
+                res = self._execute_job(job)
+            except Exception as exc:
+                res = {"ok": False, "error": str(exc), "action": job.cmd.get("action", "")}
+            if not job.future.done():
+                job.future.set_result(res)
+
+    def _execute_job(self, job: ExecutorJob) -> dict[str, Any]:
+        cmd = job.cmd
+        action = str(cmd.get("action") or "").strip().lower()
+
+        if self.controller.stopped_locked:
+            return {"ok": False, "action": action, "error": "Emergency stop locked; user resume required."}
+
+        stale, stale_msg = self._is_stale(job.frame_ts)
+        if stale:
+            return {"ok": False, "action": action, "stale": True, "error": stale_msg}
+
+        if action == "say":
+            txt = str(cmd.get("text") or "")
+            if self.on_say:
+                self.on_say(txt)
+            return {"ok": True, "action": "say", "text": txt}
+
+        if action == "done":
+            summary = str(cmd.get("summary") or "")
+            if self.on_done:
+                self.on_done(summary)
+            return {"ok": True, "action": "done", "summary": summary}
+
+        if action == "wait":
+            ms = max(0, min(30000, int(cmd.get("ms") or 0)))
+            deadline = time.monotonic() + (ms / 1000.0)
+            while time.monotonic() < deadline:
+                if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
+                    return {"ok": False, "action": "wait", "cancelled": True, "reason": "interrupted"}
+                time.sleep(min(0.025, max(0.0, deadline - time.monotonic())))
+            return {"ok": True, "action": "wait", "ms": ms}
+
+        if action == "clear_highlights":
+            if self.on_clear:
+                self.on_clear()
+            elif self.controller.on_clear_annotations:
+                self.controller.on_clear_annotations()
+            return {"ok": True, "action": "clear_highlights"}
+
+        if action in _OVERLAY_VERBS:
+            return self._emit_overlay_cmd(cmd)
+
+        if not self.controller.is_active():
+            return {"ok": False, "action": action, "error": "Skydive mode is OFF."}
+
+        eff_mode, need_conf = self.controller.resolve_execution_mode(
+            intent=str(cmd.get("intent") or ""),
+            risk=str(cmd.get("risk") or "normal"),
+            confirm_required=bool(cmd.get("confirm_required", False)),
+        )
+
+        # In guide or dry_run, convert pointer/input commands to overlay guidance/preview.
+        if eff_mode in ("guide", "dry_run"):
+            color = "amber" if eff_mode == "dry_run" else str(cmd.get("color") or "cyan")
+            prefix = "DRY-RUN: " if eff_mode == "dry_run" else ""
+            lbl = f"{prefix}{cmd.get('label') or cmd.get('target') or action.upper()}".strip()
+            lx, ly, lw, lh = self._resolve_geometry(cmd)
+            self._send_overlay({"kind": "ring" if (lw <= 0 or lh <= 0) else "box", "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": cmd.get("step")})
+            return {"ok": True, "action": action, "mode": eff_mode, "simulated": eff_mode == "dry_run", "guided_only": eff_mode == "guide"}
+
+        allowed, reason = self.controller.can_act(intent=str(cmd.get("intent") or "act"))
+        if not allowed:
+            return {"ok": False, "action": action, "error": reason}
+
+        el, pt = self._resolve_input_target(cmd)
+        verdict = assess_action(
+            action,
+            cmd,
+            element=el,
+            target_text=str(cmd.get("target_text") or ""),
+            label=str(cmd.get("label") or cmd.get("target") or ""),
+        )
+        if verdict.decision == "deny":
+            return {"ok": False, "action": action, "safety_decision": "deny", "error": verdict.reason}
+
+        def _perform() -> str:
+            if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
+                return outcome.failed("skydive_executor", "Cancelled or paused before input.")
+            self.controller.begin_ai_action(settle_s=0.6)
+            end_pos: tuple[int, int] | None = None
+            try:
+                target = el if el is not None else pt
+                if action == "move":
+                    r = self.driver.move(target)
+                    end_pos = (pt.x, pt.y) if pt else None
+                elif action == "click":
+                    r = self.driver.click(target, button=str(cmd.get("button") or "left"), clicks=1)
+                    end_pos = (pt.x, pt.y) if pt else None
+                elif action == "double_click":
+                    r = self.driver.double_click(target)
+                    end_pos = (pt.x, pt.y) if pt else None
+                elif action == "right_click":
+                    r = self.driver.right_click(target)
+                    end_pos = (pt.x, pt.y) if pt else None
+                elif action == "drag":
+                    ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), coord_space=str(cmd.get("coord_space") or "normalized"))
+                    r = self.driver.drag(target, screenact.Point(ex, ey, origin="vision", label="drag-end"))
+                    end_pos = (ex, ey)
+                elif action == "scroll":
+                    r = self.driver.scroll(str(cmd.get("direction") or "down"), int(cmd.get("amount") or 3), target=target)
+                    end_pos = (pt.x, pt.y) if pt else None
+                elif action == "type":
+                    r = self.driver.type_text(str(cmd.get("text") or ""), target=target, clear_first=bool(cmd.get("clear_first", False)))
+                    end_pos = (pt.x, pt.y) if pt else None
+                elif action == "press":
+                    r = self.driver.press(str(cmd.get("keys") or ""))
+                elif action == "focus_app":
+                    r = self.driver.focus_app(str(cmd.get("app_name") or ""))
+                elif action == "open":
+                    r = self.driver.open_target(str(cmd.get("target") or ""))
+                else:
+                    return outcome.failed("skydive_executor", f"Unsupported action {action}")
+            finally:
+                self.controller.end_ai_action(cursor_pos=end_pos if end_pos is not None else get_cursor_pos())
+
+            if not getattr(r, "ok", False):
+                return outcome.failed("skydive_executor", getattr(r, "error", "") or f"{action} failed")
+            return outcome.done("skydive_executor", act=action, detail=getattr(r, "detail", ""))
+
+        if verdict.decision == "confirm" or need_conf:
+            desc = verdict.reason or f"Allow {action} on {cmd.get('label') or cmd.get('target') or 'target'}?"
+            pending_msg = self.confirm_handler(f"skydive_{action}", f"SKYDIVE · CONFIRM {action.upper()}", desc, _perform)
+            return {"ok": True, "action": action, "confirmation_pending": True, "message": pending_msg}
+
+        res_str = _perform()
+        ok = "status=done" in res_str
+        return {"ok": ok, "action": action, "detail": res_str}
+
+    def _resolve_geometry(self, cmd: dict) -> tuple[int, int, int, int]:
+        if cmd.get("x") is not None and cmd.get("y") is not None:
+            return normalized_to_logical(
+                float(cmd["x"]),
+                float(cmd["y"]),
+                float(cmd.get("w") or 0),
+                float(cmd.get("h") or 0),
+                coord_space=str(cmd.get("coord_space") or "normalized"),
+            )
+        l, t, w, _h = primary_logical_rect()
+        return l + w // 2 - 140, t + 90, 280, 44
+
+    def _resolve_input_target(self, cmd: dict):
+        eid = cmd.get("eid")
+        target_text = str(cmd.get("target_text") or "").strip()
+        el = None
+        if eid is not None or target_text:
+            view = screenview.look(budget_s=1.2, allow_ocr=True)
+            if eid is not None:
+                el = view.by_id(int(eid))
+            if el is None and target_text:
+                matches = view.find(text=target_text, limit=1)
+                if matches:
+                    el = matches[0]
+            if el is not None:
+                cx, cy = el.center
+                return el, screenact.Point(cx, cy, origin="uia", label=el.name or target_text)
+        if cmd.get("x") is not None and cmd.get("y") is not None:
+            lx, ly, lw, lh = normalized_to_logical(
+                float(cmd["x"]),
+                float(cmd["y"]),
+                float(cmd.get("w") or 0),
+                float(cmd.get("h") or 0),
+                coord_space=str(cmd.get("coord_space") or "normalized"),
+            )
+            cx = lx + (lw // 2 if lw > 0 else 0)
+            cy = ly + (lh // 2 if lh > 0 else 0)
+            return None, screenact.Point(cx, cy, origin="vision", label=str(cmd.get("label") or ""))
+        return None, None
+
+    def _send_overlay(self, payload: dict) -> None:
+        if self.on_annotate:
+            self.on_annotate(payload)
+        else:
+            self.controller.emit_annotation(payload)
+
+    def _emit_overlay_cmd(self, cmd: dict) -> dict[str, Any]:
+        action = cmd["action"]
+        cs = str(cmd.get("coord_space") or "normalized")
+        if action == "arrow":
+            x1, y1, _, _ = normalized_to_logical(float(cmd["x1"]), float(cmd["y1"]), coord_space=cs)
+            x2, y2, _, _ = normalized_to_logical(float(cmd["x2"]), float(cmd["y2"]), coord_space=cs)
+            payload = {"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "w": 0, "h": 0, "label": str(cmd.get("label") or ""), "color": str(cmd.get("color") or "cyan"), "step": cmd.get("step"), "aid": cmd.get("aid")}
+        elif action == "circle":
+            r = float(cmd.get("r") or 28.0)
+            lx, ly, lw, lh = normalized_to_logical(float(cmd.get("x", 500)), float(cmd.get("y", 500)), r * 2, r * 2, coord_space=cs)
+            payload = {"kind": "ring", "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or ""), "color": str(cmd.get("color") or "cyan"), "step": cmd.get("step"), "aid": cmd.get("aid")}
+        else:
+            lx, ly, lw, lh = self._resolve_geometry(cmd)
+            kind = "ring" if action == "point" else ("note" if action == "note" else "box")
+            payload = {"kind": kind, "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or cmd.get("text") or ""), "color": str(cmd.get("color") or "cyan"), "step": cmd.get("step"), "aid": cmd.get("aid")}
+        self._send_overlay(payload)
+        return {"ok": True, "action": action, "payload": payload}

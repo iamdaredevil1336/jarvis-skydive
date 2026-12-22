@@ -23,6 +23,7 @@ from actions import skydive_control
 from core import confirm, screenact, screenview
 from core.skydive_safety import assess_action, wrap_untrusted_screen_text
 from core.hotkey import _VK, SkydiveWatcher, chord_matches
+from core.skydive_executor import SkydiveExecutor
 from core.skydive_hooks import TakeoverMonitor
 from core.skydive import (
     LineParser,
@@ -325,6 +326,69 @@ class SkydiveCoreTests(unittest.TestCase):
         for line in bad_lines:
             self.assertIsNone(p.parse_line(line), f"Should reject: {line}")
         self.assertEqual(len(p.errors), len(bad_lines))
+
+    def test_executor_queue_safety_stale_and_cancel(self):
+        class FakeDriver:
+            def __init__(self):
+                self.calls = []
+            def click(self, target, button="left", clicks=1):
+                self.calls.append(("click", getattr(target, "x", None), getattr(target, "y", None), button))
+                return screenact.Act(ok=True, action="click", detail="ok")
+            def type_text(self, text, target=None, clear_first=False):
+                self.calls.append(("type", text))
+                return screenact.Act(ok=True, action="type", detail="ok")
+            def press(self, keys):
+                self.calls.append(("press", keys))
+                return screenact.Act(ok=True, action="press", detail="ok")
+            def move(self, target): return screenact.Act(ok=True, action="move")
+            def double_click(self, target): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, target): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def focus_app(self, name): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, target): return screenact.Act(ok=True, action="open")
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        drv = FakeDriver()
+        said = []
+        confirms = []
+        ex = SkydiveExecutor(
+            ctrl,
+            driver=drv,
+            on_say=said.append,
+            confirm_handler=lambda k, t, d, fn: (confirms.append(k), "[CONFIRMATION_PENDING]")[1],
+        )
+        try:
+            # 1) Normal click runs cleanly on fake driver
+            f1 = ex.submit({"action": "click", "x": 500, "y": 500, "intent": "act"})
+            self.assertTrue(f1.result(timeout=2)["ok"])
+            self.assertEqual(len(drv.calls), 1)
+
+            # 2) Stale frame command is dropped
+            now = time.monotonic()
+            f_stale = ex.submit({"action": "click", "x": 500, "y": 500, "intent": "act"}, frame_ts=now - 30.0)
+            res_stale = f_stale.result(timeout=2)
+            self.assertFalse(res_stale["ok"])
+            self.assertTrue(res_stale["stale"])
+
+            # 3) Safety gate catches close hotkey and routes to confirmation
+            f_close = ex.submit({"action": "press", "keys": "alt+f4", "intent": "act"})
+            res_close = f_close.result(timeout=2)
+            self.assertTrue(res_close.get("confirmation_pending"))
+            self.assertEqual(confirms, ["skydive_press"])
+            self.assertEqual(len(drv.calls), 1)  # press NOT executed
+
+            # 4) Cancel_all interrupts wait and drains queued follow-ups
+            f_wait = ex.submit({"action": "wait", "ms": 4000})
+            f_after = ex.submit({"action": "say", "text": "should not speak"})
+            time.sleep(0.06)
+            drained = ex.cancel_all("test_panic")
+            self.assertTrue(drained >= 1)
+            self.assertTrue(f_wait.result(timeout=2)["cancelled"])
+            self.assertTrue(f_after.result(timeout=2)["cancelled"])
+            self.assertEqual(said, [])
+        finally:
+            ex.shutdown()
 
     def test_watcher_start_stop(self):
         polled = []
