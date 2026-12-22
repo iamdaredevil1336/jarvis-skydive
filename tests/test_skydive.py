@@ -594,6 +594,173 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_targeting_fallback_verification_replan_and_two_failures(self):
+        from PIL import Image, ImageDraw
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
+
+        class FakeDriver:
+            def __init__(self):
+                self.calls = []
+            def click(self, target, button="left", clicks=1):
+                self.calls.append(("click", getattr(target, "eid", None), getattr(target, "x", None)))
+                return screenact.Act(ok=True, action="click")
+            def type_text(self, text, target=None, clear_first=False):
+                self.calls.append(("type", text))
+                return screenact.Act(ok=True, action="type")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        drv = FakeDriver()
+        ex = SkydiveExecutor(ctrl, driver=drv)
+        try:
+            # 1) Targeting fallback: UIA -> OCR -> coords
+            uia_btn = screenview.Element(
+                eid=1, role="button", name="Refresh", value="", left=50, top=50, width=80, height=30,
+            )
+            ocr_txt = screenview.Element(
+                eid=9, role="text", name="Billing", value="", left=300, top=200, width=90, height=24,
+            )
+            uia_only_view = screenview.View(source="uia", degraded=False, app="App.exe", title="Main", elements=[uia_btn])
+            ocr_view = screenview.View(source="ocr", degraded=False, app="App.exe", title="Main", elements=[ocr_txt])
+            empty_view = screenview.View(source="uia", degraded=False, app="App.exe", title="Main", elements=[])
+
+            with mock.patch.object(screenview, "look", return_value=uia_only_view) as m_look:
+                r_uia = ex.submit({"action": "click", "target_text": "Refresh", "intent": "act"}).result(timeout=2)
+                self.assertEqual(r_uia["target_origin"], "uia")
+                m_look.assert_called_once_with(budget_s=1.0, allow_ocr=False)
+
+            def fake_look_ocr(*, budget_s=1.2, allow_ocr=True):
+                return ocr_view if allow_ocr else empty_view
+
+            with mock.patch.object(screenview, "look", side_effect=fake_look_ocr):
+                r_ocr = ex.submit({"action": "click", "target_text": "Billing", "intent": "act"}).result(timeout=2)
+                self.assertEqual(r_ocr["target_origin"], "ocr")
+
+            with mock.patch.object(screenview, "look", return_value=empty_view):
+                r_coords = ex.submit({"action": "click", "x": 500, "y": 500, "target_text": "Missing", "intent": "act"}).result(timeout=2)
+                self.assertEqual(r_coords["target_origin"], "coords")
+
+            # 2) Verification + Replan on failure -> succeeds on retry
+            img_a = Image.new("RGB", (640, 360), (20, 24, 30))
+            img_b = img_a.copy()
+            ImageDraw.Draw(img_b).rectangle((80, 80, 360, 280), fill=(245, 245, 245))
+            cap_seq = [img_a, img_a, img_a, img_b]  # before1(a), after1(a=unchanged!), before2(a), after2(b=changed!)
+            cap_idx = {"i": 0}
+            mon = {"left": 0, "top": 0, "width": 640, "height": 360}
+            def seq_capture():
+                im = cap_seq[min(cap_idx["i"], len(cap_seq) - 1)]
+                cap_idx["i"] += 1
+                return im, dict(mon), 1.0
+
+            hist = ScreenHistory(min_interval_s=0.05)
+            turns = {"n": 0}
+            def replan_stream(model, prompt, frame, cancel_ev):
+                turns["n"] += 1
+                if turns["n"] == 1:
+                    yield "click #1\n"
+                else:
+                    # Second turn triggers change on fresh frame
+                    yield "click #1\n"
+                    yield 'done "Refresh succeeded"\n'
+
+            asked = []
+            planner = VisionPlanner(ctrl, ex, model_fn=lambda: "gemini-3.8-flash", stream_fn=replan_stream)
+            runner = SkydiveTaskRunner(
+                ctrl, ex, planner, hist,
+                capture_fn=seq_capture,
+                own_rects_fn=lambda: [],
+                look_fn=lambda: uia_only_view,
+                on_ask_user=asked.append,
+                max_failures=2,
+                settle_s=0.01,
+            )
+            with mock.patch.object(screenview, "look", return_value=uia_only_view):
+                res_replan = runner.run_task("Refresh dashboard", mode="act")
+            self.assertTrue(res_replan.ok)
+            self.assertEqual(res_replan.status, "done")
+            self.assertEqual(turns["n"], 2)
+            self.assertEqual(asked, [])
+
+            # 3) Never report unverified success: 2 consecutive unchanged steps -> stop and ask user
+            hist.reset()
+            always_same = lambda: (img_a, dict(mon), 1.0)
+            planner_fail = VisionPlanner(
+                ctrl, ex, model_fn=lambda: "gemini-3.8-flash",
+                stream_fn=lambda m, p, f, ev: iter(["click #1\n", 'done "False success"\n']),
+            )
+            runner_fail = SkydiveTaskRunner(
+                ctrl, ex, planner_fail, hist,
+                capture_fn=always_same,
+                own_rects_fn=lambda: [],
+                look_fn=lambda: uia_only_view,
+                on_ask_user=asked.append,
+                max_failures=2,
+                settle_s=0.01,
+            )
+            with mock.patch.object(screenview, "look", return_value=uia_only_view):
+                res_fail = runner_fail.run_task("Open settings", mode="act")
+            self.assertFalse(res_fail.ok)
+            self.assertEqual(res_fail.status, "needs_user")
+            self.assertEqual(res_fail.attempts, 2)
+            self.assertEqual(len(asked), 1)
+
+            # 4) Mid-task user correction ("no, the other one") cancels & replans cleanly
+            hist.reset()
+            other_btn = screenview.Element(
+                eid=2, role="button", name="Other", value="", left=200, top=50, width=80, height=30,
+            )
+            two_btn_view = screenview.View(source="uia", degraded=False, app="App.exe", title="Main", elements=[uia_btn, other_btn])
+            corr_caps = [img_a, img_b, img_b]  # before turn1, before turn2, after turn2 (Wait: turn2 changed vs before turn2 -> use img_c)
+            img_c = img_b.copy()
+            ImageDraw.Draw(img_c).rectangle((200, 200, 500, 320), fill=(120, 200, 140))
+            corr_caps = [img_a, img_b, img_c]
+            c_idx = {"i": 0}
+            def corr_cap():
+                im = corr_caps[min(c_idx["i"], len(corr_caps) - 1)]
+                c_idx["i"] += 1
+                return im, dict(mon), 1.0
+
+            prompts_seen = []
+            c_turns = {"n": 0}
+            runner_corr_holder = {}
+            def corr_stream(model, prompt, frame, cancel_ev):
+                prompts_seen.append(prompt)
+                c_turns["n"] += 1
+                if c_turns["n"] == 1:
+                    yield "wait 1500\n"
+                    time.sleep(0.05)
+                    runner_corr_holder["r"].correct_mid_task("no, the other one")
+                    yield "click #1\n"
+                else:
+                    yield "click #2\n"
+                    yield 'done "Switched to Other"\n'
+
+            planner_corr = VisionPlanner(ctrl, ex, model_fn=lambda: "gemini-3.8-flash", stream_fn=corr_stream)
+            runner_corr = SkydiveTaskRunner(
+                ctrl, ex, planner_corr, hist,
+                capture_fn=corr_cap,
+                own_rects_fn=lambda: [],
+                look_fn=lambda: two_btn_view,
+                settle_s=0.01,
+            )
+            runner_corr_holder["r"] = runner_corr
+            with mock.patch.object(screenview, "look", return_value=two_btn_view):
+                res_corr = runner_corr.run_task("Pick the right button", mode="act")
+            self.assertTrue(res_corr.ok)
+            self.assertEqual(res_corr.status, "done")
+            self.assertEqual(c_turns["n"], 2)
+            self.assertIn("no, the other one", prompts_seen[1])
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(

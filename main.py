@@ -657,9 +657,24 @@ class JarvisLive:
         from actions.skydive_control import bind_controller as _bind_skydive
         from core.hotkey import SkydiveWatcher
         from core.skydive import ScreenStreamer, SkydiveController
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
 
         self._skydive = _bind_skydive(SkydiveController())
         self._skydive_streamer = ScreenStreamer()
+        self._skydive_executor = SkydiveExecutor(
+            self._skydive,
+            on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
+        )
+        self._skydive_history = ScreenHistory()
+        self._skydive_planner = VisionPlanner(self._skydive, self._skydive_executor)
+        self._skydive_runner = SkydiveTaskRunner(
+            self._skydive,
+            self._skydive_executor,
+            self._skydive_planner,
+            self._skydive_history,
+            on_ask_user=lambda q: self.ui.write_log(f"JARVIS: {q}"),
+        )
         self._barge_hits = 0
         self._live_send_lock: asyncio.Lock | None = None
 
@@ -667,13 +682,21 @@ class JarvisLive:
             self.ui.set_skydive_state(snap)
             self._sync_skydive_to_session(snap)
 
+        def _on_skydive_panic(reason: str) -> None:
+            self._skydive_planner.cancel(reason)
+            self._skydive_executor.cancel_all(reason)
+            self.interrupt()
+            self.ui.write_log(f"SYS: Skydive emergency stop ({reason}) — held keys released.")
+
+        def _on_skydive_takeover(reason: str) -> None:
+            self._skydive_planner.cancel(reason)
+            self._skydive_executor.cancel_all(reason)
+            self._skydive.pause(reason)
+
         self._skydive.on_state_change = _on_skydive_state
         self._skydive.on_annotate = self.ui.show_skydive_annotation
         self._skydive.on_clear_annotations = self.ui.clear_skydive_annotations
-        self._skydive.on_panic = lambda reason: (
-            self.interrupt(),
-            self.ui.write_log(f"SYS: Skydive emergency stop ({reason}) — held keys released."),
-        )
+        self._skydive.on_panic = _on_skydive_panic
 
         self.ui.on_skydive_mode_change = self._on_skydive_mode_change
         self.ui.on_skydive_pause_toggle = self._on_skydive_pause_toggle
@@ -684,7 +707,7 @@ class JarvisLive:
             on_toggle=self._toggle_skydive_hotkey,
             on_panic=lambda reason: self._skydive.emergency_stop(reason),
             on_mouse_poll=self._skydive.check_human_mouse_move,
-            on_takeover=lambda reason: self._skydive.pause(reason),
+            on_takeover=_on_skydive_takeover,
             should_poll_mouse=lambda: self._skydive.effective_mode == "act" and not self._skydive.paused,
         )
         self._skydive_watcher.start()
@@ -996,6 +1019,11 @@ class JarvisLive:
         try:
             if getattr(self, "_skydive_watcher", None) is not None:
                 self._skydive_watcher.stop()
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_skydive_executor", None) is not None:
+                self._skydive_executor.shutdown()
         except Exception:
             pass
         try:

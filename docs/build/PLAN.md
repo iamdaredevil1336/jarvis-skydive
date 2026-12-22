@@ -43,7 +43,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 - [x] **P2.4 — Configurable streaming fast vision planner**
   - Check current Gemini vision/Flash model docs (`core/gemini.py` + config setting in `memory/config_manager.py`).
   - Build `core/skydive_planner.py`: change-gated, timestamped frame buffer (`own_window_rects` excluded), streams one command per line to `LineParser`, drops commands planned from stale frames, and feeds each complete line straight into the executor queue.
-- [ ] **P2.5 — Step verification & replanning loop**
+- [x] **P2.5 — Step verification & replanning loop**
   - Verify each step on a fresh frame + UIA/OCR re-check just before acting (`UIA -> OCR -> coords` targeting fallback); handle mid-task corrections (`"no, the other one"`), stop and ask user after 2 failed tries, never report unverified success.
 
 ---

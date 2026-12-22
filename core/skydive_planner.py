@@ -453,3 +453,364 @@ class VisionPlanner:
             model_ms=(time.monotonic() - t0) * 1000.0,
             first_token_ms=first_token_ms,
         )
+
+
+_MUTATING_ACTIONS = frozenset({
+    "move", "click", "double_click", "right_click",
+    "drag", "scroll", "type", "press", "focus_app", "open",
+})
+
+
+@dataclass
+class StepVerification:
+    """Result of verifying one executed step against a fresh screen frame."""
+
+    verified: bool
+    changed: bool
+    reason: str
+    frame: ScreenFrame | None = None
+    mad: float = 0.0
+    verify_ms: float = 0.0
+
+
+@dataclass
+class TaskRunResult:
+    """Aggregate result of `SkydiveTaskRunner.run_task()`."""
+
+    ok: bool
+    status: str  # "done" | "needs_user" | "cancelled" | "error"
+    summary: str
+    attempts: int = 0
+    steps_executed: list[dict[str, Any]] = field(default_factory=list)
+    history: list[str] = field(default_factory=list)
+    timing_ms: dict[str, float] = field(default_factory=dict)
+
+
+def _elem_signature(elements: list[Any]) -> tuple[tuple[Any, ...], ...]:
+    return tuple(
+        (
+            getattr(e, "eid", None),
+            getattr(e, "name", ""),
+            "[REDACTED]" if getattr(e, "protected", False) else getattr(e, "value", ""),
+            bool(getattr(e, "focused", False)),
+        )
+        for e in (elements or [])[:40]
+    )
+
+
+def _jpeg_mad(jpg_a: bytes, jpg_b: bytes) -> float:
+    from PIL import Image
+
+    if jpg_a == jpg_b:
+        return 0.0
+    with Image.open(io.BytesIO(jpg_a)) as ia, Image.open(io.BytesIO(jpg_b)) as ib:
+        ta = ia.convert("RGB").resize((160, 90))
+        tb = ib.convert("RGB").resize((160, 90))
+        return _mean_abs_diff(ta, tb)
+
+
+def verify_step(
+    before_frame: ScreenFrame | None,
+    cmd: dict[str, Any],
+    exec_result: dict[str, Any],
+    *,
+    screen_history: ScreenHistory,
+    capture_fn: Callable[[], tuple[Any, dict[str, int], float]] | None = None,
+    own_rects_fn: Callable[[], list[tuple[int, int, int, int]]] | None = None,
+    look_fn: Callable[[], Any] | None = None,
+    settle_s: float = 0.08,
+    min_pixel_mad: float = 0.4,
+) -> StepVerification:
+    """Verify an executed step on a fresh frame; never report unverified success."""
+    t0 = time.monotonic()
+    action = str(cmd.get("action") or exec_result.get("action") or "").strip().lower()
+
+    if exec_result.get("cancelled"):
+        return StepVerification(False, False, str(exec_result.get("reason") or "cancelled"), verify_ms=(time.monotonic() - t0) * 1000.0)
+    if exec_result.get("stale"):
+        return StepVerification(False, False, str(exec_result.get("error") or "stale frame"), verify_ms=(time.monotonic() - t0) * 1000.0)
+    if not exec_result.get("ok"):
+        return StepVerification(False, False, str(exec_result.get("error") or f"{action} failed"), verify_ms=(time.monotonic() - t0) * 1000.0)
+    if exec_result.get("confirmation_pending"):
+        return StepVerification(True, False, "Awaiting user confirmation.", verify_ms=(time.monotonic() - t0) * 1000.0)
+    if exec_result.get("guided_only") or exec_result.get("simulated") or action not in _MUTATING_ACTIONS:
+        return StepVerification(True, False, f"{action} non-mutating step ok", verify_ms=(time.monotonic() - t0) * 1000.0)
+
+    if settle_s > 0:
+        time.sleep(settle_s)
+
+    after_frame = screen_history.capture_frame(
+        capture_fn=capture_fn,
+        own_rects_fn=own_rects_fn,
+        look_fn=look_fn,
+        force=True,
+    )
+    if after_frame is None:
+        return StepVerification(False, False, "Could not capture fresh verification frame.", verify_ms=(time.monotonic() - t0) * 1000.0)
+    if before_frame is None:
+        return StepVerification(True, True, "Fresh verification frame captured.", frame=after_frame, verify_ms=(time.monotonic() - t0) * 1000.0)
+
+    mad = _jpeg_mad(before_frame.jpeg_bytes, after_frame.jpeg_bytes)
+    ui_changed = (
+        before_frame.app != after_frame.app
+        or before_frame.title != after_frame.title
+        or _elem_signature(before_frame.elements) != _elem_signature(after_frame.elements)
+    )
+    # Pointer `move` may shift cursor visually only if OS cursor is captured; treat `move` with valid target as verified unless failed.
+    if action == "move":
+        return StepVerification(True, mad >= min_pixel_mad or ui_changed, "Pointer moved.", frame=after_frame, mad=mad, verify_ms=(time.monotonic() - t0) * 1000.0)
+
+    if mad >= min_pixel_mad or ui_changed:
+        return StepVerification(True, True, f"Verified change (mad={mad:.2f}, ui_changed={ui_changed}).", frame=after_frame, mad=mad, verify_ms=(time.monotonic() - t0) * 1000.0)
+
+    return StepVerification(
+        verified=False,
+        changed=False,
+        reason=f"No visual or UI change detected after {action} (mad={mad:.2f}).",
+        frame=after_frame,
+        mad=mad,
+        verify_ms=(time.monotonic() - t0) * 1000.0,
+    )
+
+
+class SkydiveTaskRunner:
+    """Orchestrates instant/planner -> executor -> fresh-frame verify -> replan loop."""
+
+    def __init__(
+        self,
+        controller: Any,
+        executor: Any,
+        planner: VisionPlanner,
+        screen_history: ScreenHistory,
+        *,
+        capture_fn: Callable[[], tuple[Any, dict[str, int], float]] | None = None,
+        own_rects_fn: Callable[[], list[tuple[int, int, int, int]]] | None = None,
+        look_fn: Callable[[], Any] | None = None,
+        on_ask_user: Callable[[str], None] | None = None,
+        custom_instructions_fn: Callable[[], str] | None = None,
+        max_failures: int = 2,
+        max_turns: int = 8,
+        settle_s: float = 0.08,
+    ):
+        self.controller = controller
+        self.executor = executor
+        self.planner = planner
+        self.screen_history = screen_history
+        self.capture_fn = capture_fn
+        self.own_rects_fn = own_rects_fn
+        self.look_fn = look_fn
+        self.on_ask_user = on_ask_user
+        self.custom_instructions_fn = custom_instructions_fn
+        self.max_failures = max(1, int(max_failures))
+        self.max_turns = max(1, int(max_turns))
+        self.settle_s = float(settle_s)
+
+        self._lock = threading.Lock()
+        self._replan_event = threading.Event()
+        self._pending_feedback: str = ""
+
+    def correct_mid_task(self, feedback: str) -> None:
+        """Accept a live user correction ('no, the other one') and force immediate replan."""
+        with self._lock:
+            self._pending_feedback = str(feedback or "").strip()
+            self._replan_event.set()
+        self.planner.cancel("user_correction")
+        self.executor.cancel_all("user_correction")
+
+    def _consume_feedback(self) -> str:
+        with self._lock:
+            fb = self._pending_feedback
+            self._pending_feedback = ""
+            self._replan_event.clear()
+            return fb
+
+    def _ask_user(self, msg: str) -> None:
+        if self.on_ask_user:
+            self.on_ask_user(msg)
+
+    def _verify(self, before: ScreenFrame | None, cmd: dict[str, Any], res: dict[str, Any]) -> StepVerification:
+        return verify_step(
+            before,
+            cmd,
+            res,
+            screen_history=self.screen_history,
+            capture_fn=self.capture_fn,
+            own_rects_fn=self.own_rects_fn,
+            look_fn=self.look_fn,
+            settle_s=self.settle_s,
+        )
+
+    def run_task(
+        self,
+        task: str,
+        *,
+        mode: str | None = None,
+        instant_match: bool = True,
+    ) -> TaskRunResult:
+        """Run `task` end-to-end with verification, replanning, and 2-failure stop rule."""
+        from core.skydive_instant import match_instant
+
+        t_start = time.monotonic()
+        if self.controller.stopped_locked:
+            return TaskRunResult(ok=False, status="cancelled", summary="Emergency stop locked; user must resume first.")
+
+        self._consume_feedback()
+        steps_executed: list[dict[str, Any]] = []
+        history: list[str] = []
+        failures = 0
+        last_reason = ""
+        model_total_ms = 0.0
+        verify_total_ms = 0.0
+
+        # 1) Deterministic instant-command fast path (still runs through safety gate & executor)
+        if instant_match:
+            instant_cmds = match_instant(task)
+            if instant_cmds:
+                before = self.screen_history.capture_frame(
+                    capture_fn=self.capture_fn,
+                    own_rects_fn=self.own_rects_fn,
+                    look_fn=self.look_fn,
+                    force=True,
+                )
+                all_ok = True
+                for cmd in instant_cmds:
+                    if self.controller.stopped_locked:
+                        return TaskRunResult(ok=False, status="cancelled", summary="Stopped by emergency stop.", steps_executed=steps_executed, history=history)
+                    res = self.executor.submit(cmd, frame_ts=before.captured_at if before else None).result(timeout=15)
+                    steps_executed.append(res)
+                    ver = self._verify(before, cmd, res)
+                    verify_total_ms += ver.verify_ms
+                    history.append(f"instant {cmd.get('action')}: verified={ver.verified} ({ver.reason})")
+                    if not ver.verified:
+                        all_ok = False
+                        failures += 1
+                        last_reason = ver.reason
+                        break
+                    if res.get("confirmation_pending"):
+                        return TaskRunResult(ok=True, status="needs_user", summary=str(res.get("message") or "Awaiting confirmation."), attempts=failures, steps_executed=steps_executed, history=history)
+                    before = ver.frame or before
+                if all_ok:
+                    return TaskRunResult(
+                        ok=True,
+                        status="done",
+                        summary=f"Completed instant command: {task}",
+                        attempts=failures,
+                        steps_executed=steps_executed,
+                        history=history,
+                        timing_ms={"total_ms": (time.monotonic() - t_start) * 1000.0, "verify_ms": verify_total_ms},
+                    )
+                if failures >= self.max_failures:
+                    msg = f"I tried {failures} times but could not verify '{task}' ({last_reason}). What would you like me to do?"
+                    self._ask_user(msg)
+                    return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
+
+        # 2) Streaming vision planning + fresh-frame verify + replan loop
+        custom_instr = self.custom_instructions_fn() if self.custom_instructions_fn else ""
+        for _turn in range(self.max_turns):
+            if self.controller.stopped_locked:
+                return TaskRunResult(ok=False, status="cancelled", summary="Stopped by emergency stop.", attempts=failures, steps_executed=steps_executed, history=history)
+
+            feedback = self._consume_feedback()
+            frame = self.screen_history.capture_frame(
+                capture_fn=self.capture_fn,
+                own_rects_fn=self.own_rects_fn,
+                look_fn=self.look_fn,
+                force=True,
+            )
+            if frame is None:
+                failures += 1
+                last_reason = "Screen capture failed."
+                if failures >= self.max_failures:
+                    msg = f"I could not capture a fresh screen frame after {failures} attempts. Please check permissions or try again."
+                    self._ask_user(msg)
+                    return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
+                continue
+
+            self.planner.reset_cancel()
+            plan = self.planner.plan_and_stream(
+                task,
+                frame,
+                mode=mode,
+                feedback=feedback,
+                history=history,
+                custom_instructions=custom_instr,
+                submit=True,
+            )
+            model_total_ms += plan.model_ms
+
+            # Wait briefly & check if user interrupted with a mid-task correction
+            if self._replan_event.is_set():
+                history.append(f"interrupted_for_replan: {self._pending_feedback or 'correction'}")
+                continue
+            if self.controller.stopped_locked:
+                return TaskRunResult(ok=False, status="cancelled", summary="Emergency stop locked.", attempts=failures, steps_executed=steps_executed, history=history)
+
+            if not plan.commands:
+                failures += 1
+                last_reason = plan.error or "No valid commands planned."
+                history.append(f"plan_failed: {last_reason}")
+                if failures >= self.max_failures:
+                    msg = f"I could not plan or verify a working step after {failures} tries ({last_reason}). Please guide me."
+                    self._ask_user(msg)
+                    return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
+                continue
+
+            cur_frame: ScreenFrame | None = frame
+            step_failed = False
+            saw_done = False
+            done_summary = ""
+            confirmed_wait = False
+
+            for cmd, fut in zip(plan.commands, plan.futures):
+                if self._replan_event.is_set() or self.controller.stopped_locked:
+                    break
+                res = fut.result(timeout=20)
+                steps_executed.append(res)
+                if res.get("confirmation_pending"):
+                    confirmed_wait = True
+                    done_summary = str(res.get("message") or "Awaiting confirmation.")
+                    break
+                ver = self._verify(cur_frame, cmd, res)
+                verify_total_ms += ver.verify_ms
+                history.append(f"{cmd.get('action')}: verified={ver.verified} ({ver.reason})")
+                if not ver.verified:
+                    step_failed = True
+                    failures += 1
+                    last_reason = ver.reason
+                    self.executor.cancel_all("step_unverified")
+                    break
+                if ver.frame is not None:
+                    cur_frame = ver.frame
+                if cmd.get("action") == "done":
+                    saw_done = True
+                    done_summary = str(cmd.get("summary") or "Task complete.")
+
+            if self._replan_event.is_set():
+                history.append(f"replan_requested: {self._pending_feedback or 'user_correction'}")
+                continue
+            if self.controller.stopped_locked:
+                return TaskRunResult(ok=False, status="cancelled", summary="Emergency stop locked.", attempts=failures, steps_executed=steps_executed, history=history)
+            if confirmed_wait:
+                return TaskRunResult(ok=True, status="needs_user", summary=done_summary, attempts=failures, steps_executed=steps_executed, history=history)
+            if step_failed:
+                if failures >= self.max_failures:
+                    msg = f"I tried {failures} times and could not verify '{task}' ({last_reason}). What should I do next?"
+                    self._ask_user(msg)
+                    return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
+                continue
+
+            failures = 0
+            if saw_done:
+                return TaskRunResult(
+                    ok=True,
+                    status="done",
+                    summary=done_summary or "Done.",
+                    attempts=failures,
+                    steps_executed=steps_executed,
+                    history=history,
+                    timing_ms={"total_ms": (time.monotonic() - t_start) * 1000.0, "model_ms": model_total_ms, "verify_ms": verify_total_ms},
+                )
+
+        msg = f"Stopped after {self.max_turns} planning turns without completion ({last_reason or 'needs clarification'})."
+        self._ask_user(msg)
+        return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)

@@ -261,7 +261,7 @@ class SkydiveExecutor:
         if not allowed:
             return {"ok": False, "action": action, "error": reason}
 
-        el, pt = self._resolve_input_target(cmd)
+        el, pt, target_origin = self._resolve_input_target(cmd)
         verdict = assess_action(
             action,
             cmd,
@@ -270,7 +270,7 @@ class SkydiveExecutor:
             label=str(cmd.get("label") or cmd.get("target") or ""),
         )
         if verdict.decision == "deny":
-            return {"ok": False, "action": action, "safety_decision": "deny", "error": verdict.reason}
+            return {"ok": False, "action": action, "target_origin": target_origin, "safety_decision": "deny", "error": verdict.reason}
 
         def _perform() -> str:
             if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
@@ -319,11 +319,11 @@ class SkydiveExecutor:
         if verdict.decision == "confirm" or need_conf:
             desc = verdict.reason or f"Allow {action} on {cmd.get('label') or cmd.get('target') or 'target'}?"
             pending_msg = self.confirm_handler(f"skydive_{action}", f"SKYDIVE · CONFIRM {action.upper()}", desc, _perform)
-            return {"ok": True, "action": action, "confirmation_pending": True, "message": pending_msg}
+            return {"ok": True, "action": action, "target_origin": target_origin, "confirmation_pending": True, "message": pending_msg}
 
         res_str = _perform()
         ok = "status=done" in res_str
-        return {"ok": ok, "action": action, "detail": res_str}
+        return {"ok": ok, "action": action, "target_origin": target_origin, "detail": res_str}
 
     def _resolve_geometry(self, cmd: dict) -> tuple[int, int, int, int]:
         if cmd.get("x") is not None and cmd.get("y") is not None:
@@ -337,21 +337,46 @@ class SkydiveExecutor:
         l, t, w, _h = primary_logical_rect()
         return l + w // 2 - 140, t + 90, 280, 44
 
-    def _resolve_input_target(self, cmd: dict):
+    def _resolve_input_target(self, cmd: dict) -> tuple[Any, Any, str]:
+        """Re-check target right before acting using UIA -> OCR -> coordinates fallback."""
+        action = str(cmd.get("action") or "").strip().lower()
         eid = cmd.get("eid")
-        target_text = str(cmd.get("target_text") or "").strip()
+        # Never treat descriptive action labels ("scroll down", "close tab") as UI element text
+        raw_target_text = str(cmd.get("target_text") or "").strip()
+        if not raw_target_text and action in ("move", "click", "double_click", "right_click", "type"):
+            raw_target_text = str(cmd.get("label") or "").strip()
+        target_text = raw_target_text
         el = None
+
+        # 1) UI Automation check (fast, no OCR yet)
         if eid is not None or target_text:
-            view = screenview.look(budget_s=1.2, allow_ocr=True)
-            if eid is not None:
-                el = view.by_id(int(eid))
-            if el is None and target_text:
-                matches = view.find(text=target_text, limit=1)
+            uia_view = screenview.look(budget_s=1.0, allow_ocr=False)
+            if eid is not None and uia_view is not None:
+                el = uia_view.by_id(int(eid))
+            if el is None and target_text and uia_view is not None:
+                matches = uia_view.find(text=target_text, limit=1)
                 if matches:
                     el = matches[0]
             if el is not None:
                 cx, cy = el.center
-                return el, screenact.Point(cx, cy, origin="uia", label=el.name or target_text)
+                origin = "ocr" if getattr(el, "role", "") == "text" and getattr(uia_view, "source", "") == "ocr" else "uia"
+                return el, screenact.Point(cx, cy, origin=origin, label=el.name or target_text), origin
+
+        # 2) OCR fallback when UIA could not locate the control
+        if eid is not None or target_text:
+            ocr_view = screenview.look(budget_s=1.2, allow_ocr=True)
+            if eid is not None and ocr_view is not None:
+                el = ocr_view.by_id(int(eid))
+            if el is None and target_text and ocr_view is not None:
+                matches = ocr_view.find(text=target_text, limit=1)
+                if matches:
+                    el = matches[0]
+            if el is not None:
+                cx, cy = el.center
+                origin = "ocr" if (getattr(ocr_view, "source", "") in ("ocr", "uia+ocr") and getattr(el, "role", "") == "text") else "ocr"
+                return el, screenact.Point(cx, cy, origin=origin, label=el.name or target_text), origin
+
+        # 3) Normalized / logical coordinates fallback
         if cmd.get("x") is not None and cmd.get("y") is not None:
             lx, ly, lw, lh = normalized_to_logical(
                 float(cmd["x"]),
@@ -362,8 +387,8 @@ class SkydiveExecutor:
             )
             cx = lx + (lw // 2 if lw > 0 else 0)
             cy = ly + (lh // 2 if lh > 0 else 0)
-            return None, screenact.Point(cx, cy, origin="vision", label=str(cmd.get("label") or ""))
-        return None, None
+            return None, screenact.Point(cx, cy, origin="vision", label=str(cmd.get("label") or "")), "coords"
+        return None, None, "none"
 
     def _send_overlay(self, payload: dict) -> None:
         if self.on_annotate:
