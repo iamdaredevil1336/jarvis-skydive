@@ -38,7 +38,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
   - Extend `core/skydive.py:LineParser` (or dedicated `core/skydive_parser.py`) to strictly parse all commands: `move`, `click`, `double`, `right`, `drag`, `scroll`, `type`, `press`, `wait`, `open`, `focus`, `point`, `circle`, `arrow`, `highlight`, `note`, `clear`, `say`, `done`. Reject malformed lines cleanly; never guess.
 - [x] **P2.2 — Single cancellable executor queue**
   - Build `core/skydive_executor.py`: single async/threaded cancellable queue running parsed commands through the safety gate (`P1.6`), cancelling planner + queue + typing and releasing held keys/buttons on `2×Esc` / `Stop` / user takeover.
-- [ ] **P2.3 — Instant command matcher**
+- [x] **P2.3 — Instant command matcher**
   - Build `core/skydive_instant.py`: deterministic fast-path matcher (`scroll down/up`, `next/prev tab`, `open <app>`, `type <text>`, etc.) skipping the planner LLM while always going through the safety gate and executor queue.
 - [ ] **P2.4 — Configurable streaming fast vision planner**
   - Check current Gemini vision/Flash model docs (`core/gemini.py` + config setting in `memory/config_manager.py`).

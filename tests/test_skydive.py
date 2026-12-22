@@ -390,6 +390,81 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_instant_command_matcher_and_safety_gate(self):
+        from core.skydive_instant import match_instant
+        from core.skydive_executor import SkydiveExecutor
+
+        # Safe deterministic hits
+        self.assertEqual(
+            match_instant("scroll down 5", os_name="Windows"),
+            [{"action": "scroll", "direction": "down", "amount": 5, "label": "scroll down", "intent": "act"}],
+        )
+        self.assertEqual(
+            match_instant("next tab", os_name="Windows"),
+            [{"action": "press", "keys": "ctrl+tab", "label": "next tab", "intent": "act"}],
+        )
+        self.assertEqual(
+            match_instant("new tab", os_name="Darwin"),
+            [{"action": "press", "keys": "cmd+t", "label": "new tab", "intent": "act"}],
+        )
+        self.assertEqual(
+            match_instant('type "Hello World!"'),
+            [{"action": "type", "text": "Hello World!", "label": "type text", "intent": "act"}],
+        )
+        self.assertEqual(
+            match_instant("open Chrome"),
+            [{"action": "open", "target": "Chrome", "label": "open Chrome", "intent": "act"}],
+        )
+
+        # Ambiguous / questions / compound tasks fall through to None (planner handles)
+        self.assertIsNone(match_instant("how do I scroll down?"))
+        self.assertIsNone(match_instant("open Chrome and search for flights"))
+        self.assertIsNone(match_instant("click the blue submit button"))
+
+        # Instant commands STILL pass through SkydiveExecutor + safety gate
+        class FakeDriver:
+            def __init__(self):
+                self.calls = []
+            def scroll(self, d, a, target=None):
+                self.calls.append(("scroll", d, a))
+                return screenact.Act(ok=True, action="scroll")
+            def press(self, keys):
+                self.calls.append(("press", keys))
+                return screenact.Act(ok=True, action="press")
+            def type_text(self, text, target=None, clear_first=False):
+                self.calls.append(("type", text))
+                return screenact.Act(ok=True, action="type")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def click(self, t, button="left", clicks=1): return screenact.Act(ok=True, action="click")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        drv = FakeDriver()
+        confirms = []
+        ex = SkydiveExecutor(
+            ctrl,
+            driver=drv,
+            confirm_handler=lambda k, t, d, fn: (confirms.append(d), "[CONFIRMATION_PENDING]")[1],
+        )
+        try:
+            for cmd in match_instant("scroll down 2") or []:
+                self.assertTrue(ex.submit(cmd).result(timeout=2)["ok"])
+            self.assertEqual(drv.calls, [("scroll", "down", 2)])
+
+            # Dangerous instant command ('close tab') must trigger safety confirmation
+            close_cmds = match_instant("close tab", os_name="Windows")
+            self.assertIsNotNone(close_cmds)
+            res_close = ex.submit(close_cmds[0]).result(timeout=2)
+            self.assertTrue(res_close.get("confirmation_pending"))
+            self.assertEqual(len(confirms), 1)
+            self.assertEqual(len(drv.calls), 1)  # ctrl+w NOT sent without user confirmation
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
