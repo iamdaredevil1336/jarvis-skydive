@@ -34,7 +34,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 
 ## Phase 2 (`P2`): Engine
 
-- [ ] **P2.1 — Extended `LineParser` command grammar**
+- [x] **P2.1 — Extended `LineParser` command grammar**
   - Extend `core/skydive.py:LineParser` (or dedicated `core/skydive_parser.py`) to strictly parse all commands: `move`, `click`, `double`, `right`, `drag`, `scroll`, `type`, `press`, `wait`, `open`, `focus`, `point`, `circle`, `arrow`, `highlight`, `note`, `clear`, `say`, `done`. Reject malformed lines cleanly; never guess.
 - [ ] **P2.2 — Single cancellable executor queue**
   - Build `core/skydive_executor.py`: single async/threaded cancellable queue running parsed commands through the safety gate (`P1.6`), cancelling planner + queue + typing and releasing held keys/buttons on `2×Esc` / `Stop` / user takeover.

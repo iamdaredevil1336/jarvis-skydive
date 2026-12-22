@@ -272,6 +272,60 @@ class SkydiveCoreTests(unittest.TestCase):
         self.assertEqual(cmds[3], {"action": "type", "text": "hello world"})
         self.assertEqual(cmds[4], {"action": "clear_highlights"})
 
+    def test_line_parser_full_grammar_and_rejections(self):
+        p = LineParser(valid_eids={1, 4}, frame_bounds=(1000, 1000))
+        valid_script = "\n".join([
+            "move 250 300",
+            "click #1 right",
+            "double 400 500",
+            "right 100 200",
+            "drag 10 20 300 400",
+            "scroll 500 500 0 240",
+            'type #4 "hello\\nworld"',
+            "press ctrl+shift+t",
+            "wait 250",
+            'open "Chrome"',
+            'focus "Notepad"',
+            'point 120 340 "Click here" color=cyan step=2 @p1',
+            'circle 500 500 35 "Target" color=green',
+            'arrow 100 100 300 300 "Go" color=amber',
+            'highlight #1 "Save" color=cyan',
+            'note 400 200 "Check this setting"',
+            "clear",
+            'say "Done navigating"',
+            'done "All steps complete"',
+        ]) + "\n"
+        cmds = p.feed(valid_script)
+        self.assertEqual(len(cmds), 19)
+        self.assertEqual(p.errors, [])
+        self.assertEqual(cmds[0], {"action": "move", "x": 250.0, "y": 300.0})
+        self.assertEqual(cmds[1], {"action": "click", "eid": 1, "button": "right"})
+        self.assertEqual(cmds[6], {"action": "type", "eid": 4, "text": "hello\nworld"})
+        self.assertEqual(cmds[8], {"action": "wait", "ms": 250})
+        self.assertEqual(cmds[9], {"action": "open", "target": "Chrome"})
+        self.assertEqual(cmds[11]["step"], 2)
+        self.assertEqual(cmds[11]["aid"], "p1")
+        self.assertEqual(cmds[18], {"action": "done", "summary": "All steps complete"})
+
+        # Strict rejections — malformed lines never guessed
+        bad_lines = [
+            "click abc 100",
+            "click -5 20",
+            "click 1500 500",
+            "click #99",
+            "highlight 10 10 0 40",
+            "circle 100 100 -5",
+            "wait -10",
+            "wait 99999",
+            'type "unclosed quote',
+            "drag 10 20",
+            "scroll sideways",
+            "unknown_verb 1 2",
+        ]
+        for line in bad_lines:
+            self.assertIsNone(p.parse_line(line), f"Should reject: {line}")
+        self.assertEqual(len(p.errors), len(bad_lines))
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
