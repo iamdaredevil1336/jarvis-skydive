@@ -97,12 +97,13 @@ pyperclip = LazyModule("pyperclip")
 # waits that the input stack itself needs, and making them generous here would
 # be paying twice.
 # ---------------------------------------------------------------------------
-MOVE_S = 0.16          # cursor travel, long enough for hover states to fire
-HOVER_S = 0.05         # let a hover-activated control notice the cursor
-AFTER_CLICK_S = 0.05
-AFTER_KEY_S = 0.03
+MOVE_S = 0.10          # cursor travel, responsive yet visibly smooth
+HOVER_S = 0.025        # let a hover-activated control notice the cursor
+AFTER_CLICK_S = 0.025
+AFTER_KEY_S = 0.02
 CLIPBOARD_S = 0.07     # the clipboard is asynchronous on every platform
 ASCII_INTERVAL = 0.012
+SKYDIVE_INPUT_TAG = 0x4D4C5638  # 'MLV8' — marks synthetic AI inputs so low-level hooks ignore them
 
 
 # ---------------------------------------------------------------------------
@@ -374,8 +375,13 @@ def _occluding_process(point: Point) -> str:
         return ""
 
 
-def _move_to(point: Point) -> None:
-    pyautogui.moveTo(point.x, point.y, duration=MOVE_S)
+def _move_to(point: Point, duration: Optional[float] = None) -> None:
+    dur = MOVE_S if duration is None else max(0.0, float(duration))
+    if _OS == "windows" and _move_windows(point.x, point.y, duration=dur):
+        if HOVER_S:
+            time.sleep(HOVER_S)
+        return
+    pyautogui.moveTo(point.x, point.y, duration=dur)
     if HOVER_S:
         time.sleep(HOVER_S)
 
@@ -384,7 +390,7 @@ def _move_to(point: Point) -> None:
 # Pointer
 # ---------------------------------------------------------------------------
 def click(target: Target, *, button: str = "left", clicks: int = 1,
-          expect_process: str = "") -> Act:
+          expect_process: str = "", move_duration: Optional[float] = None) -> Act:
     """Click a control.
 
     `expect_process` is the executable the caller believes owns this control.
@@ -407,7 +413,7 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
 
     warnings: list[str] = _aim_warnings(target)
     try:
-        _move_to(point)
+        _move_to(point, duration=move_duration)
 
         if _lands_on_self(point.x, point.y):
             return _fail(action, SELF_POINT, target=point.label,
@@ -420,9 +426,12 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
                     f"the window at that point belongs to {actual}, not "
                     f"{expect_process}; something may be covering it")
 
-        pyautogui.click(button=button, clicks=max(1, clicks),
-                        interval=0.06 if clicks > 1 else 0.0)
-        time.sleep(AFTER_CLICK_S)
+        if _OS == "windows" and _click_windows(button=button, clicks=max(1, clicks)):
+            time.sleep(AFTER_CLICK_S)
+        else:
+            pyautogui.click(button=button, clicks=max(1, clicks),
+                            interval=0.06 if clicks > 1 else 0.0)
+            time.sleep(AFTER_CLICK_S)
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail(action, "aborted by the mouse-corner failsafe",
@@ -445,7 +454,7 @@ def right_click(target: Target, **kw) -> Act:
     return click(target, button="right", **kw)
 
 
-def hover(target: Target) -> Act:
+def hover(target: Target, *, duration: Optional[float] = None) -> Act:
     """Move the cursor onto something without pressing anything.
 
     Menus that open on hover, tooltips that hold the only readable label, a
@@ -461,7 +470,7 @@ def hover(target: Target) -> Act:
         return refusal
     assert point is not None
     try:
-        _move_to(point)
+        _move_to(point, duration=duration)
     except Exception as e:
         return _fail("hover", f"the cursor could not be moved: {e}",
                      target=point.label, origin=point.origin)
@@ -469,7 +478,8 @@ def hover(target: Target) -> Act:
                point=(point.x, point.y))
 
 
-def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
+def drag(start: Target, end: Target, *, duration: float = 0.45,
+         move_duration: Optional[float] = None) -> Act:
     ok, why = available()
     if not ok:
         return _fail("drag", why)
@@ -487,11 +497,18 @@ def drag(start: Target, end: Target, *, duration: float = 0.45) -> Act:
         # has started cannot be taken back halfway.
         if _lands_on_self(b.x, b.y):
             return _fail("drag", SELF_POINT, target=b.label, origin=b.origin)
-        pyautogui.moveTo(a.x, a.y, duration=MOVE_S)
         if _lands_on_self(a.x, a.y):
             return _fail("drag", SELF_POINT, target=a.label, origin=a.origin)
-        time.sleep(HOVER_S)
-        pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
+        if _OS == "windows" and _drag_windows(
+            a.x, a.y, b.x, b.y,
+            move_duration=MOVE_S if move_duration is None else max(0.0, float(move_duration)),
+            drag_duration=max(0.08, float(duration)),
+        ):
+            time.sleep(AFTER_CLICK_S)
+        else:
+            pyautogui.moveTo(a.x, a.y, duration=MOVE_S if move_duration is None else max(0.0, float(move_duration)))
+            time.sleep(HOVER_S)
+            pyautogui.dragTo(b.x, b.y, duration=max(0.1, duration), button="left")
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail("drag", "aborted by the mouse-corner failsafe")
@@ -521,13 +538,12 @@ def _wheel(direction: str, notches: int) -> None:
     # Up and right are positive on every platform's scroll API.
     sign = 1 if d.startswith(("u", "r")) else -1
     amount = sign * notches * _NOTCH.get(_OS, 1)
+    if _OS == "windows" and _wheel_windows(amount=amount, horizontal=horizontal):
+        return
     if not horizontal:
         pyautogui.scroll(amount)
         return
     if _OS == "windows":
-        # pyautogui's Windows hscroll is literally its vertical scroll, so a
-        # horizontal request scrolled the page down. MOUSEEVENTF_HWHEEL is the
-        # real horizontal wheel.
         import ctypes
         ctypes.WinDLL("user32").mouse_event(0x01000, 0, 0, int(amount), 0)
         return
@@ -535,7 +551,8 @@ def _wheel(direction: str, notches: int) -> None:
 
 
 def scroll(direction: str = "down", amount: int = 3, *,
-           target: Optional[Target] = None) -> Act:
+           target: Optional[Target] = None,
+           move_duration: Optional[float] = None) -> Act:
     """Scroll, optionally with the cursor parked over a particular container.
 
     Where the cursor is matters: a page with a scrollable sidebar scrolls
@@ -554,7 +571,7 @@ def scroll(direction: str = "down", amount: int = 3, *,
         assert point is not None
         label, origin = point.label, point.origin
         try:
-            pyautogui.moveTo(point.x, point.y, duration=MOVE_S)
+            _move_to(point, duration=move_duration)
         except Exception as e:
             return _fail("scroll", f"the cursor could not be moved: {e}")
         if _lands_on_self(point.x, point.y):
@@ -636,12 +653,15 @@ def press(keys: str, *, presses: int = 1) -> Act:
 
     presses = max(1, min(50, int(presses or 1)))
     try:
-        for _ in range(presses):
-            if len(parts) == 1:
-                pyautogui.press(parts[0])
-            else:
-                pyautogui.hotkey(*parts)
-            time.sleep(AFTER_KEY_S)
+        if _OS == "windows" and _press_windows(parts, presses=presses):
+            pass
+        else:
+            for _ in range(presses):
+                if len(parts) == 1:
+                    pyautogui.press(parts[0])
+                else:
+                    pyautogui.hotkey(*parts)
+                time.sleep(AFTER_KEY_S)
     except Exception as e:
         if type(e).__name__ == "FailSafeException":
             return _fail("press", "aborted by the mouse-corner failsafe")
@@ -772,15 +792,11 @@ def _deliver_text(text: str) -> tuple[str, str]:
     return "", "; ".join(reasons)
 
 
-def _type_windows(text: str) -> Optional[str]:
-    """SendInput with KEYEVENTF_UNICODE. None on success, else why not.
-
-    Every character goes as its UTF-16 code units, so a character outside the
-    Basic Multilingual Plane (most emoji) travels as its surrogate pair, which
-    is exactly what the receiving window expects. Line breaks and tabs are sent
-    as the real Enter and Tab keys: a Unicode "\\n" is not a keystroke to most
-    applications.
-    """
+def _win_input_types():
+    """Return cached Win32 INPUT/KEYBDINPUT/MOUSEINPUT ctypes definitions."""
+    cached = getattr(_win_input_types, "_cached", None)
+    if cached is not None:
+        return cached
     import ctypes
     from ctypes import wintypes
 
@@ -805,19 +821,226 @@ def _type_windows(text: str) -> Optional[str]:
         _anonymous_ = ("u",)
         _fields_ = [("type", wintypes.DWORD), ("u", _UNION)]
 
-    INPUT_KEYBOARD, KEYUP, UNICODE = 1, 0x0002, 0x0004
-    VK_RETURN, VK_TAB = 0x0D, 0x09
+    cached = (ctypes, wintypes, KEYBDINPUT, MOUSEINPUT, INPUT)
+    _win_input_types._cached = cached
+    return cached
 
+
+def _win_send_inputs(records: list[Any], *, batch: int = 64, pause_s: float = 0.01) -> Optional[str]:
+    """Dispatch Win32 INPUT records through user32.SendInput. Returns None on success."""
+    if not records:
+        return None
+    ctypes, wintypes, _KI, _MI, INPUT = _win_input_types()
     user32 = ctypes.WinDLL("user32", use_last_error=True)
     user32.SendInput.argtypes = (wintypes.UINT, ctypes.POINTER(INPUT), ctypes.c_int)
     user32.SendInput.restype = wintypes.UINT
 
-    records: list[INPUT] = []
+    for start in range(0, len(records), max(1, batch)):
+        chunk = records[start:start + max(1, batch)]
+        array = (INPUT * len(chunk))(*chunk)
+        sent = user32.SendInput(len(chunk), array, ctypes.sizeof(INPUT))
+        if sent != len(chunk):
+            return (f"Windows accepted {sent} of {len(chunk)} input records "
+                    f"(error {ctypes.get_last_error()})")
+        if pause_s > 0 and (start + batch) < len(records):
+            time.sleep(pause_s)
+    return None
+
+
+def _win_virtual_coords(x: int, y: int) -> tuple[int, int] | None:
+    """Convert logical screen `(x, y)` to 0..65535 virtual-desktop SendInput coordinates."""
+    import ctypes
+    user32 = ctypes.WinDLL("user32", use_last_error=False)
+    vx = int(user32.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
+    vy = int(user32.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
+    vw = int(user32.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
+    vh = int(user32.GetSystemMetrics(79))   # SM_CYVIRTUALSCREEN
+    if vw <= 1 or vh <= 1:
+        return None
+    ax = max(0, min(65535, int(round(((int(x) - vx) * 65535.0) / max(1, vw - 1)))))
+    ay = max(0, min(65535, int(round(((int(y) - vy) * 65535.0) / max(1, vh - 1)))))
+    return ax, ay
+
+
+def _win_make_mouse_input(dx: int = 0, dy: int = 0, mouse_data: int = 0, flags: int = 0) -> Any:
+    ctypes, _wt, _KI, MOUSEINPUT, INPUT = _win_input_types()
+    record = INPUT(type=0)  # INPUT_MOUSE
+    record.mi = MOUSEINPUT(
+        dx=int(dx),
+        dy=int(dy),
+        mouseData=ctypes.c_uint32(int(mouse_data) & 0xFFFFFFFF).value,
+        dwFlags=int(flags),
+        time=0,
+        dwExtraInfo=SKYDIVE_INPUT_TAG,
+    )
+    return record
+
+
+def _win_cursor_pos() -> tuple[int, int]:
+    import ctypes
+    from ctypes import wintypes
+
+    class POINT(ctypes.Structure):
+        _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+    pt = POINT()
+    ctypes.WinDLL("user32", use_last_error=False).GetCursorPos(ctypes.byref(pt))
+    return int(pt.x), int(pt.y)
+
+
+def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
+    """Move mouse smoothly via tagged Win32 SendInput. Returns False if fallback needed."""
+    try:
+        dest = _win_virtual_coords(x, y)
+        if dest is None:
+            return False
+        FLAGS_ABS_MOVE = 0x0001 | 0x8000 | 0x4000  # MOVE | ABSOLUTE | VIRTUALDESK
+        sx, sy = _win_cursor_pos()
+        dx_px = int(x) - sx
+        dy_px = int(y) - sy
+        dist = (dx_px * dx_px + dy_px * dy_px) ** 0.5
+        dur = max(0.0, float(duration))
+        if dur <= 0.015 or dist < 4.0:
+            return _win_send_inputs([_win_make_mouse_input(dest[0], dest[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is None
+
+        steps = max(4, min(14, int(round(dur / 0.012))))
+        step_sleep = dur / steps
+        for idx in range(1, steps + 1):
+            t = idx / steps
+            # Ease-out quadratic for natural fast finish on the target
+            ease = 1.0 - (1.0 - t) * (1.0 - t)
+            px = int(round(sx + dx_px * ease))
+            py = int(round(sy + dy_px * ease))
+            vc = _win_virtual_coords(px, py)
+            if vc is None:
+                return False
+            if _win_send_inputs([_win_make_mouse_input(vc[0], vc[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is not None:
+                return False
+            if idx < steps and step_sleep > 0.002:
+                time.sleep(step_sleep)
+        return True
+    except Exception:
+        return False
+
+
+def _click_windows(*, button: str = "left", clicks: int = 1) -> bool:
+    """Send tagged mouse click(s) via Win32 SendInput."""
+    try:
+        btn_map = {
+            "left": (0x0002, 0x0004),
+            "right": (0x0008, 0x0010),
+            "middle": (0x0020, 0x0040),
+        }
+        down_f, up_f = btn_map.get(str(button or "left").lower(), (0x0002, 0x0004))
+        for i in range(max(1, int(clicks))):
+            err = _win_send_inputs(
+                [_win_make_mouse_input(flags=down_f), _win_make_mouse_input(flags=up_f)],
+                pause_s=0.0,
+            )
+            if err is not None:
+                return False
+            if i + 1 < clicks:
+                time.sleep(0.05)
+        return True
+    except Exception:
+        return False
+
+
+def _drag_windows(ax: int, ay: int, bx: int, by: int, *, move_duration: float = 0.08, drag_duration: float = 0.35) -> bool:
+    """Smoothly drag via tagged Win32 SendInput."""
+    try:
+        if not _move_windows(ax, ay, duration=move_duration):
+            return False
+        if HOVER_S:
+            time.sleep(min(0.03, HOVER_S))
+        if _win_send_inputs([_win_make_mouse_input(flags=0x0002)], pause_s=0.0) is not None:
+            return False
+        if not _move_windows(bx, by, duration=drag_duration):
+            _win_send_inputs([_win_make_mouse_input(flags=0x0004)], pause_s=0.0)
+            return False
+        return _win_send_inputs([_win_make_mouse_input(flags=0x0004)], pause_s=0.0) is None
+    except Exception:
+        return False
+
+
+def _wheel_windows(*, amount: int, horizontal: bool = False) -> bool:
+    """Send tagged vertical or horizontal scroll wheel via Win32 SendInput."""
+    try:
+        flag = 0x1000 if horizontal else 0x0800  # MOUSEEVENTF_HWHEEL | MOUSEEVENTF_WHEEL
+        return _win_send_inputs([_win_make_mouse_input(mouse_data=int(amount), flags=flag)], pause_s=0.0) is None
+    except Exception:
+        return False
+
+
+_WIN_VK: dict[str, tuple[int, bool]] = {
+    "backspace": (0x08, False), "tab": (0x09, False), "enter": (0x0D, False),
+    "shift": (0x10, False), "ctrl": (0x11, False), "alt": (0x12, False),
+    "pause": (0x13, False), "capslock": (0x14, False), "esc": (0x1B, False),
+    "space": (0x20, False), "pageup": (0x21, True), "pagedown": (0x22, True),
+    "end": (0x23, True), "home": (0x24, True), "left": (0x25, True),
+    "up": (0x26, True), "right": (0x27, True), "down": (0x28, True),
+    "printscreen": (0x2C, True), "insert": (0x2D, True), "delete": (0x2E, True),
+    "winleft": (0x5B, True), "winright": (0x5C, True), "apps": (0x5D, True),
+    "equal": (0xBB, False), "minus": (0xBD, False), "comma": (0xBC, False),
+    "period": (0xBE, False), "slash": (0xBF, False),
+    **{f"f{i}": (0x6F + i, False) for i in range(1, 13)},
+    **{str(i): (0x30 + i, False) for i in range(10)},
+    **{chr(c): (c - 32, False) for c in range(ord("a"), ord("z") + 1)},
+}
+
+
+def _press_windows(parts: list[str], *, presses: int = 1) -> bool:
+    """Press key or chord via tagged Win32 SendInput. Returns False if any key needs fallback."""
+    try:
+        resolved: list[tuple[int, bool]] = []
+        for p in parts:
+            entry = _WIN_VK.get(str(p).lower())
+            if entry is None:
+                return False
+            resolved.append(entry)
+
+        _ct, _wt, KEYBDINPUT, _MI, INPUT = _win_input_types()
+        KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP = 0x0001, 0x0002
+
+        def _kb(vk: int, ext: bool, up: bool) -> Any:
+            fl = (KEYEVENTF_EXTENDEDKEY if ext else 0) | (KEYEVENTF_KEYUP if up else 0)
+            rec = INPUT(type=1)
+            rec.ki = KEYBDINPUT(wVk=vk, wScan=0, dwFlags=fl, time=0, dwExtraInfo=SKYDIVE_INPUT_TAG)
+            return rec
+
+        for _ in range(max(1, int(presses))):
+            recs: list[Any] = []
+            for vk, ext in resolved:
+                recs.append(_kb(vk, ext, False))
+            for vk, ext in reversed(resolved):
+                recs.append(_kb(vk, ext, True))
+            if _win_send_inputs(recs, pause_s=0.0) is not None:
+                return False
+            time.sleep(AFTER_KEY_S)
+        return True
+    except Exception:
+        return False
+
+
+def _type_windows(text: str) -> Optional[str]:
+    """SendInput with KEYEVENTF_UNICODE. None on success, else why not.
+
+    Every character goes as its UTF-16 code units, so a character outside the
+    Basic Multilingual Plane (most emoji) travels as its surrogate pair, which
+    is exactly what the receiving window expects. Line breaks and tabs are sent
+    as the real Enter and Tab keys: a Unicode "\\n" is not a keystroke to most
+    applications.
+    """
+    _ct, _wt, KEYBDINPUT, _MI, INPUT = _win_input_types()
+    INPUT_KEYBOARD, KEYUP, UNICODE = 1, 0x0002, 0x0004
+    VK_RETURN, VK_TAB = 0x0D, 0x09
+
+    records: list[Any] = []
 
     def key(vk: int = 0, scan: int = 0, flags: int = 0) -> None:
         record = INPUT(type=INPUT_KEYBOARD)
         record.ki = KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=flags, time=0,
-                               dwExtraInfo=0x4D4C5638)  # SKYDIVE_INPUT_TAG ('MLV8')
+                               dwExtraInfo=SKYDIVE_INPUT_TAG)
         records.append(record)
 
     for ch in text.replace("\r\n", "\n").replace("\r", "\n"):
@@ -834,16 +1057,7 @@ def _type_windows(text: str) -> Optional[str]:
 
     # In batches, with a breath between them: an application reading its
     # message queue slowly drops characters from one enormous burst.
-    batch = 64
-    for start in range(0, len(records), batch):
-        chunk = records[start:start + batch]
-        array = (INPUT * len(chunk))(*chunk)
-        sent = user32.SendInput(len(chunk), array, ctypes.sizeof(INPUT))
-        if sent != len(chunk):
-            return (f"Windows accepted {sent} of {len(chunk)} input records "
-                    f"(error {ctypes.get_last_error()})")
-        time.sleep(0.01)
-    return None
+    return _win_send_inputs(records, batch=64, pause_s=0.01)
 
 
 def _type_mac(text: str) -> Optional[str]:

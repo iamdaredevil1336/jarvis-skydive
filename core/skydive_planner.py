@@ -269,6 +269,7 @@ def build_planner_prompt(
         "Emit ONLY valid single-line commands, one per line, NO prose, NO numbering, NO markdown fences.",
         "Coordinates are normalized 0..1000 (origin top-left) OR element IDs `#N` from the current table.",
         "Verbs: move, click, double, right, drag, scroll, type, press, wait, open, focus, point, circle, arrow, highlight, note, clear, say, done.",
+        "Web/surfing strategy: prefer `open \"https://...\"` for direct websites or searches (e.g. `https://www.google.com/search?q=...` or `https://www.youtube.com/results?search_query=...`); inside an open browser use `press ctrl+l` then `type \"url_or_query\\n\"`, click links/buttons by `#N` or visible text coordinates, `scroll down 5` to surf, and `wait 800` after navigation loads.",
         f"Current Skydive mode: {mode}. Frame timestamp: {frame.captured_iso}.",
         f"User task: {task}",
     ]
@@ -613,7 +614,7 @@ class SkydiveTaskRunner:
         on_timing_log: Callable[[str], None] | None = None,
         custom_instructions_fn: Callable[[], str] | None = None,
         max_failures: int = 2,
-        max_turns: int = 8,
+        max_turns: int = 12,
         settle_s: float = 0.08,
     ):
         self.controller = controller

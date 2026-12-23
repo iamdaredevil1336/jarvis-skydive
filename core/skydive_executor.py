@@ -17,6 +17,7 @@ from __future__ import annotations
 import queue
 import threading
 import time
+import webbrowser
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Callable
@@ -30,6 +31,7 @@ from core.skydive import (
     release_held_modifiers,
 )
 from core.skydive_background import BackgroundUiaDriver
+from core.skydive_instant import normalize_web_target
 from core.skydive_safety import assess_action
 
 _OVERLAY_VERBS = frozenset({"point", "circle", "arrow", "highlight", "note", "clear_highlights"})
@@ -50,23 +52,25 @@ class ExecutorJob:
 class ScreenActDriver:
     """Default real-OS input driver backed by core.screenact & open_app."""
 
-    def move(self, target) -> Any:
-        return screenact.hover(target)
+    supports_speed: bool = True
 
-    def click(self, target, button: str = "left", clicks: int = 1) -> Any:
-        return screenact.click(target, button=button, clicks=clicks)
+    def move(self, target, *, duration: float | None = None) -> Any:
+        return screenact.hover(target, duration=duration)
 
-    def double_click(self, target) -> Any:
-        return screenact.double_click(target)
+    def click(self, target, button: str = "left", clicks: int = 1, *, move_duration: float | None = None) -> Any:
+        return screenact.click(target, button=button, clicks=clicks, move_duration=move_duration)
 
-    def right_click(self, target) -> Any:
-        return screenact.right_click(target)
+    def double_click(self, target, *, move_duration: float | None = None) -> Any:
+        return screenact.double_click(target, move_duration=move_duration)
 
-    def drag(self, start, end) -> Any:
-        return screenact.drag(start, end)
+    def right_click(self, target, *, move_duration: float | None = None) -> Any:
+        return screenact.right_click(target, move_duration=move_duration)
 
-    def scroll(self, direction: str, amount: int, target=None) -> Any:
-        return screenact.scroll(direction, amount, target=target)
+    def drag(self, start, end, *, duration: float = 0.45, move_duration: float | None = None) -> Any:
+        return screenact.drag(start, end, duration=duration, move_duration=move_duration)
+
+    def scroll(self, direction: str, amount: int, target=None, *, move_duration: float | None = None) -> Any:
+        return screenact.scroll(direction, amount, target=target, move_duration=move_duration)
 
     def type_text(self, text: str, target=None, clear_first: bool = False) -> Any:
         return screenact.type_text(text, target=target, clear_first=clear_first)
@@ -78,6 +82,19 @@ class ScreenActDriver:
         return screenact.focus_app(app_name)
 
     def open_target(self, target: str) -> Any:
+        web_url = normalize_web_target(target)
+        if web_url:
+            try:
+                opened = webbrowser.open(web_url, new=2)
+                if not opened:
+                    from actions.open_app import open_app
+                    res = open_app({"app_name": web_url})
+                    ok = "status=failed" not in str(res)
+                    return screenact.Act(ok=ok, action="open", target=web_url, detail=str(res), error="" if ok else str(res))
+                return screenact.Act(ok=True, action="open", target=web_url, detail=f"opened URL {web_url}")
+            except Exception as exc:
+                return screenact.Act(ok=False, action="open", target=web_url, error=str(exc))
+
         from actions.open_app import open_app
 
         res = open_app({"app_name": target})
@@ -328,26 +345,42 @@ class SkydiveExecutor:
                     time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             self.controller.begin_ai_action(settle_s=0.6)
             end_pos: tuple[int, int] | None = None
+            use_speed = bool(getattr(self.driver, "supports_speed", False))
+            move_dur = round(max(0.035, float(speed_prof.get("cursor_fly_ms", 220)) / 1000.0 * 0.5), 3)
+            drag_dur = max(0.10, float(speed_prof.get("drag_duration_s", 0.40)))
             try:
                 target = el if el is not None else pt
                 if action == "move":
-                    r = self.driver.move(target)
+                    r = self.driver.move(target, duration=move_dur) if use_speed else self.driver.move(target)
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "click":
-                    r = self.driver.click(target, button=str(cmd.get("button") or "left"), clicks=1)
+                    r = (
+                        self.driver.click(target, button=str(cmd.get("button") or "left"), clicks=1, move_duration=move_dur)
+                        if use_speed
+                        else self.driver.click(target, button=str(cmd.get("button") or "left"), clicks=1)
+                    )
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "double_click":
-                    r = self.driver.double_click(target)
+                    r = self.driver.double_click(target, move_duration=move_dur) if use_speed else self.driver.double_click(target)
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "right_click":
-                    r = self.driver.right_click(target)
+                    r = self.driver.right_click(target, move_duration=move_dur) if use_speed else self.driver.right_click(target)
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "drag":
                     ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), coord_space=str(cmd.get("coord_space") or "normalized"))
-                    r = self.driver.drag(target, screenact.Point(ex, ey, origin="vision", label="drag-end"))
+                    end_pt = screenact.Point(ex, ey, origin="vision", label="drag-end")
+                    r = (
+                        self.driver.drag(target, end_pt, duration=drag_dur, move_duration=move_dur)
+                        if use_speed
+                        else self.driver.drag(target, end_pt)
+                    )
                     end_pos = (ex, ey)
                 elif action == "scroll":
-                    r = self.driver.scroll(str(cmd.get("direction") or "down"), int(cmd.get("amount") or 3), target=target)
+                    r = (
+                        self.driver.scroll(str(cmd.get("direction") or "down"), int(cmd.get("amount") or 3), target=target, move_duration=move_dur)
+                        if use_speed
+                        else self.driver.scroll(str(cmd.get("direction") or "down"), int(cmd.get("amount") or 3), target=target)
+                    )
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "type":
                     r = self.driver.type_text(str(cmd.get("text") or ""), target=target, clear_first=bool(cmd.get("clear_first", False)))

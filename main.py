@@ -751,7 +751,7 @@ class JarvisLive:
             on_panic=lambda reason: self._skydive.emergency_stop(reason),
             on_mouse_poll=self._skydive.check_human_mouse_move,
             on_takeover=_on_skydive_takeover,
-            should_poll_mouse=lambda: self._skydive.effective_mode == "act" and not self._skydive.paused,
+            should_poll_mouse=lambda: self._skydive.watching_human_takeover,
         )
         self._skydive_watcher.start()
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
@@ -1697,8 +1697,8 @@ class JarvisLive:
             f"(effective={self._skydive.effective_mode.upper()}, paused={self._skydive.paused}). "
             f"Logical primary screen: {_w}x{_h} at ({_l}, {_t}).\n"
             "- If Skydive is OFF and the user asks to enable Skydive, guide them on screen, or perform desktop steps, call `skydive_control(action='set_mode', mode='auto')` first (or 'guide'/'background'/'act'/'dry_run' if specified).\n"
-            "- For multi-step screen tasks, prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`gemini-3.8-flash`), `Background` UIA (pointer-free on Windows), verification, and 2-failure stop-and-ask automatically.\n"
-            "- `auto` mode routes explanatory/how-to questions to `guide` (Cyan highlights only), safe UIA actions to `background` (without moving cursor), pointer actions to `act` (`Drive`) only when requested, and high-risk/preview steps to Amber `dry_run` or HUD CONFIRM.\n"
+            "- For multi-step screen tasks (including opening websites, web searches, clicking links, scrolling, and surfing inside the user's real browser), prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`gemini-3.8-flash`), `Background` UIA (pointer-free on Windows), Drive mouse/keyboard, verification, and 2-failure stop-and-ask automatically (or `browser_control` when isolated Playwright automation is explicitly needed).\n"
+            "- `auto` mode routes explanatory/how-to questions to `guide` (Cyan highlights only), safe UIA actions to `background` (without moving cursor), pointer/navigation actions to `act` (`Drive`) when requested, and high-risk/preview steps to Amber `dry_run` or HUD CONFIRM.\n"
             "- Coordinates `x,y,w,h` use normalized [0..1000] (left->right `x`, top->bottom `y`).\n"
         )
         from memory.config_manager import get_skydive_custom_instructions

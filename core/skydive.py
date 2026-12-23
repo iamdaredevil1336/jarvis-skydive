@@ -783,6 +783,27 @@ class SkydiveController:
         self._emit_state(snap)
         return snap
 
+    @property
+    def is_ai_acting(self) -> bool:
+        """True while AI input is running or within its post-action settle guard."""
+        now = time.monotonic()
+        with self._lock:
+            return self._ai_acting or now < self._ai_guard_until
+
+    @property
+    def watching_human_takeover(self) -> bool:
+        """True when human mouse/key takeover polling should be active."""
+        now = time.monotonic()
+        with self._lock:
+            return (
+                self._state.mode != "off"
+                and self._state.effective_mode == "act"
+                and not self._state.paused
+                and not self._state.stopped_locked
+                and not self._ai_acting
+                and now >= self._ai_guard_until
+            )
+
     def begin_ai_action(self, settle_s: float = 0.5) -> None:
         """Mark the start of an automated pointer/keyboard action."""
         with self._lock:

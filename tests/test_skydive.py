@@ -1526,6 +1526,157 @@ class SkydiveActionToolTests(unittest.TestCase):
         ex, ey, _, _ = normalized_to_logical(800, 800)
         self.assertFalse(ctrl.check_human_mouse_move(ex, ey))
 
+    def test_mouse_takeover_guard_and_tagged_win_sendinput(self):
+        # 1) Controller suppresses takeover polling while AI is acting
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        self.assertTrue(ctrl.watching_human_takeover)
+        ctrl.begin_ai_action(settle_s=0.4)
+        self.assertTrue(ctrl.is_ai_acting)
+        self.assertFalse(ctrl.watching_human_takeover)
+        ctrl.end_ai_action(cursor_pos=(300, 300), watch_s=2.0)
+        # During post-action settle guard window, takeover poll stays paused
+        self.assertFalse(ctrl.watching_human_takeover)
+
+        # 2) Tagged Win32 mouse & shortcut builders tag SKYDIVE_INPUT_TAG cleanly
+        sent_batches = []
+        with mock.patch.object(screenact, "_win_send_inputs", side_effect=lambda recs, **kw: (sent_batches.append(list(recs)), None)[1]):
+            if sys.platform == "win32":
+                self.assertTrue(screenact._click_windows(button="left", clicks=1))
+                self.assertTrue(screenact._wheel_windows(amount=-360, horizontal=False))
+                self.assertTrue(screenact._press_windows(["ctrl", "l"], presses=1))
+                self.assertGreaterEqual(len(sent_batches), 3)
+                # Click batch (down + up)
+                self.assertEqual(sent_batches[0][0].mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+                # Negative wheel delta masked cleanly into uint32 DWORD
+                self.assertEqual(sent_batches[1][0].mi.mouseData, (-360) & 0xFFFFFFFF)
+                self.assertEqual(sent_batches[1][0].mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+                # Ctrl+L shortcut batch carries SKYDIVE_INPUT_TAG
+                self.assertEqual(sent_batches[2][0].ki.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+            else:
+                rec = screenact._win_make_mouse_input(dx=10, dy=20, mouse_data=-120, flags=0x0800)
+                self.assertEqual(rec.mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+                self.assertEqual(rec.mi.mouseData, (-120) & 0xFFFFFFFF)
+
+    def test_web_opening_search_and_surfing_pipeline(self):
+        from PIL import Image, ImageDraw
+        from actions import open_app as open_app_mod
+        from core.skydive_executor import ScreenActDriver, SkydiveExecutor
+        from core.skydive_instant import match_instant, normalize_web_target
+        from core.skydive_parser import LineParser
+        from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
+
+        # URL/domain normalization preserves sites and ignores local filenames
+        self.assertEqual(normalize_web_target("youtube.com"), "https://youtube.com")
+        self.assertEqual(normalize_web_target("www.github.com/trending"), "https://www.github.com/trending")
+        self.assertEqual(normalize_web_target("localhost:8080/health"), "http://localhost:8080/health")
+        self.assertIsNone(normalize_web_target("notes.txt"))
+        self.assertIsNone(normalize_web_target("main.py"))
+
+        # Instant commands for websites, search, and browser address bar
+        cmds_site = match_instant("go to youtube", os_name="Windows")
+        self.assertIsNotNone(cmds_site)
+        self.assertEqual(cmds_site[0]["action"], "open")
+        self.assertEqual(cmds_site[0]["target"], "https://www.youtube.com")
+
+        cmds_yt = match_instant("search youtube for lo-fi beats", os_name="Windows")
+        self.assertIsNotNone(cmds_yt)
+        self.assertEqual(cmds_yt[0]["action"], "open")
+        self.assertIn("youtube.com/results?search_query=lo-fi+beats", cmds_yt[0]["target"])
+
+        cmds_ggl = match_instant("google python 3.14 features", os_name="Windows")
+        self.assertIsNotNone(cmds_ggl)
+        self.assertIn("google.com/search?q=python+3.14+features", cmds_ggl[0]["target"])
+
+        cmds_addr = match_instant("address bar", os_name="Windows")
+        self.assertEqual(cmds_addr[0]["keys"], "ctrl+l")
+
+        # Strict LineParser accepts open URLs and browser surfing lines cleanly
+        p = LineParser()
+        parsed = p.feed('open "https://www.google.com/search?q=skydive"\npress ctrl+l\nscroll down 5\n')
+        self.assertEqual([c["action"] for c in parsed], ["open", "press", "scroll"])
+        self.assertEqual(p.errors, [])
+
+        # open_app & ScreenActDriver.open_target route websites directly to webbrowser.open
+        with mock.patch("webbrowser.open", return_value=True) as m_wb:
+            res_oa = open_app_mod.open_app({"app_name": "reddit.com"})
+            self.assertIn("status=done", res_oa)
+            self.assertIn("url=https://reddit.com", res_oa)
+            drv = ScreenActDriver()
+            act_url = drv.open_target("wikipedia.org/wiki/Python")
+            self.assertTrue(act_url.ok)
+            self.assertEqual(m_wb.call_count, 2)
+
+        # Multi-step web surfing loop in SkydiveTaskRunner (open -> scroll -> click link -> done)
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        frames = []
+        for idx, col in enumerate([
+            (20, 20, 25), (40, 70, 120), (80, 120, 200),
+            (140, 60, 40), (30, 150, 90), (200, 180, 60),
+        ]):
+            img = Image.new("RGB", (120, 80), col)
+            ImageDraw.Draw(img).rectangle([5 + idx * 12, 10, 65 + idx * 5, 50], fill=(250, 250, 250))
+            frames.append((img, {"left": 0, "top": 0, "width": 120, "height": 80}, 1.0))
+
+        class FakeSurfDriver:
+            def __init__(self):
+                self.actions = []
+            def open_target(self, target):
+                self.actions.append(("open", target))
+                return screenact.Act(ok=True, action="open", detail=target)
+            def scroll(self, direction, amount, target=None):
+                self.actions.append(("scroll", direction, amount))
+                return screenact.Act(ok=True, action="scroll")
+            def click(self, target, button="left", clicks=1):
+                self.actions.append(("click", getattr(target, "x", None), getattr(target, "y", None)))
+                return screenact.Act(ok=True, action="click")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def type_text(self, t, target=None, clear_first=False): return screenact.Act(ok=True, action="type")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+
+        surf_drv = FakeSurfDriver()
+        ex = SkydiveExecutor(ctrl, driver=surf_drv)
+        hist = ScreenHistory()
+        cap_idx = {"i": 0}
+
+        def next_cap():
+            k = min(cap_idx["i"], len(frames) - 1)
+            cap_idx["i"] += 1
+            return frames[k]
+
+        turn_scripts = [
+            'open "https://www.youtube.com/results?search_query=space"\n',
+            "scroll down 4\nclick 500 500\ndone\n",
+        ]
+        planner = VisionPlanner(
+            ctrl,
+            ex,
+            model_fn=lambda: "gemini-3.8-flash",
+            stream_fn=lambda m, pr, fr, ce: [turn_scripts.pop(0) if turn_scripts else "done\n"],
+        )
+        runner = SkydiveTaskRunner(
+            ctrl,
+            ex,
+            planner,
+            hist,
+            capture_fn=next_cap,
+            own_rects_fn=lambda: [],
+            settle_s=0.0,
+            max_turns=6,
+        )
+        try:
+            with mock.patch("core.skydive_planner.screenview.look", return_value=None), \
+                 mock.patch.object(screenview, "look", return_value=None):
+                res = runner.run_task("open youtube space videos scroll down and click first video", mode="act")
+            self.assertTrue(res.ok, f"summary={res.summary} history={res.history}")
+            self.assertEqual(res.status, "done")
+            self.assertEqual([a[0] for a in surf_drv.actions], ["open", "scroll", "click"])
+        finally:
+            ex.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
