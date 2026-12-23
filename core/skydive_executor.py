@@ -256,7 +256,8 @@ class SkydiveExecutor:
 
         # In guide or dry_run, convert pointer/input commands to overlay guidance/preview.
         if eff_mode in ("guide", "dry_run"):
-            color = "amber" if eff_mode == "dry_run" else str(cmd.get("color") or "cyan")
+            default_col = getattr(self.controller, "guide_color", "cyan")
+            color = "amber" if eff_mode == "dry_run" else str(cmd.get("color") or default_col or "cyan")
             prefix = "DRY-RUN: " if eff_mode == "dry_run" else ""
             lbl = f"{prefix}{cmd.get('label') or cmd.get('target') or action.upper()}".strip()
             lx, ly, lw, lh = self._resolve_geometry(cmd)
@@ -426,17 +427,19 @@ class SkydiveExecutor:
     def _emit_overlay_cmd(self, cmd: dict) -> dict[str, Any]:
         action = cmd["action"]
         cs = str(cmd.get("coord_space") or "normalized")
+        default_col = getattr(self.controller, "guide_color", "cyan")
+        color = str(cmd.get("color") or default_col or "cyan")
         if action == "arrow":
             x1, y1, _, _ = normalized_to_logical(float(cmd["x1"]), float(cmd["y1"]), coord_space=cs)
             x2, y2, _, _ = normalized_to_logical(float(cmd["x2"]), float(cmd["y2"]), coord_space=cs)
-            payload = {"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "w": 0, "h": 0, "label": str(cmd.get("label") or ""), "color": str(cmd.get("color") or "cyan"), "step": cmd.get("step"), "aid": cmd.get("aid")}
+            payload = {"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "w": 0, "h": 0, "label": str(cmd.get("label") or ""), "color": color, "step": cmd.get("step"), "aid": cmd.get("aid")}
         elif action == "circle":
             r = float(cmd.get("r") or 28.0)
             lx, ly, lw, lh = normalized_to_logical(float(cmd.get("x", 500)), float(cmd.get("y", 500)), r * 2, r * 2, coord_space=cs)
-            payload = {"kind": "ring", "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or ""), "color": str(cmd.get("color") or "cyan"), "step": cmd.get("step"), "aid": cmd.get("aid")}
+            payload = {"kind": "ring", "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or ""), "color": color, "step": cmd.get("step"), "aid": cmd.get("aid")}
         else:
             lx, ly, lw, lh = self._resolve_geometry(cmd)
             kind = "ring" if action == "point" else ("note" if action == "note" else "box")
-            payload = {"kind": kind, "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or cmd.get("text") or ""), "color": str(cmd.get("color") or "cyan"), "step": cmd.get("step"), "aid": cmd.get("aid")}
+            payload = {"kind": kind, "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or cmd.get("text") or ""), "color": color, "step": cmd.get("step"), "aid": cmd.get("aid")}
         self._send_overlay(payload)
         return {"ok": True, "action": action, "payload": payload}

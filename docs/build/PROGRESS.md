@@ -1,13 +1,10 @@
 # Mark LVIII Live Progress
 
-- **Current task ID & status:** `P3` (`COMPLETE`, waiting user approval for `P4`) — Phase 3 experience (`P3.1`–`P3.3`) complete and verified.
+- **Current task ID & status:** `P4.2` (`in_progress`) — Dry-run mode (`core/skydive.py`, `core/skydive_executor.py`, `core/skydive_planner.py`, `gui/skydive_overlay.py`, `tests/test_skydive.py`): render numbered amber plan marks (`point`, `highlight`, `note`, step list) on overlay & floating panel while guaranteeing zero OS input events sent.
 - **Done so far:**
-  - Phase 1 complete (`40ef62f`..`05d7195`, all `P1.1`–`P1.8` ticked).
-  - Phase 2 complete (`87fb5c8`..`7244780`, all `P2.1`–`P2.5` ticked).
-  - `P3.1` (`4a52393`) — `SkydiveFloatingBar` upgraded top-center panel (`step`, `transcript`, `mic mute`, `STOP`->panic).
-  - `P3.2` (`c0adbef`) — `core/skydive_early.py` (`PartialSpeechRouter`), `Ctrl+D` Voice/Text switch in same session, audio suppression in Text mode, early reversible actions & verbal corrections.
-  - `P3.3` (committing) — Separate animated AI cursor on `SkydiveAnnotationOverlay` + `SKYDIVE_SPEEDS` (`deliberate`/`balanced`/`fast`) persisted in `memory/config_manager.py`, executed in `SkydiveExecutor`, and exposed via `SPD` pill on `SkydiveFloatingBar`.
-- **Files being edited now:** `none` (`P3` complete; waiting for user approval before `P4.1`)
-- **Next exact step:** Wait for user approval to start **P4.1 — Guide annotations upgrade** (per-mark close button, `"clear"`, selectable colors).
-- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `21/21 OK` (`2.424s`); `py_compile` (`107` files OK); `real_db_task_episodes: 14`.
+  - Phase 1–3 complete (`40ef62f`..`c36c335`).
+  - `P4.1` (committing) — Guide annotations upgrade (per-mark `×` dismiss buttons, `arrow`/`note` drawing, `clear`, selectable `GUIDE_COLORS` & `COL`/`CLEAR` panel controls).
+- **Files being edited now:** `core/skydive.py`, `core/skydive_executor.py`, `gui/skydive_overlay.py`, `tests/test_skydive.py`
+- **Next exact step:** Commit `[P4.1]`, add `dry_run_steps` plan list to `SkydiveController`, numbered `DRY-RUN:` overlay/panel rendering + zero-driver guarantee across all actions (incl. `open`, `focus_app`, `press`, `type`, `scroll`, `click`, `drag`) in `SkydiveExecutor`, test in `tests/test_skydive.py`, tick `P4.2`, and commit `[P4.2]`.
+- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `21/21 OK` (`2.961s`).
 - **Open problems & questions for user:** Pending user decision on the 14 historical test episodes in `memory/jarvis_memory.db`.

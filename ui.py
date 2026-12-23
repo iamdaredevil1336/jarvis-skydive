@@ -433,6 +433,14 @@ class JarvisUI:
     def on_skydive_speed_cycle(self, cb):
         self._win.on_skydive_speed_cycle = cb
 
+    @property
+    def on_skydive_color_cycle(self):
+        return self._win.on_skydive_color_cycle
+
+    @on_skydive_color_cycle.setter
+    def on_skydive_color_cycle(self, cb):
+        self._win.on_skydive_color_cycle = cb
+
     def set_skydive_state(self, state: dict) -> None:
         """Thread-safe: update floating Skydive bar and drawer badge."""
         self._win._skydive_state_sig.emit(dict(state or {}))

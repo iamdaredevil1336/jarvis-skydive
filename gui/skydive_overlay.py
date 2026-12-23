@@ -54,6 +54,10 @@ def apply_exclude_from_capture(widget: QWidget) -> bool:
 
 def _palette_for_color(name: str) -> QColor:
     key = str(name or "cyan").strip().lower()
+    if key.startswith("#"):
+        qc = QColor(key)
+        if qc.isValid():
+            return qc
     if key in ("green", "act"):
         return QColor(C.GREEN)
     if key in ("amber", "warn", "dry_run"):
@@ -62,11 +66,48 @@ def _palette_for_color(name: str) -> QColor:
         return QColor(C.RED)
     if key in ("orange", "acc"):
         return QColor(C.ACC)
+    if key in ("purple", "magenta", "violet"):
+        return QColor("#C084FC")
+    if key in ("blue", "sky"):
+        return QColor("#38BDF8")
+    if key in ("white", "slate"):
+        return QColor(C.WHITE)
     return QColor(C.PRI)
+
+
+class _AnnotationCloseBtn(QPushButton):
+    """Tiny always-on-top clickable dismiss button for one Guide mark."""
+
+    def __init__(self, aid: str, color: QColor, on_close):
+        super().__init__("×")
+        self.aid = aid
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowDoesNotAcceptFocus
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setFixedSize(18, 18)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setToolTip("Dismiss this mark")
+        self.setFont(px_font(11, QFont.Weight.Bold))
+        col_hex = color.name()
+        self.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL}; color: {C.WHITE}; border: 1px solid {col_hex}; padding: 0; }}"
+            f"QPushButton:hover {{ background: {C.RED}; border-color: {C.RED}; }}"
+        )
+        self.clicked.connect(lambda: on_close(self.aid))
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        apply_exclude_from_capture(self)
 
 
 class SkydiveAnnotationOverlay(QWidget):
     """Transparent click-through overlay spanning the desktop for live highlights."""
+
+    annotation_closed = pyqtSignal(str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -81,6 +122,7 @@ class SkydiveAnnotationOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._items: list[dict] = []
+        self._close_btns: dict[str, _AnnotationCloseBtn] = {}
         self._ai_cursor: dict | None = None
         self._desktop_rect: tuple[int, int, int, int] = virtual_logical_rect()
         self._prev_dirty: QRect = QRect()
@@ -105,6 +147,8 @@ class SkydiveAnnotationOverlay(QWidget):
             "kind": str(payload.get("kind") or "box").lower(),
             "x": int(payload.get("x", 0)),
             "y": int(payload.get("y", 0)),
+            "x2": int(payload.get("x2", payload.get("x", 0))),
+            "y2": int(payload.get("y2", payload.get("y", 0))),
             "w": max(0, int(payload.get("w", 0))),
             "h": max(0, int(payload.get("h", 0))),
             "label": label,
@@ -115,7 +159,11 @@ class SkydiveAnnotationOverlay(QWidget):
         }
         self._items = [it for it in self._items if it["aid"] != aid]
         self._items.append(item)
+        old_btn = self._close_btns.pop(aid, None)
+        if old_btn is not None:
+            old_btn.close()
         self._sync_geometry()
+        self._ensure_close_btn(item)
         if not self.isVisible():
             self.show()
             apply_exclude_from_capture(self)
@@ -123,8 +171,49 @@ class SkydiveAnnotationOverlay(QWidget):
             self._tick.start()
         self._update_dirty()
 
+    def _ensure_close_btn(self, it: dict) -> None:
+        aid = it["aid"]
+        btn = _AnnotationCloseBtn(aid, _palette_for_color(it["color"]), self.remove_annotation)
+        # Position near the top-right corner of box / beside ring or arrow start
+        lx = int(it["x"])
+        ly = int(it["y"])
+        w = max(0, int(it["w"]))
+        btn_x = lx + w + 4 if w > 0 else lx + 28
+        btn_y = max(4, ly - 22)
+        btn.move(btn_x, btn_y)
+        btn.show()
+        self._close_btns[aid] = btn
+
+    def remove_annotation(self, aid: str) -> bool:
+        """Dismiss a single annotation mark by id and close its `×` button."""
+        before = len(self._items)
+        self._items = [it for it in self._items if it["aid"] != aid]
+        btn = self._close_btns.pop(aid, None)
+        if btn is not None:
+            btn.close()
+        removed = len(self._items) < before
+        if not self._items and self._ai_cursor is None:
+            self._prev_dirty = QRect()
+            self._tick.stop()
+            if self.isVisible():
+                self.hide()
+        else:
+            self._update_dirty()
+        if removed:
+            self.annotation_closed.emit(aid)
+        return removed
+
+    def close_button_count(self) -> int:
+        return len(self._close_btns)
+
+    def dismiss_button(self, aid: str) -> QPushButton | None:
+        return self._close_btns.get(aid)
+
     def clear_annotations(self) -> None:
         self._items.clear()
+        for btn in list(self._close_btns.values()):
+            btn.close()
+        self._close_btns.clear()
         self._ai_cursor = None
         self._prev_dirty = QRect()
         self._tick.stop()
@@ -239,7 +328,15 @@ class SkydiveAnnotationOverlay(QWidget):
 
     def _on_tick(self) -> None:
         now = time.monotonic()
-        self._items = [it for it in self._items if it["expires"] > now]
+        kept: list[dict] = []
+        for it in self._items:
+            if it["expires"] > now:
+                kept.append(it)
+            else:
+                btn = self._close_btns.pop(it["aid"], None)
+                if btn is not None:
+                    btn.close()
+        self._items = kept
         if self._ai_cursor is not None and self._ai_cursor["expires"] <= now:
             self._ai_cursor = None
         if not self._items and self._ai_cursor is None:
@@ -248,6 +345,12 @@ class SkydiveAnnotationOverlay(QWidget):
             self.hide()
             return
         self._update_dirty()
+
+    def closeEvent(self, event):
+        for btn in list(self._close_btns.values()):
+            btn.close()
+        self._close_btns.clear()
+        super().closeEvent(event)
 
     def paintEvent(self, event):
         if not self._items and self._ai_cursor is None:
@@ -263,7 +366,22 @@ class SkydiveAnnotationOverlay(QWidget):
             pulse = 0.72 + 0.28 * abs((now * 2.4) % 2.0 - 1.0)
             pen_col = with_alpha(col, 0.92 * pulse)
 
-            if kind in ("ring", "cursor") or (w <= 0 and h <= 0):
+            if kind == "arrow":
+                x2, y2, _, _ = self._to_widget_rect(it.get("x2", it["x"]), it.get("y2", it["y"]), 0, 0)
+                p.setPen(QPen(pen_col, 3.0))
+                p.drawLine(QPointF(lx, ly), QPointF(x2, y2))
+                import math
+                ang = math.atan2(y2 - ly, x2 - lx)
+                head = QPolygonF([
+                    QPointF(x2, y2),
+                    QPointF(x2 - 14.0 * math.cos(ang - 0.45), y2 - 14.0 * math.sin(ang - 0.45)),
+                    QPointF(x2 - 14.0 * math.cos(ang + 0.45), y2 - 14.0 * math.sin(ang + 0.45)),
+                ])
+                p.setBrush(pen_col)
+                p.drawPolygon(head)
+                label_anchor_x = int(lx)
+                label_anchor_y = int(ly - 26)
+            elif kind in ("ring", "cursor") or (w <= 0 and h <= 0):
                 cx = lx + (w / 2.0 if w > 0 else 0.0)
                 cy = ly + (h / 2.0 if h > 0 else 0.0)
                 r_outer = 24.0 + 4.0 * pulse
@@ -358,6 +476,8 @@ class SkydiveFloatingBar(QWidget):
     mic_mute_toggled = pyqtSignal(bool)
     channel_toggled = pyqtSignal()
     speed_cycle_requested = pyqtSignal()
+    color_cycle_requested = pyqtSignal()
+    clear_annotations_requested = pyqtSignal()
     text_submitted = pyqtSignal(str)
     stop_requested = pyqtSignal()
 
@@ -378,6 +498,7 @@ class SkydiveFloatingBar(QWidget):
         self._muted = False
         self._input_channel = "voice"
         self._speed = "balanced"
+        self._guide_color = "cyan"
         self._screen_sharing = False
         self._stream_target = ""
         self._drag_offset: QPoint | None = None
@@ -416,6 +537,10 @@ class SkydiveFloatingBar(QWidget):
         self._btn_channel.setToolTip("Switch Voice / Text mode in same session  [Ctrl+D]")
         self._btn_speed = self._mk_btn("SPD:BAL", lambda: self.speed_cycle_requested.emit())
         self._btn_speed.setToolTip("Cycle action speed: Deliberate → Balanced → Fast")
+        self._btn_color = self._mk_btn("COL:CYAN", lambda: self.color_cycle_requested.emit())
+        self._btn_color.setToolTip("Cycle Guide mark color")
+        self._btn_clear = self._mk_btn("CLEAR", lambda: self.clear_annotations_requested.emit())
+        self._btn_clear.setToolTip("Clear all on-screen Guide marks")
         self._btn_mic = self._mk_btn("MIC ON", self._emit_mic_toggle)
         self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
         self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
@@ -427,6 +552,8 @@ class SkydiveFloatingBar(QWidget):
             self._btn_dry,
             self._btn_channel,
             self._btn_speed,
+            self._btn_color,
+            self._btn_clear,
             self._btn_mic,
             self._btn_pause,
             self._btn_stop,
@@ -521,6 +648,8 @@ class SkydiveFloatingBar(QWidget):
         if "speed" in state:
             sp = str(state.get("speed") or "balanced").strip().lower()
             self._speed = sp if sp in ("deliberate", "balanced", "fast") else "balanced"
+        if "guide_color" in state:
+            self._guide_color = str(state.get("guide_color") or "cyan").strip().lower()
         self._screen_sharing = bool(state.get("screen_sharing", False)) and not self._paused and self._mode != "off"
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
@@ -603,6 +732,16 @@ class SkydiveFloatingBar(QWidget):
         self._btn_speed.setStyleSheet(
             f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED}; border: 1px solid {C.BORDER_B}; padding: 0 7px; }}"
             f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
+        g_qcol = _palette_for_color(self._guide_color).name()
+        self._btn_color.setText(f"COL:{self._guide_color.upper()[:6]}")
+        self._btn_color.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {g_qcol}; border: 1px solid {g_qcol}; padding: 0 7px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
+        self._btn_clear.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED}; border: 1px solid {C.BORDER_B}; padding: 0 7px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; border-color: {C.PRI}; }}"
         )
         self._btn_mic.setText("MIC MUTED" if self._muted else "MIC ON")
         mic_col = C.RED if self._muted else C.GREEN

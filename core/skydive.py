@@ -282,6 +282,7 @@ class SkydiveState:
     muted: bool = False
     input_channel: str = "voice"  # "voice" | "text"
     speed: str = "balanced"  # "deliberate" | "balanced" | "fast"
+    guide_color: str = "cyan"
     active_task: str = ""
 
 
@@ -343,6 +344,7 @@ class SkydiveController:
                 "muted": self._state.muted,
                 "input_channel": self._state.input_channel,
                 "speed": self._state.speed,
+                "guide_color": self._state.guide_color,
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
@@ -589,6 +591,31 @@ class SkydiveController:
             cur = self._state.speed
         idx = SKYDIVE_SPEEDS.index(cur) if cur in SKYDIVE_SPEEDS else 1
         return self.set_speed(SKYDIVE_SPEEDS[(idx + 1) % len(SKYDIVE_SPEEDS)])
+
+    GUIDE_COLORS = ("cyan", "amber", "green", "orange", "purple", "blue")
+
+    @property
+    def guide_color(self) -> str:
+        with self._lock:
+            return self._state.guide_color
+
+    def set_guide_color(self, color: str) -> str:
+        c = str(color or "cyan").strip().lower()
+        if not c or (c not in self.GUIDE_COLORS and not (c.startswith("#") and len(c) in (4, 7))):
+            c = "cyan"
+        with self._lock:
+            if self._state.guide_color == c:
+                return c
+            self._state.guide_color = c
+            snap = self.snapshot()
+        self._emit_state(snap)
+        return c
+
+    def cycle_guide_color(self) -> str:
+        with self._lock:
+            cur = self._state.guide_color
+        idx = self.GUIDE_COLORS.index(cur) if cur in self.GUIDE_COLORS else 0
+        return self.set_guide_color(self.GUIDE_COLORS[(idx + 1) % len(self.GUIDE_COLORS)])
 
     def emit_ai_cursor(
         self,

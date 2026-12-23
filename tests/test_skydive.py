@@ -937,17 +937,28 @@ class SkydiveOverlayQtTests(unittest.TestCase):
                 {"aid": "a1", "kind": "box", "x": -960, "y": 300, "w": 220, "h": 80, "label": "A" * 90, "step": 1, "color": "cyan", "ttl_s": 5.0}
             )
             overlay.add_annotation(
-                {"aid": "a2", "kind": "ring", "x": 450, "y": 300, "label": "Here", "color": "green", "ttl_s": 5.0}
+                {"aid": "a2", "kind": "arrow", "x": 200, "y": 200, "x2": 450, "y2": 300, "label": "Here", "color": "purple", "ttl_s": 5.0}
             )
             overlay.move_ai_cursor({"x": 450, "y": 300, "label": "Click Here", "color": "green", "duration_ms": 120})
         self.assertEqual(overlay.annotation_count(), 2)
+        self.assertEqual(overlay.close_button_count(), 2)
         self.assertIsNotNone(overlay._ai_cursor)
         self.assertLessEqual(len(overlay._items[0]["label"]), 64)
         self.assertFalse(overlay._dirty_rect().isEmpty())
         pm = overlay.grab()
         self.assertFalse(pm.isNull())
+
+        # Clicking per-mark close ('×') dismisses only that mark
+        btn_a1 = overlay.dismiss_button("a1")
+        self.assertIsNotNone(btn_a1)
+        btn_a1.click()
+        self.assertEqual(overlay.annotation_count(), 1)
+        self.assertEqual(overlay.close_button_count(), 1)
+        self.assertIsNone(overlay.dismiss_button("a1"))
+
         overlay.clear_annotations()
         self.assertEqual(overlay.annotation_count(), 0)
+        self.assertEqual(overlay.close_button_count(), 0)
         self.assertIsNone(overlay._ai_cursor)
         overlay.close()
 
@@ -956,12 +967,16 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         mutes = []
         channels = []
         speeds = []
+        colors = []
+        clears = []
         submitted = []
         stops = []
         bar.mode_requested.connect(requested.append)
         bar.mic_mute_toggled.connect(mutes.append)
         bar.channel_toggled.connect(lambda: channels.append(True))
         bar.speed_cycle_requested.connect(lambda: speeds.append(True))
+        bar.color_cycle_requested.connect(lambda: colors.append(True))
+        bar.clear_annotations_requested.connect(lambda: clears.append(True))
         bar.text_submitted.connect(submitted.append)
         bar.stop_requested.connect(lambda: stops.append(True))
         bar.set_state({
@@ -989,13 +1004,18 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         self.assertEqual(channels, [True])
         bar._btn_speed.click()
         self.assertEqual(speeds, [True])
+        bar._btn_color.click()
+        self.assertEqual(colors, [True])
+        bar._btn_clear.click()
+        self.assertEqual(clears, [True])
         bar._btn_mic.click()
         self.assertEqual(mutes, [True])
-        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "input_channel": "text", "speed": "fast", "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "input_channel": "text", "speed": "fast", "guide_color": "purple", "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
         self.assertIn("SCREEN PRIVATE", bar._share_pill.text())
         self.assertEqual(bar._btn_mic.text(), "MIC MUTED")
         self.assertEqual(bar._btn_channel.text(), "TEXT")
         self.assertEqual(bar._btn_speed.text(), "SPD:FAST")
+        self.assertEqual(bar._btn_color.text(), "COL:PURPLE")
         self.assertTrue(bar._quick_input.isVisible())
         bar._quick_input.setText("scroll down")
         bar._submit_quick_input()

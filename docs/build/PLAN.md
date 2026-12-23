@@ -61,7 +61,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 
 ## Phase 4 (`P4`): Modes
 
-- [ ] **P4.1 — Guide annotations upgrade**
+- [x] **P4.1 — Guide annotations upgrade**
   - Marks and notes only (`never input`): add per-mark close (`×`) button on `SkydiveAnnotationOverlay`, `"clear"` command removing all, and selectable annotation colors.
 - [ ] **P4.2 — Dry-run mode**
   - Show planned steps (`point`, `highlight`, `note`, step list) cleanly on overlay/panel while guaranteeing zero OS input events sent.

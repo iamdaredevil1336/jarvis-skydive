@@ -708,6 +708,7 @@ class JarvisLive:
         self.ui.on_mute_changed = self._skydive.set_muted_state
         self.ui.on_skydive_channel_toggle = self._skydive.toggle_input_channel
         self.ui.on_skydive_speed_cycle = self._skydive.cycle_speed
+        self.ui.on_skydive_color_cycle = self._skydive.cycle_guide_color
         self._skydive.set_muted_state(self.ui.muted)
         self.ui.set_skydive_state(self._skydive.snapshot())
 

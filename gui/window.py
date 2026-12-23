@@ -164,6 +164,7 @@ class MainWindow(QMainWindow):
         self.on_skydive_panic        = None  # callable: () -> None
         self.on_skydive_channel_toggle = None  # callable: () -> str ("voice" | "text")
         self.on_skydive_speed_cycle   = None  # callable: () -> str ("deliberate" | "balanced" | "fast")
+        self.on_skydive_color_cycle   = None  # callable: () -> str ("cyan" | "amber" | ...)
         self.on_mute_changed         = None  # callable: (muted: bool) -> None
         self._skydive_overlay = None
         self._skydive_bar     = None
@@ -2595,9 +2596,19 @@ class MainWindow(QMainWindow):
                 bar.mic_mute_toggled.connect(lambda m: self._set_muted(m))
                 bar.channel_toggled.connect(self._toggle_input_channel)
                 bar.speed_cycle_requested.connect(self._cycle_skydive_speed)
+                bar.color_cycle_requested.connect(self._cycle_skydive_color)
+                bar.clear_annotations_requested.connect(self._on_skydive_clear)
                 bar.text_submitted.connect(self._submit_skydive_text)
                 bar.stop_requested.connect(self._emit_skydive_panic)
                 self._skydive_bar = bar
+
+    def _cycle_skydive_color(self) -> None:
+        if self.on_skydive_color_cycle:
+            try:
+                col = self.on_skydive_color_cycle()
+                self._log.append_log(f"SYS: Skydive Guide color → {str(col).upper()}.")
+            except Exception as e:
+                self._log.append_log(f"ERR: Skydive color change failed — {e}")
 
     def _cycle_skydive_speed(self) -> None:
         if self.on_skydive_speed_cycle:
