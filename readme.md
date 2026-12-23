@@ -145,6 +145,29 @@ It's not just an assistant — it's an extension of your digital life.
 
 ---
 
+## 🪂 Mark LVIII — Skydive for Windows
+
+**Skydive** turns JARVIS into a real-time screen copilot: talk or type (`Ctrl+D`), share screen diffs only when pixels change (with JARVIS's own HUD masked/excluded), and choose whether JARVIS guides you with click-through highlights or operates apps directly while you stay in total control.
+
+### Controls & Hotkeys
+- **`Ctrl+Shift+Space`**: Toggle the top-center floating Skydive panel (shows active mode, screen-sharing target, current step, live transcript snippet, Voice/Text channel, speed preset, Guide color, Clear, Mic Mute, Pause, Stop). Always boots **OFF** on restart.
+- **`Ctrl+D`**: Switch seamlessly between **Voice** (spoken + logged replies) and **Text** (mic muted, replies on screen) inside the same Live session.
+- **`2×Esc` (within 1s) or `STOP`**: Instant emergency stop — cancels the planner stream, drains the executor queue, releases held modifiers, and locks actuation until *you* resume directly.
+
+### Modes & Safety Guarantees
+| Mode | Behavior | Pointer / OS Input |
+|---|---|---|
+| **Auto** | Routes `"how do I..."` questions to **Guide**, previews/destructive steps to **Dry-run**, and action requests to **Background** (when UIA is available) or **Drive**. | Adaptive |
+| **Guide** *(Cyan)* | Draws click-through boxes, rings, arrows, and notes with per-mark `×` close buttons, selectable colors, and `clear`. | **Never moves mouse or types** |
+| **Dry-run** *(Amber)* | Streams numbered `DRY-RUN:` overlays and panel plan preview. | **Zero OS input sent** |
+| **Background** *(UIA)* | Acts via Windows UI Automation (`Invoke`, `SelectionItem`, `Toggle`, `Value`, `Scroll`) without moving your mouse pointer; prompts confirmation before switching to **Drive** if a control lacks UIA. | Pointer-free UIA |
+| **Drive** *(Green)* | Full mouse/keyboard actuation (`UIA → OCR → coords` targeting) with animated separate AI cursor & speed presets (`Deliberate`, `Balanced`, `Fast`). Any physical human mouse/keyboard input pauses Drive at once. | Real OS input (pauses on human takeover) |
+
+* **Code-enforced safety:** Password/protected fields are blocked from reads and typing (`ValuePattern` & `SendInput`), screen text reaches models inside `<<<UNTRUSTED source=screen>>>`, send/delete/pay/credentials/window-close trigger an auto-cancelling HUD Confirm banner, and failed verification stops after 2 tries to ask you.
+* **Custom instructions & telemetry:** Configure session-wide Skydive instructions in ⚙ **CUSTOMISE ASSISTANT** and view secret-safe per-step timing (`capture_ms`, `model_ms`, `action_ms`, `app_response_ms`). See [MANUAL_TEST_CHECKLIST.md](docs/build/MANUAL_TEST_CHECKLIST.md) for OS verification steps.
+
+---
+
 ## 🆕 What's New in Mark LVII
 
 No new dependency. Everything below is built from what the app already had: the
@@ -970,7 +993,19 @@ Mark LVII/
 │   ├── audio_devices.py      # Microphone / speaker list — filtered, measured, resolved by name
 │   ├── plugin_loader.py      # Plugin engine — discovery, validation, crash isolation
 │   ├── action_loader.py      # Bundled-action engine — the built-in twin of plugin_loader
-│   └── wake_word.py          # Local "Hey Jarvis" detector — own thread, offline, opt-in
+│   ├── wake_word.py          # Local "Hey Jarvis" detector — own thread, offline, opt-in
+│   ├── skydive.py            # Skydive controller, Auto router, speed/color/safety coordination
+│   ├── skydive_parser.py     # Strict 19-verb streaming LineParser
+│   ├── skydive_executor.py   # Single cancellable FIFO queue + UIA -> OCR -> coords targeting
+│   ├── skydive_instant.py    # Deterministic fast-path instant command matcher
+│   ├── skydive_planner.py    # Streaming vision planner (gemini-3.8-flash), ScreenHistory & verifier
+│   ├── skydive_background.py # Pointer-free Windows UI Automation pattern driver
+│   ├── skydive_early.py      # Partial speech early reversible router & live verbal corrections
+│   ├── skydive_safety.py     # Code-level risk checks, password block & untrusted screen wrapper
+│   └── skydive_hooks.py      # Tagged SendInput + Win32 WH_KEYBOARD_LL/WH_MOUSE_LL takeover & 2×Esc
+├── gui/skydive_overlay.py    # Click-through multi-monitor DPI overlay, per-mark close, AI cursor, top-center bar
+├── actions/skydive_control.py# Skydive tool surface (never imports Qt widgets)
+├── tests/test_skydive.py     # Offline unit & Qt widget test suite
 └── config/
     ├── api_keys.json         # API key, name, voice, colour, toggles — created on first launch (git-ignored)
     └── certs/                # Self-signed TLS pair for the phone dashboard — generated locally (git-ignored)

@@ -78,5 +78,5 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
   - Persist custom Skydive instructions in `memory/config_manager.py`, expose editor in UI settings, and inject cleanly into every session/planner turn.
 - [x] **P5.2 — Structured timing telemetry**
   - Record and surface per-step timing logs (`capture_ms`, `model_ms`, `action_ms`, `app_response_ms`) to panel/logs without leaking sensitive text.
-- [ ] **P5.3 — Documentation & manual test checklist**
+- [x] **P5.3 — Documentation & manual test checklist**
   - Update `readme.md` and create `docs/build/MANUAL_TEST_CHECKLIST.md` with step-by-step Windows/macOS/Linux checks, then run full offline verification suite.
