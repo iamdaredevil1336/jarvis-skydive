@@ -165,6 +165,7 @@ class MainWindow(QMainWindow):
         self.on_skydive_channel_toggle = None  # callable: () -> str ("voice" | "text")
         self.on_skydive_speed_cycle   = None  # callable: () -> str ("deliberate" | "balanced" | "fast")
         self.on_skydive_color_cycle   = None  # callable: () -> str ("cyan" | "amber" | ...)
+        self.on_skydive_instructions_changed = None  # callable: (text: str) -> None
         self.on_mute_changed         = None  # callable: (muted: bool) -> None
         self._skydive_overlay = None
         self._skydive_bar     = None
@@ -2853,6 +2854,7 @@ class MainWindow(QMainWindow):
             cfg.get("user_name", ""),
             cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             cfg.get("voice_name", ""),
+            cfg.get("skydive_custom_instructions", ""),
             parent=cw,
         )
         ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
@@ -2863,9 +2865,26 @@ class MainWindow(QMainWindow):
             ow, oh,
         )
         ov.on_preview = self._preview_ui_color
+        ov.instructions_saved.connect(self._apply_skydive_instructions)
         ov.saved.connect(self._apply_name_update)
         ov.show()
         self._customize_overlay = ov
+
+    def _apply_skydive_instructions(self, text: str) -> None:
+        from memory.config_manager import get_skydive_custom_instructions, save_skydive_custom_instructions
+        clean = str(text or "").strip()
+        prev = get_skydive_custom_instructions()
+        if clean != prev:
+            save_skydive_custom_instructions(clean)
+            self._log.append_log(
+                "SYS: Skydive custom instructions updated."
+                if clean else "SYS: Skydive custom instructions cleared."
+            )
+            if self.on_skydive_instructions_changed:
+                try:
+                    self.on_skydive_instructions_changed(clean)
+                except Exception:
+                    pass
 
     def _preview_ui_color(self, hex_color: str):
         """Live preview — paints the whole interface the new colour (does NOT write to config)."""

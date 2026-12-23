@@ -273,6 +273,17 @@ def save_skydive_speed(speed: str) -> None:
     _save_flag("skydive_speed", s)
 
 
+def get_skydive_custom_instructions() -> str:
+    """Session-wide user instructions applied to every Skydive & assistant turn."""
+    val = str(load_api_keys().get("skydive_custom_instructions", "") or "").strip()
+    return val[:2000]
+
+
+def save_skydive_custom_instructions(instructions: str) -> None:
+    clean = str(instructions or "").strip()[:2000]
+    _save_flag("skydive_custom_instructions", clean)
+
+
 HUD_STYLES = ("face", "core")
 
 

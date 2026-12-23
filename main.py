@@ -670,6 +670,7 @@ class JarvisLive:
             on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
         )
         self._skydive_history = ScreenHistory()
+        from memory.config_manager import get_skydive_custom_instructions
         self._skydive_planner = VisionPlanner(self._skydive, self._skydive_executor)
         self._skydive_runner = SkydiveTaskRunner(
             self._skydive,
@@ -677,6 +678,7 @@ class JarvisLive:
             self._skydive_planner,
             self._skydive_history,
             on_ask_user=lambda q: self.ui.write_log(f"JARVIS: {q}"),
+            custom_instructions_fn=get_skydive_custom_instructions,
         )
         self._barge_hits = 0
         self._live_send_lock: asyncio.Lock | None = None
@@ -709,6 +711,7 @@ class JarvisLive:
         self.ui.on_skydive_channel_toggle = self._skydive.toggle_input_channel
         self.ui.on_skydive_speed_cycle = self._skydive.cycle_speed
         self.ui.on_skydive_color_cycle = self._skydive.cycle_guide_color
+        self.ui.on_skydive_instructions_changed = self._on_skydive_instructions_changed
         self._skydive.set_muted_state(self.ui.muted)
         self.ui.set_skydive_state(self._skydive.snapshot())
 
@@ -1420,6 +1423,16 @@ class JarvisLive:
         actual = self._skydive.set_mode(mode, by_user=True)
         self.ui.write_log(f"SYS: Skydive mode → {actual.upper()}.")
 
+    def _on_skydive_instructions_changed(self, text: str) -> None:
+        loop = getattr(self, "_loop", None)
+        if loop is None or not loop.is_running() or self.session is None or self._engine_caps is not None:
+            return
+        msg = f"[SKYDIVE CUSTOM INSTRUCTIONS UPDATE]\n{text}" if text else "[SKYDIVE CUSTOM INSTRUCTIONS CLEARED]"
+        asyncio.run_coroutine_threadsafe(
+            self.session.send_client_content(turns={"role": "user", "parts": [{"text": msg}]}, turn_complete=False),
+            loop,
+        )
+
     def _on_skydive_pause_toggle(self, want_pause: bool) -> None:
         if want_pause:
             self._skydive.pause("user_button")
@@ -1638,6 +1651,10 @@ class JarvisLive:
             "- `auto` mode routes per task: defaults safely to `guide` (Cyan boxes/rings/#1/#2 badges, no cursor move) for guidance/questions; pass `intent='act'` ONLY when the user explicitly asks you to perform the clicks/typing hands-free; set `risk='sensitive'`/`'destructive'` or `confirm_required=true` for irreversible/password/sending/payment actions to preview in Amber `dry_run` or prompt HUD CONFIRM.\n"
             "- Coordinates `x,y,w,h` use normalized [0..1000] (left->right `x`, top->bottom `y`). Always verify each step and finish ALL parts of the user's command in order.\n"
         )
+        from memory.config_manager import get_skydive_custom_instructions
+        custom_sd = get_skydive_custom_instructions()
+        if custom_sd:
+            parts.append(f"[SKYDIVE CUSTOM INSTRUCTIONS]\n{custom_sd}\n")
         parts.append(sys_prompt)
 
         cfg = dict(

@@ -286,10 +286,11 @@ class CustomizeOverlay(QWidget):
     """Floating overlay — change assistant name, user name, UI colour and voice."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
-    _OW, _OH = 400, 588
+    instructions_saved = pyqtSignal(str)
+    _OW, _OH = 400, 668
 
     def __init__(self, assistant_name="JARVIS", user_name="",
-                 ui_color=DEFAULT_UI_COLOR, voice="", parent=None):
+                 ui_color=DEFAULT_UI_COLOR, voice="", custom_instructions="", parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -401,6 +402,21 @@ class CustomizeOverlay(QWidget):
         self._hex_input.textEdited.connect(self._on_hex_edited)
         lay.addWidget(self._hex_input)
 
+        lay.addSpacing(4)
+        lay.addWidget(_lbl("SKYDIVE CUSTOM INSTRUCTIONS  (applies to every session)", 8,
+                            color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
+        self._instr_input = QTextEdit()
+        self._instr_input.setPlainText(str(custom_instructions or ""))
+        self._instr_input.setPlaceholderText("e.g. Confirm before sending; prefer shortcuts over clicking…")
+        self._instr_input.setFont(hud_font(9))
+        self._instr_input.setFixedHeight(56)
+        self._instr_input.setStyleSheet(
+            f"QTextEdit {{ background: #000d12; color: {C.TEXT}; "
+            f"border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 6px; }}"
+            f"QTextEdit:focus {{ border: 1px solid {C.PRI}; }}"
+        )
+        lay.addWidget(self._instr_input)
+
         lay.addSpacing(6)
         btn_row = QHBoxLayout(); btn_row.setSpacing(8)
 
@@ -496,6 +512,8 @@ class CustomizeOverlay(QWidget):
     def _save(self):
         name = self._name_input.text().strip() or "JARVIS"
         user = self._user_input.text().strip()
+        instr = self._instr_input.toPlainText().strip()
+        self.instructions_saved.emit(instr)
         self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
         self.hide()
 

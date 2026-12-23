@@ -81,6 +81,10 @@ class SkydiveConfigTests(unittest.TestCase):
         config_manager.save_skydive_speed("bogus")
         self.assertEqual(config_manager.get_skydive_speed(), "balanced")
 
+        self.assertEqual(config_manager.get_skydive_custom_instructions(), "")
+        config_manager.save_skydive_custom_instructions("  Always confirm before sending  ")
+        self.assertEqual(config_manager.get_skydive_custom_instructions(), "Always confirm before sending")
+
 
 class MemoryDatabaseTests(unittest.TestCase):
     def setUp(self):
@@ -1117,6 +1121,16 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         banner._tick_countdown()
         self.assertEqual(ans_got, [False])
         banner.close()
+
+        from gui.overlays import CustomizeOverlay
+        ov = CustomizeOverlay("JARVIS", "", "#00d4ff", "", "Prefer keyboard shortcuts")
+        got_instr = []
+        ov.instructions_saved.connect(got_instr.append)
+        self.assertEqual(ov._instr_input.toPlainText(), "Prefer keyboard shortcuts")
+        ov._instr_input.setPlainText("Always confirm before sending emails")
+        ov._save()
+        self.assertEqual(got_instr, ["Always confirm before sending emails"])
+        ov.close()
 
     def test_annotation_overlay_and_bar(self):
         overlay = SkydiveAnnotationOverlay()
