@@ -761,6 +761,45 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_channel_toggle_and_early_reversible_execution(self):
+        from core.skydive_early import PartialSpeechRouter, is_reversible_action
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        self.assertEqual(ctrl.input_channel, "voice")
+        self.assertEqual(ctrl.toggle_input_channel(), "text")
+        self.assertEqual(ctrl.input_channel, "text")
+        self.assertEqual(ctrl.toggle_input_channel(), "voice")
+
+        # Irreversible commands must NOT run early
+        self.assertTrue(is_reversible_action({"action": "scroll", "direction": "down", "amount": 4}))
+        self.assertTrue(is_reversible_action({"action": "press", "keys": "ctrl+tab"}))
+        self.assertFalse(is_reversible_action({"action": "press", "keys": "ctrl+w", "label": "close tab"}))
+        self.assertFalse(is_reversible_action({"action": "click", "x": 100, "y": 100}))
+        self.assertFalse(is_reversible_action({"action": "type", "text": "secret"}))
+
+        router = PartialSpeechRouter()
+        # Partial reversible first clause executes early and strips cleanly on final
+        d1 = router.on_partial("scroll down, and then click submit", skydive_active=True, task_running=False)
+        self.assertEqual(d1["kind"], "early")
+        self.assertEqual(d1["commands"][0]["action"], "scroll")
+        fin1 = router.on_final("scroll down, and then click submit")
+        self.assertTrue(fin1["early_ran"])
+        self.assertEqual(fin1["remaining_text"], "click submit")
+
+        # Dangerous clause does NOT execute early
+        d2 = router.on_partial("close tab, then open notepad", skydive_active=True, task_running=False)
+        self.assertEqual(d2["kind"], "none")
+        router.on_final("close tab, then open notepad")
+
+        # Mid-task verbal correction routes immediately
+        d3 = router.on_partial("no, the other one", skydive_active=True, task_running=True)
+        self.assertEqual(d3["kind"], "correct")
+        router.on_final("no, the other one")
+
+        # Stop phrase routes immediately
+        d4 = router.on_partial("stop", skydive_active=True, task_running=True)
+        self.assertEqual(d4["kind"], "stop")
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
@@ -870,15 +909,20 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         bar = SkydiveFloatingBar()
         requested = []
         mutes = []
+        channels = []
+        submitted = []
         stops = []
         bar.mode_requested.connect(requested.append)
         bar.mic_mute_toggled.connect(mutes.append)
+        bar.channel_toggled.connect(lambda: channels.append(True))
+        bar.text_submitted.connect(submitted.append)
         bar.stop_requested.connect(lambda: stops.append(True))
         bar.set_state({
             "mode": "auto",
             "effective_mode": "guide",
             "paused": False,
             "muted": False,
+            "input_channel": "voice",
             "screen_sharing": True,
             "stream_target": "Gemini Live",
             "current_step": "Click Next Page",
@@ -891,12 +935,21 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         self.assertIn("Click Next Page", bar._step_lbl.text())
         self.assertIn("display settings", bar._transcript_lbl.text())
         self.assertEqual(bar._btn_mic.text(), "MIC ON")
+        self.assertEqual(bar._btn_channel.text(), "VOICE")
+        self.assertFalse(bar._quick_input.isVisible())
 
+        bar._btn_channel.click()
+        self.assertEqual(channels, [True])
         bar._btn_mic.click()
         self.assertEqual(mutes, [True])
-        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "input_channel": "text", "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
         self.assertIn("SCREEN PRIVATE", bar._share_pill.text())
         self.assertEqual(bar._btn_mic.text(), "MIC MUTED")
+        self.assertEqual(bar._btn_channel.text(), "TEXT")
+        self.assertTrue(bar._quick_input.isVisible())
+        bar._quick_input.setText("scroll down")
+        bar._submit_quick_input()
+        self.assertEqual(submitted, ["scroll down"])
 
         bar._btn_auto.click()
         bar._btn_act.click()

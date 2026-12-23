@@ -161,6 +161,7 @@ class MainWindow(QMainWindow):
         self.on_skydive_mode_change  = None  # callable: (mode: str) -> None
         self.on_skydive_pause_toggle = None  # callable: (pause: bool) -> None
         self.on_skydive_panic        = None  # callable: () -> None
+        self.on_skydive_channel_toggle = None  # callable: () -> str ("voice" | "text")
         self.on_mute_changed         = None  # callable: (muted: bool) -> None
         self._skydive_overlay = None
         self._skydive_bar     = None
@@ -449,6 +450,8 @@ class MainWindow(QMainWindow):
         sc_full.activated.connect(self._toggle_fullscreen)
         sc_intr = QShortcut(QKeySequence("Escape"), self)
         sc_intr.activated.connect(self._do_interrupt)
+        sc_chan = QShortcut(QKeySequence("Ctrl+D"), self)
+        sc_chan.activated.connect(self._toggle_input_channel)
 
     def _show_camera_frame(self, img_bytes: bytes):
         """Slot — display camera preview overlay (main thread)."""
@@ -2587,8 +2590,37 @@ class MainWindow(QMainWindow):
                 bar.mode_requested.connect(self._emit_skydive_mode)
                 bar.pause_toggled.connect(self._emit_skydive_pause)
                 bar.mic_mute_toggled.connect(lambda m: self._set_muted(m))
+                bar.channel_toggled.connect(self._toggle_input_channel)
+                bar.text_submitted.connect(self._submit_skydive_text)
                 bar.stop_requested.connect(self._emit_skydive_panic)
                 self._skydive_bar = bar
+
+    def _toggle_input_channel(self) -> str:
+        ch = "text"
+        if self.on_skydive_channel_toggle:
+            try:
+                ch = str(self.on_skydive_channel_toggle() or "voice").lower()
+            except Exception as e:
+                self._log.append_log(f"ERR: Voice/Text switch failed — {e}")
+                return "voice"
+        else:
+            cur = str(self._skydive_state.get("input_channel") or "voice").lower()
+            ch = "text" if cur == "voice" else "voice"
+        if ch == "text":
+            self._set_muted(True, "Text mode active [Ctrl+D for voice].")
+            if hasattr(self, "_input") and self._input is not None:
+                self._input.setFocus()
+        else:
+            self._set_muted(False, "Voice mode active [Ctrl+D for text].")
+        return ch
+
+    def _submit_skydive_text(self, txt: str) -> None:
+        clean = str(txt or "").strip()
+        if not clean:
+            return
+        self._log.append_log(f"You: {clean}")
+        if self.on_text_command:
+            threading.Thread(target=self.on_text_command, args=(clean,), daemon=True).start()
 
     def _emit_skydive_panic(self) -> None:
         if self.on_skydive_panic:

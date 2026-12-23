@@ -52,7 +52,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 
 - [x] **P3.1 — Top-center floating panel upgrade**
   - Update `gui/skydive_overlay.py` panel: compact top-center layout showing active mode, current step, live transcript snippet, Stop button, mic mute toggle, and screen-sending indicator.
-- [ ] **P3.2 — Seamless Voice/Text switching (`Ctrl+D`) & early/interruptible execution**
+- [x] **P3.2 — Seamless Voice/Text switching (`Ctrl+D`) & early/interruptible execution**
   - Bind `Ctrl+D` to switch voice/text cleanly within the same session (`gui/window.py`, `ui.py`, `main.py`), output replies spoken or on screen, support mid-task verbal correction/interruption and reversible early execution while user finishes speaking.
 - [ ] **P3.3 — Separate AI cursor & action speed setting**
   - Add animated AI cursor widget flying to each target on `SkydiveAnnotationOverlay` (`gui/skydive_overlay.py`) and speed setting (`Deliberate`, `Balanced` default, `Fast`) persisted in `memory/config_manager.py`.

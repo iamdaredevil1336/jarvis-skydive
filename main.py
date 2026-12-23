@@ -657,11 +657,14 @@ class JarvisLive:
         from actions.skydive_control import bind_controller as _bind_skydive
         from core.hotkey import SkydiveWatcher
         from core.skydive import ScreenStreamer, SkydiveController
+        from core.skydive_early import PartialSpeechRouter
         from core.skydive_executor import SkydiveExecutor
         from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
 
         self._skydive = _bind_skydive(SkydiveController())
         self._skydive_streamer = ScreenStreamer()
+        self._speech_router = PartialSpeechRouter()
+        self._skydive_task_active = False
         self._skydive_executor = SkydiveExecutor(
             self._skydive,
             on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
@@ -702,6 +705,7 @@ class JarvisLive:
         self.ui.on_skydive_pause_toggle = self._on_skydive_pause_toggle
         self.ui.on_skydive_panic = lambda: self._skydive.emergency_stop("ui_stop")
         self.ui.on_mute_changed = self._skydive.set_muted_state
+        self.ui.on_skydive_channel_toggle = self._skydive.toggle_input_channel
         self._skydive.set_muted_state(self.ui.muted)
         self.ui.set_skydive_state(self._skydive.snapshot())
 
@@ -2206,6 +2210,8 @@ class JarvisLive:
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
+                        elif self._skydive.input_channel == "text":
+                            pass  # text channel replies stay on screen without playing speaker audio
                         else:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 self._turn_done_event.clear()
@@ -2241,6 +2247,20 @@ class JarvisLive:
                             if txt:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
+                                partial_in = " ".join(in_buf).strip()
+                                self._skydive.set_transcript(partial_in)
+                                route = self._speech_router.on_partial(
+                                    partial_in,
+                                    skydive_active=self._skydive.is_active(),
+                                    task_running=bool(getattr(self, "_skydive_task_active", False)),
+                                )
+                                if route.get("kind") == "stop":
+                                    self._skydive.emergency_stop("voice_stop")
+                                elif route.get("kind") == "correct":
+                                    self._skydive_runner.correct_mid_task(route.get("feedback", partial_in))
+                                elif route.get("kind") == "early":
+                                    for _early_cmd in route.get("commands", ()):
+                                        self._skydive_executor.submit(_early_cmd)
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2257,6 +2277,7 @@ class JarvisLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                self._speech_router.on_final(full_in)
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")

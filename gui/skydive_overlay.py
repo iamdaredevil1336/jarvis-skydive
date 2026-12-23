@@ -26,6 +26,7 @@ from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
@@ -265,6 +266,8 @@ class SkydiveFloatingBar(QWidget):
     mode_requested = pyqtSignal(str)
     pause_toggled = pyqtSignal(bool)
     mic_mute_toggled = pyqtSignal(bool)
+    channel_toggled = pyqtSignal()
+    text_submitted = pyqtSignal(str)
     stop_requested = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -282,6 +285,7 @@ class SkydiveFloatingBar(QWidget):
         self._effective_mode = "off"
         self._paused = False
         self._muted = False
+        self._input_channel = "voice"
         self._screen_sharing = False
         self._stream_target = ""
         self._drag_offset: QPoint | None = None
@@ -316,6 +320,8 @@ class SkydiveFloatingBar(QWidget):
         self._btn_guide = self._mk_btn("GUIDE", lambda: self.mode_requested.emit("guide"))
         self._btn_act = self._mk_btn("ACT", lambda: self.mode_requested.emit("act"))
         self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
+        self._btn_channel = self._mk_btn("VOICE", lambda: self.channel_toggled.emit())
+        self._btn_channel.setToolTip("Switch Voice / Text mode in same session  [Ctrl+D]")
         self._btn_mic = self._mk_btn("MIC ON", self._emit_mic_toggle)
         self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
         self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
@@ -325,6 +331,7 @@ class SkydiveFloatingBar(QWidget):
             self._btn_guide,
             self._btn_act,
             self._btn_dry,
+            self._btn_channel,
             self._btn_mic,
             self._btn_pause,
             self._btn_stop,
@@ -355,6 +362,17 @@ class SkydiveFloatingBar(QWidget):
         row2.addWidget(self._caption)
 
         col_lay.addLayout(row2)
+
+        self._quick_input = QLineEdit()
+        self._quick_input.setPlaceholderText("Type command for Skydive (Ctrl+D for voice)…")
+        self._quick_input.setFont(px_font(11))
+        self._quick_input.setStyleSheet(
+            f"QLineEdit {{ background: {C.PANEL2}; color: {C.WHITE}; border: 1px solid {C.BORDER_B}; padding: 3px 8px; }}"
+        )
+        self._quick_input.returnPressed.connect(self._submit_quick_input)
+        self._quick_input.hide()
+        col_lay.addWidget(self._quick_input)
+
         self._apply_visual_state()
 
     def _mk_btn(self, text: str, slot) -> QPushButton:
@@ -370,6 +388,13 @@ class SkydiveFloatingBar(QWidget):
 
     def _emit_mic_toggle(self) -> None:
         self.mic_mute_toggled.emit(not self._muted)
+
+    def _submit_quick_input(self) -> None:
+        txt = self._quick_input.text().strip()
+        if not txt:
+            return
+        self._quick_input.clear()
+        self.text_submitted.emit(txt)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -395,6 +420,9 @@ class SkydiveFloatingBar(QWidget):
         self._paused = bool(state.get("paused", False))
         if "muted" in state:
             self._muted = bool(state.get("muted", False))
+        if "input_channel" in state:
+            ch = str(state.get("input_channel") or "voice").strip().lower()
+            self._input_channel = "text" if ch == "text" else "voice"
         self._screen_sharing = bool(state.get("screen_sharing", False)) and not self._paused and self._mode != "off"
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
@@ -463,6 +491,15 @@ class SkydiveFloatingBar(QWidget):
                 f"color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; padding: 1px 6px;"
             )
         self._btn_pause.setText("RESUME" if self._paused else "PAUSE")
+        is_text = self._input_channel == "text"
+        self._btn_channel.setText("TEXT" if is_text else "VOICE")
+        ch_col = C.ACC2 if is_text else C.PRI
+        self._btn_channel.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {ch_col}; "
+            f"border: 1px solid {ch_col}; padding: 0 8px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
+        self._quick_input.setVisible(is_text and self._mode != "off")
         self._btn_mic.setText("MIC MUTED" if self._muted else "MIC ON")
         mic_col = C.RED if self._muted else C.GREEN
         self._btn_mic.setStyleSheet(

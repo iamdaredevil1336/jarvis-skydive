@@ -276,6 +276,7 @@ class SkydiveState:
     current_step: str = ""
     transcript: str = ""
     muted: bool = False
+    input_channel: str = "voice"  # "voice" | "text"
     active_task: str = ""
 
 
@@ -333,6 +334,7 @@ class SkydiveController:
                 "current_step": self._state.current_step,
                 "transcript": self._state.transcript,
                 "muted": self._state.muted,
+                "input_channel": self._state.input_channel,
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
@@ -526,6 +528,26 @@ class SkydiveController:
             self._state.muted = val
             snap = self.snapshot()
         self._emit_state(snap)
+
+    @property
+    def input_channel(self) -> str:
+        with self._lock:
+            return self._state.input_channel
+
+    def set_input_channel(self, channel: str) -> str:
+        ch = "text" if str(channel or "").strip().lower() == "text" else "voice"
+        with self._lock:
+            if self._state.input_channel == ch:
+                return ch
+            self._state.input_channel = ch
+            snap = self.snapshot()
+        self._emit_state(snap)
+        return ch
+
+    def toggle_input_channel(self) -> str:
+        with self._lock:
+            nxt = "text" if self._state.input_channel == "voice" else "voice"
+        return self.set_input_channel(nxt)
 
     def pause(self, reason: str = "human_override") -> dict:
         with self._lock:
