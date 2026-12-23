@@ -656,7 +656,13 @@ class SkydiveFloatingBar(QWidget):
         self._screen_sharing = bool(state.get("screen_sharing", False)) and not self._paused and self._mode != "off"
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
-        self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
+        timing = str(state.get("timing_summary") or "").strip()
+        if timing and caption:
+            self._caption.setText(f"{caption} · {timing}"[:64])
+        elif timing:
+            self._caption.setText(timing[:64])
+        else:
+            self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
         dry_steps = list(state.get("dry_run_steps") or [])
         step = str(state.get("current_step") or "").strip()
         if dry_steps and self._effective_mode == "dry_run":

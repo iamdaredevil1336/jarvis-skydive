@@ -678,6 +678,7 @@ class JarvisLive:
             self._skydive_planner,
             self._skydive_history,
             on_ask_user=lambda q: self.ui.write_log(f"JARVIS: {q}"),
+            on_timing_log=self.ui.write_log,
             custom_instructions_fn=get_skydive_custom_instructions,
         )
         self._barge_hits = 0

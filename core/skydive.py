@@ -322,6 +322,7 @@ class SkydiveState:
     speed: str = "balanced"  # "deliberate" | "balanced" | "fast"
     guide_color: str = "cyan"
     dry_run_steps: list[str] = field(default_factory=list)
+    timing_summary: str = ""
     active_task: str = ""
 
 
@@ -385,6 +386,7 @@ class SkydiveController:
                 "speed": self._state.speed,
                 "guide_color": self._state.guide_color,
                 "dry_run_steps": list(self._state.dry_run_steps),
+                "timing_summary": self._state.timing_summary,
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
@@ -683,6 +685,20 @@ class SkydiveController:
             if not self._state.dry_run_steps:
                 return
             self._state.dry_run_steps = []
+            snap = self.snapshot()
+        self._emit_state(snap)
+
+    def set_timing(
+        self,
+        *,
+        capture_ms: float = 0.0,
+        model_ms: float = 0.0,
+        action_ms: float = 0.0,
+        app_response_ms: float = 0.0,
+    ) -> None:
+        summary = f"cap {capture_ms:.0f}ms · llm {model_ms:.0f}ms · act {action_ms:.0f}ms · app {app_response_ms:.0f}ms"
+        with self._lock:
+            self._state.timing_summary = summary
             snap = self.snapshot()
         self._emit_state(snap)
 

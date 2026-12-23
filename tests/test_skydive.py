@@ -1042,6 +1042,71 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_structured_timing_telemetry_no_secret_leak(self):
+        from PIL import Image, ImageDraw
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
+
+        class FakeDriver:
+            def type_text(self, text, target=None, clear_first=False):
+                return screenact.Act(ok=True, action="type")
+            def click(self, target, button="left", clicks=1): return screenact.Act(ok=True, action="click")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        ex = SkydiveExecutor(ctrl, driver=FakeDriver())
+        hist = ScreenHistory(min_interval_s=0.05)
+        img1 = Image.new("RGB", (640, 360), (15, 20, 28))
+        img2 = img1.copy()
+        ImageDraw.Draw(img2).rectangle((80, 80, 320, 220), fill=(240, 240, 240))
+        idx = {"i": 0}
+        mon = {"left": 0, "top": 0, "width": 640, "height": 360}
+        def cap():
+            im = [img1, img2][min(idx["i"], 1)]
+            idx["i"] += 1
+            return im, dict(mon), 1.0
+
+        box = screenview.Element(eid=1, role="edit", name="Note", value="", left=40, top=40, width=180, height=28)
+        v = screenview.View(source="uia", degraded=False, app="App.exe", title="App", elements=[box])
+        timing_logs = []
+        prompts_captured = []
+        def stream(m, prompt, f, ev):
+            prompts_captured.append(prompt)
+            yield 'type #1 "MY_SENSITIVE_TOKEN_999"\n'
+            yield 'done "Typed"\n'
+
+        try:
+            planner = VisionPlanner(ctrl, ex, stream_fn=stream)
+            runner = SkydiveTaskRunner(
+                ctrl, ex, planner, hist,
+                capture_fn=cap, own_rects_fn=lambda: [], look_fn=lambda: v,
+                on_timing_log=timing_logs.append,
+                custom_instructions_fn=lambda: "Keep edits concise",
+                settle_s=0.01,
+            )
+            with mock.patch.object(screenview, "look", return_value=v):
+                res = runner.run_task("Fill the note editor", mode="act")
+            self.assertTrue(res.ok)
+            self.assertIn("Keep edits concise", prompts_captured[0])
+            self.assertGreaterEqual(len(res.step_timings), 1)
+            t0 = res.step_timings[0]
+            for key in ("capture_ms", "model_ms", "action_ms", "app_response_ms"):
+                self.assertIn(key, t0)
+                self.assertGreaterEqual(t0[key], 0.0)
+            self.assertTrue(any("capture_ms=" in lg and "app_response_ms=" in lg for lg in timing_logs))
+            # Sensitive typed payload must NEVER leak into telemetry logs or controller summary
+            joined_logs = "\n".join(timing_logs) + " " + ctrl.snapshot().get("timing_summary", "")
+            self.assertNotIn("MY_SENSITIVE_TOKEN_999", joined_logs)
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(

@@ -193,10 +193,13 @@ class SkydiveExecutor:
             if self._is_cancelled(job.generation):
                 job.future.set_result({"ok": False, "cancelled": True, "reason": "cancelled"})
                 continue
+            t_job0 = time.monotonic()
             try:
                 res = self._execute_job(job)
             except Exception as exc:
                 res = {"ok": False, "error": str(exc), "action": job.cmd.get("action", "")}
+            if isinstance(res, dict):
+                res.setdefault("action_ms", round((time.monotonic() - t_job0) * 1000.0, 2))
             if not job.future.done():
                 job.future.set_result(res)
 

@@ -40,6 +40,7 @@ class ScreenFrame:
     elements: list[Any] = field(default_factory=list)
     ocr_lines: list[dict[str, Any]] = field(default_factory=list)
     masked_rects: list[tuple[int, int, int, int]] = field(default_factory=list)
+    capture_ms: float = 0.0
 
     def age_s(self, now: float | None = None) -> float:
         ref = time.monotonic() if now is None else now
@@ -177,6 +178,7 @@ class ScreenHistory:
             if not force and self._last_sent_at and (ts_now - self._last_sent_at) < self._min_interval_s:
                 return None
 
+        cap_t0 = time.monotonic()
         cap_fn = capture_fn or screenview.capture
         img, monitor, px = cap_fn()
         rects = own_rects_fn() if own_rects_fn is not None else screenview.own_window_rects()
@@ -225,6 +227,7 @@ class ScreenHistory:
             title=title,
             elements=elements,
             masked_rects=painted,
+            capture_ms=round((time.monotonic() - cap_t0) * 1000.0, 2),
         )
         with self._lock:
             self._frames.append(frame)
@@ -487,6 +490,23 @@ class TaskRunResult:
     steps_executed: list[dict[str, Any]] = field(default_factory=list)
     history: list[str] = field(default_factory=list)
     timing_ms: dict[str, float] = field(default_factory=dict)
+    step_timings: list[dict[str, Any]] = field(default_factory=list)
+
+
+def format_timing_log(entry: dict[str, Any]) -> str:
+    """Format safe per-step latency telemetry without including typed or screen text."""
+    act = str(entry.get("action") or "step").strip().lower()
+    mode = str(entry.get("mode") or "unknown").strip().lower()
+    ok = bool(entry.get("ok", False))
+    verified = bool(entry.get("verified", False))
+    cap_ms = float(entry.get("capture_ms", 0.0) or 0.0)
+    mod_ms = float(entry.get("model_ms", 0.0) or 0.0)
+    act_ms = float(entry.get("action_ms", 0.0) or 0.0)
+    app_ms = float(entry.get("app_response_ms", 0.0) or 0.0)
+    return (
+        f"[Skydive Timing] {act} ({mode}) ok={ok} verified={verified} | "
+        f"capture_ms={cap_ms:.1f} model_ms={mod_ms:.1f} action_ms={act_ms:.1f} app_response_ms={app_ms:.1f}"
+    )
 
 
 def _elem_signature(elements: list[Any]) -> tuple[tuple[Any, ...], ...]:
@@ -590,6 +610,7 @@ class SkydiveTaskRunner:
         own_rects_fn: Callable[[], list[tuple[int, int, int, int]]] | None = None,
         look_fn: Callable[[], Any] | None = None,
         on_ask_user: Callable[[str], None] | None = None,
+        on_timing_log: Callable[[str], None] | None = None,
         custom_instructions_fn: Callable[[], str] | None = None,
         max_failures: int = 2,
         max_turns: int = 8,
@@ -603,6 +624,7 @@ class SkydiveTaskRunner:
         self.own_rects_fn = own_rects_fn
         self.look_fn = look_fn
         self.on_ask_user = on_ask_user
+        self.on_timing_log = on_timing_log
         self.custom_instructions_fn = custom_instructions_fn
         self.max_failures = max(1, int(max_failures))
         self.max_turns = max(1, int(max_turns))
@@ -660,11 +682,47 @@ class SkydiveTaskRunner:
 
         self._consume_feedback()
         steps_executed: list[dict[str, Any]] = []
+        step_timings: list[dict[str, Any]] = []
         history: list[str] = []
         failures = 0
         last_reason = ""
         model_total_ms = 0.0
         verify_total_ms = 0.0
+
+        def _record_step_timing(
+            action_name: str,
+            exec_res: dict[str, Any],
+            ver: StepVerification,
+            *,
+            capture_ms: float,
+            model_ms: float,
+        ) -> None:
+            entry = {
+                "action": str(action_name or "step").strip().lower(),
+                "mode": str(exec_res.get("mode") or getattr(self.controller, "effective_mode", "") or "unknown"),
+                "ok": bool(exec_res.get("ok", False)),
+                "verified": bool(ver.verified),
+                "capture_ms": round(float(capture_ms or 0.0), 2),
+                "model_ms": round(float(model_ms or 0.0), 2),
+                "action_ms": round(float(exec_res.get("action_ms", 0.0) or 0.0), 2),
+                "app_response_ms": round(float(ver.verify_ms or 0.0), 2),
+            }
+            step_timings.append(entry)
+            if hasattr(self.controller, "set_timing"):
+                try:
+                    self.controller.set_timing(
+                        capture_ms=entry["capture_ms"],
+                        model_ms=entry["model_ms"],
+                        action_ms=entry["action_ms"],
+                        app_response_ms=entry["app_response_ms"],
+                    )
+                except Exception:
+                    pass
+            if self.on_timing_log is not None:
+                try:
+                    self.on_timing_log(format_timing_log(entry))
+                except Exception:
+                    pass
 
         active_mode = (mode or getattr(self.controller, "mode", "guide")).strip().lower()
         auto_intent = ""
@@ -698,6 +756,13 @@ class SkydiveTaskRunner:
                     steps_executed.append(res)
                     ver = self._verify(before, cmd, res)
                     verify_total_ms += ver.verify_ms
+                    _record_step_timing(
+                        str(cmd.get("action") or "step"),
+                        res,
+                        ver,
+                        capture_ms=(before.capture_ms if before else 0.0),
+                        model_ms=0.0,
+                    )
                     history.append(f"instant {cmd.get('action')}: verified={ver.verified} ({ver.reason})")
                     if not ver.verified:
                         all_ok = False
@@ -716,6 +781,7 @@ class SkydiveTaskRunner:
                         steps_executed=steps_executed,
                         history=history,
                         timing_ms={"total_ms": (time.monotonic() - t_start) * 1000.0, "verify_ms": verify_total_ms},
+                        step_timings=step_timings,
                     )
                 if failures >= self.max_failures:
                     msg = f"I tried {failures} times but could not verify '{task}' ({last_reason}). What would you like me to do?"
@@ -791,6 +857,13 @@ class SkydiveTaskRunner:
                     break
                 ver = self._verify(cur_frame, cmd, res)
                 verify_total_ms += ver.verify_ms
+                _record_step_timing(
+                    str(cmd.get("action") or "step"),
+                    res,
+                    ver,
+                    capture_ms=(cur_frame.capture_ms if cur_frame else 0.0),
+                    model_ms=plan.model_ms,
+                )
                 history.append(f"{cmd.get('action')}: verified={ver.verified} ({ver.reason})")
                 if not ver.verified:
                     step_failed = True
@@ -828,6 +901,7 @@ class SkydiveTaskRunner:
                     steps_executed=steps_executed,
                     history=history,
                     timing_ms={"total_ms": (time.monotonic() - t_start) * 1000.0, "model_ms": model_total_ms, "verify_ms": verify_total_ms},
+                    step_timings=step_timings,
                 )
 
         msg = f"Stopped after {self.max_turns} planning turns without completion ({last_reason or 'needs clarification'})."
