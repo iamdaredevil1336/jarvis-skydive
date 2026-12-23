@@ -127,7 +127,7 @@ class SkydiveAnnotationOverlay(QWidget):
         self._desktop_rect: tuple[int, int, int, int] = virtual_logical_rect()
         self._prev_dirty: QRect = QRect()
         self._tick = QTimer(self)
-        self._tick.setInterval(20)
+        self._tick.setInterval(200)
         self._tick.timeout.connect(self._on_tick)
 
     def showEvent(self, event):
@@ -159,21 +159,23 @@ class SkydiveAnnotationOverlay(QWidget):
         }
         self._items = [it for it in self._items if it["aid"] != aid]
         self._items.append(item)
-        old_btn = self._close_btns.pop(aid, None)
-        if old_btn is not None:
-            old_btn.close()
         self._sync_geometry()
         self._ensure_close_btn(item)
         if not self.isVisible():
             self.show()
             apply_exclude_from_capture(self)
+        if self._ai_cursor is None:
+            self._tick.setInterval(200)
         if not self._tick.isActive():
             self._tick.start()
         self._update_dirty()
 
     def _ensure_close_btn(self, it: dict) -> None:
         aid = it["aid"]
-        btn = _AnnotationCloseBtn(aid, _palette_for_color(it["color"]), self.remove_annotation)
+        btn = self._close_btns.get(aid)
+        if btn is None:
+            btn = _AnnotationCloseBtn(aid, _palette_for_color(it["color"]), self.remove_annotation)
+            self._close_btns[aid] = btn
         # Position near the top-right corner of box / beside ring or arrow start
         lx = int(it["x"])
         ly = int(it["y"])
@@ -181,8 +183,8 @@ class SkydiveAnnotationOverlay(QWidget):
         btn_x = lx + w + 4 if w > 0 else lx + 28
         btn_y = max(4, ly - 22)
         btn.move(btn_x, btn_y)
-        btn.show()
-        self._close_btns[aid] = btn
+        if not btn.isVisible():
+            btn.show()
 
     def remove_annotation(self, aid: str) -> bool:
         """Dismiss a single annotation mark by id and close its `×` button."""
@@ -249,6 +251,7 @@ class SkydiveAnnotationOverlay(QWidget):
         if not self.isVisible():
             self.show()
             apply_exclude_from_capture(self)
+        self._tick.setInterval(30)
         if not self._tick.isActive():
             self._tick.start()
         self._update_dirty()
@@ -337,8 +340,15 @@ class SkydiveAnnotationOverlay(QWidget):
                 if btn is not None:
                     btn.close()
         self._items = kept
-        if self._ai_cursor is not None and self._ai_cursor["expires"] <= now:
-            self._ai_cursor = None
+        cursor_flying = False
+        if self._ai_cursor is not None:
+            if self._ai_cursor["expires"] <= now:
+                self._ai_cursor = None
+            else:
+                cursor_flying = now < (self._ai_cursor["start"] + self._ai_cursor["dur_s"] + 0.05)
+        want_ms = 30 if cursor_flying else 200
+        if self._tick.interval() != want_ms:
+            self._tick.setInterval(want_ms)
         if not self._items and self._ai_cursor is None:
             self._prev_dirty = QRect()
             self._tick.stop()
@@ -501,6 +511,7 @@ class SkydiveFloatingBar(QWidget):
         self._guide_color = "cyan"
         self._screen_sharing = False
         self._stream_target = ""
+        self._last_visual_key: tuple | None = None
         self._drag_offset: QPoint | None = None
 
         outer = QVBoxLayout(self)
@@ -657,14 +668,36 @@ class SkydiveFloatingBar(QWidget):
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
         timing = str(state.get("timing_summary") or "").strip()
+        dry_steps = tuple(state.get("dry_run_steps") or ())
+        step = str(state.get("current_step") or "").strip()
+        transcript = " ".join(str(state.get("transcript") or "").split())
+
+        vis_key = (
+            self._mode,
+            self._effective_mode,
+            self._paused,
+            self._muted,
+            self._input_channel,
+            self._speed,
+            self._guide_color,
+            self._screen_sharing,
+            self._stream_target,
+            caption,
+            timing,
+            dry_steps,
+            step,
+            transcript,
+        )
+        if vis_key == self._last_visual_key and self.isVisible() == (self._mode != "off"):
+            return
+        self._last_visual_key = vis_key
+
         if timing and caption:
             self._caption.setText(f"{caption} · {timing}"[:64])
         elif timing:
             self._caption.setText(timing[:64])
         else:
             self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
-        dry_steps = list(state.get("dry_run_steps") or [])
-        step = str(state.get("current_step") or "").strip()
         if dry_steps and self._effective_mode == "dry_run":
             plan_txt = f"PLAN ({len(dry_steps)}): " + " → ".join(f"#{i + 1} {s}" for i, s in enumerate(dry_steps))
             step_disp = (plan_txt[:45] + "...") if len(plan_txt) > 48 else plan_txt
@@ -676,7 +709,6 @@ class SkydiveFloatingBar(QWidget):
             step_disp = (step[:45] + "...") if len(step) > 48 else step
             self._step_lbl.setText(f"STEP: {step_disp}" if step_disp else "STEP: Idle")
             self._step_lbl.setToolTip("")
-        transcript = " ".join(str(state.get("transcript") or "").split())
         if transcript:
             t_disp = ("..." + transcript[-58:]) if len(transcript) > 61 else transcript
             self._transcript_lbl.setText(t_disp)

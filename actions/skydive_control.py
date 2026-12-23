@@ -15,6 +15,7 @@ import json
 import threading
 
 from core import confirm, outcome, screenact, screenview
+from core.skydive_background import BackgroundUiaDriver
 from core.skydive_safety import assess_action, wrap_untrusted_screen_text
 from core.skydive import (
     SkydiveController,
@@ -26,13 +27,30 @@ from core.skydive import (
 
 _CTRL_LOCK = threading.Lock()
 _CONTROLLER: SkydiveController | None = None
+_EXECUTOR = None
+_RUNNER = None
+_BG_DRIVER = BackgroundUiaDriver()
 
 
 def bind_controller(ctrl: SkydiveController) -> SkydiveController:
     """Bind the process-wide SkydiveController (called by JarvisLive at startup)."""
-    global _CONTROLLER
+    global _CONTROLLER, _EXECUTOR, _RUNNER
     with _CTRL_LOCK:
         _CONTROLLER = ctrl
+        _EXECUTOR = None
+        _RUNNER = None
+    return ctrl
+
+
+def bind_runtime(ctrl: SkydiveController, *, executor=None, runner=None) -> SkydiveController:
+    """Bind controller + cancellable executor + task runner (called by JarvisLive)."""
+    global _CONTROLLER, _EXECUTOR, _RUNNER
+    with _CTRL_LOCK:
+        _CONTROLLER = ctrl
+        if executor is not None:
+            _EXECUTOR = executor
+        if runner is not None:
+            _RUNNER = runner
     return ctrl
 
 
@@ -370,6 +388,36 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
             active=ctrl.is_active(),
         )
 
+    if action == "run_task":
+        goal_txt = str(params.get("goal") or params.get("task") or params.get("label") or "").strip()
+        if not goal_txt:
+            return outcome.failed("skydive_control", "run_task requires a non-empty goal/task description.")
+        if ctrl.stopped_locked or ctrl.mode == "off":
+            return outcome.failed(
+                "skydive_control",
+                "Skydive is OFF or emergency-stopped.",
+                mode=ctrl.mode,
+                stopped_locked=ctrl.stopped_locked,
+            )
+        if _RUNNER is None:
+            return outcome.failed("skydive_control", "Skydive task runner is not bound in this context.")
+        res_run = _RUNNER.run_task(goal_txt)
+        if res_run.ok:
+            return outcome.done(
+                "skydive_control",
+                mode=ctrl.mode,
+                effective_mode=ctrl.effective_mode,
+                status=res_run.status,
+                summary=res_run.summary,
+                steps=len(res_run.steps_executed),
+            )
+        return outcome.failed(
+            "skydive_control",
+            res_run.summary or "Skydive task did not complete.",
+            status=res_run.status,
+            attempts=res_run.attempts,
+        )
+
     if action == "clear_highlights":
         _clear_overlay(ctrl, player)
         return outcome.done("skydive_control", cleared=True)
@@ -480,6 +528,59 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
     if not allowed:
         return outcome.failed("skydive_control", reason, mode=ctrl.mode, paused=ctrl.paused)
 
+    # Background UIA mode: NEVER call focus_app or move user mouse!
+    if eff_mode == "background":
+        el, pt, box = _resolve_target(params, allow_focus=False)
+        verdict = assess_action(
+            action,
+            params,
+            element=el,
+            target_text=str(params.get("target_text") or ""),
+            label=str(params.get("label") or ""),
+        )
+        if verdict.decision == "deny":
+            return outcome.failed("skydive_control", verdict.reason, safety_decision="deny", protected=verdict.category == "protected_field")
+        if verdict.decision == "confirm" or need_confirm or params.get("confirm_required"):
+            lbl_bg = str(params.get("label") or (el.name if el else "") or action.upper())
+            def _bg_confirm() -> str:
+                bg_r = _BG_DRIVER.execute(action, params, element=el)
+                if bg_r.ok:
+                    return outcome.done("skydive_control", mode="background", pattern=bg_r.pattern, detail=bg_r.detail)
+                return outcome.failed("skydive_control", bg_r.error or "Background UIA failed.")
+            return confirm.request(f"skydive_{action}", f"SKYDIVE · CONFIRM {action.upper()}", f"Allow background UIA: {lbl_bg}?", _bg_confirm)
+
+        bg_r = _BG_DRIVER.execute(action, params, element=el)
+        if bg_r.ok:
+            if pt is not None:
+                ctrl.emit_ai_cursor(pt.x, pt.y, label=f"BG · {bg_r.pattern or action}", color="cyan")
+            res = outcome.done("skydive_control", mode=ctrl.mode, effective_mode="background", pattern=bg_r.pattern, detail=bg_r.detail)
+            _record_episode(params, "background", action, el, res)
+            return res
+        if bg_r.needs_drive:
+            return confirm.request(
+                "skydive_drive_fallback",
+                "SKYDIVE · SWITCH TO DRIVE?",
+                f"'{action}' lacks Windows UIA background support ({bg_r.error}). Switch to Drive (real mouse/keyboard)?",
+                lambda: _execute_act(action, params, ctrl, player, el, pt, box, force_confirm=False),
+            )
+        return outcome.failed("skydive_control", bg_r.error or "Background UIA failed.")
+
+    # When main SkydiveExecutor is bound and running live, route through the single cancellable queue.
+    if _EXECUTOR is not None and _CONTROLLER is ctrl:
+        cmd_dict = dict(params)
+        cmd_dict["action"] = action
+        if not cmd_dict.get("intent"):
+            cmd_dict["intent"] = "act"
+        fut = _EXECUTOR.submit(cmd_dict)
+        ex_res = fut.result(timeout=25)
+        if ex_res.get("confirmation_pending"):
+            return str(ex_res.get("message") or "[CONFIRMATION_PENDING]")
+        if ex_res.get("ok"):
+            out_s = outcome.done("skydive_control", mode=ctrl.mode, effective_mode=eff_mode, action=action, detail=ex_res.get("detail", ""))
+            _record_episode(params, eff_mode, action, None, out_s)
+            return out_s
+        return outcome.failed("skydive_control", str(ex_res.get("error") or f"{action} failed"), mode=ctrl.mode)
+
     el, pt, box = _resolve_target(params, allow_focus=True)
     res = _execute_act(
         action, params, ctrl, player, el, pt, box, force_confirm=need_confirm
@@ -506,7 +607,7 @@ TOOL = {
             "action": {
                 "type": "STRING",
                 "description": (
-                    "inspect | highlight | clear_highlights | click | double_click | "
+                    "inspect | run_task | highlight | clear_highlights | click | double_click | "
                     "right_click | type | press | scroll | drag | focus_app | set_mode"
                 ),
             },
@@ -529,8 +630,8 @@ TOOL = {
             "direction": {"type": "STRING", "description": "up | down | left | right"},
             "amount": {"type": "INTEGER", "description": "Scroll amount (default 3)."},
             "app_name": {"type": "STRING", "description": "Application window name for focus_app."},
-            "mode": {"type": "STRING", "description": "For set_mode: off | auto | guide | act | dry_run."},
-            "intent": {"type": "STRING", "description": "Task intent in AUTO mode: 'guide' (safest default), 'act' (hands-free execution), or 'dry_run' (preview)."},
+            "mode": {"type": "STRING", "description": "For set_mode: off | auto | guide | background | act | drive | dry_run."},
+            "intent": {"type": "STRING", "description": "Task intent in AUTO mode: 'guide' (safest default), 'background' (UIA without pointer), 'act' (Drive hands-free), or 'dry_run' (preview)."},
             "risk": {"type": "STRING", "description": "Task risk: 'normal' (default), 'sensitive', or 'destructive' (triggers DRY-RUN preview or HUD confirmation)."},
             "goal": {"type": "STRING", "description": "Short description of the overall user goal (stored in episodic SQLite memory when completed)."},
             "confirm_required": {"type": "BOOLEAN", "description": "Prompt user confirmation before ACT execution."},

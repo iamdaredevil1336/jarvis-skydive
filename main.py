@@ -654,17 +654,18 @@ class JarvisLive:
         self._reconnect_event: asyncio.Event | None = None
 
         # ── Skydive / FreeFall real-time desktop mode ──────────────────
-        from actions.skydive_control import bind_controller as _bind_skydive
+        from actions.skydive_control import bind_runtime as _bind_skydive_runtime
         from core.hotkey import SkydiveWatcher
         from core.skydive import ScreenStreamer, SkydiveController
         from core.skydive_early import PartialSpeechRouter
         from core.skydive_executor import SkydiveExecutor
         from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
 
-        self._skydive = _bind_skydive(SkydiveController())
+        self._skydive = SkydiveController()
         self._skydive_streamer = ScreenStreamer()
         self._speech_router = PartialSpeechRouter()
         self._skydive_task_active = False
+        self._last_synced_skydive_key: tuple | None = None
         self._skydive_executor = SkydiveExecutor(
             self._skydive,
             on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
@@ -681,12 +682,33 @@ class JarvisLive:
             on_timing_log=self.ui.write_log,
             custom_instructions_fn=get_skydive_custom_instructions,
         )
+        _bind_skydive_runtime(
+            self._skydive,
+            executor=self._skydive_executor,
+            runner=self._skydive_runner,
+        )
         self._barge_hits = 0
         self._live_send_lock: asyncio.Lock | None = None
 
         def _on_skydive_state(snap: dict) -> None:
             self.ui.set_skydive_state(snap)
-            self._sync_skydive_to_session(snap)
+            watcher = getattr(self, "_skydive_watcher", None)
+            if watcher is not None:
+                watch_mouse = (
+                    str((snap or {}).get("effective_mode") or "").lower() == "act"
+                    and not bool((snap or {}).get("paused", False))
+                    and not bool((snap or {}).get("stopped_locked", False))
+                )
+                watcher.set_mouse_watch(watch_mouse)
+            sync_key = (
+                str((snap or {}).get("mode") or "off"),
+                str((snap or {}).get("effective_mode") or "off"),
+                bool((snap or {}).get("paused", False)),
+                bool((snap or {}).get("stopped_locked", False)),
+            )
+            if sync_key != self._last_synced_skydive_key:
+                self._last_synced_skydive_key = sync_key
+                self._sync_skydive_to_session(snap)
 
         def _on_skydive_panic(reason: str) -> None:
             self._skydive_planner.cancel(reason)
@@ -1312,8 +1334,6 @@ class JarvisLive:
                 getattr(self._dashboard, "_bind_error", "") or "")
 
     def _on_text_command(self, text: str):
-        if not self._loop or not self.session:
-            return
         # Respect wake-word sleep: a typed command must not be answered while
         # asleep either (the sleep gate is not just for the mic). Wake first with
         # "Hey Jarvis" or the WAKE NOW button.
@@ -1321,6 +1341,26 @@ class JarvisLive:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
         self._skydive.set_transcript(text)
+
+        # Fast-path deterministic Skydive instant commands when Skydive is active
+        if self._skydive.is_active() and not self._skydive.stopped_locked:
+            from core.skydive_instant import match_instant
+            instant_cmds = match_instant(text)
+            if instant_cmds:
+                for cmd in instant_cmds:
+                    self._skydive_executor.submit(cmd)
+                return
+
+        if not self._loop or not self.session:
+            if self._skydive.is_active() and not self._skydive.stopped_locked:
+                self._skydive_task_active = True
+                try:
+                    res = self._skydive_runner.run_task(text)
+                    self.ui.write_log(f"{self._asst_name}: {res.summary}")
+                finally:
+                    self._skydive_task_active = False
+            return
+
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -1648,9 +1688,10 @@ class JarvisLive:
             f"Current mode: {self._skydive.mode.upper()} "
             f"(effective={self._skydive.effective_mode.upper()}, paused={self._skydive.paused}). "
             f"Logical primary screen: {_w}x{_h} at ({_l}, {_t}).\n"
-            "- If Skydive is OFF and the user asks to enable Skydive, guide them on screen, or perform live desktop steps, call `skydive_control(action='set_mode', mode='auto')` first (or 'guide'/'act'/'dry_run' if specified).\n"
-            "- `auto` mode routes per task: defaults safely to `guide` (Cyan boxes/rings/#1/#2 badges, no cursor move) for guidance/questions; pass `intent='act'` ONLY when the user explicitly asks you to perform the clicks/typing hands-free; set `risk='sensitive'`/`'destructive'` or `confirm_required=true` for irreversible/password/sending/payment actions to preview in Amber `dry_run` or prompt HUD CONFIRM.\n"
-            "- Coordinates `x,y,w,h` use normalized [0..1000] (left->right `x`, top->bottom `y`). Always verify each step and finish ALL parts of the user's command in order.\n"
+            "- If Skydive is OFF and the user asks to enable Skydive, guide them on screen, or perform desktop steps, call `skydive_control(action='set_mode', mode='auto')` first (or 'guide'/'background'/'act'/'dry_run' if specified).\n"
+            "- For multi-step screen tasks, prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`gemini-3.8-flash`), `Background` UIA (pointer-free on Windows), verification, and 2-failure stop-and-ask automatically.\n"
+            "- `auto` mode routes explanatory/how-to questions to `guide` (Cyan highlights only), safe UIA actions to `background` (without moving cursor), pointer actions to `act` (`Drive`) only when requested, and high-risk/preview steps to Amber `dry_run` or HUD CONFIRM.\n"
+            "- Coordinates `x,y,w,h` use normalized [0..1000] (left->right `x`, top->bottom `y`).\n"
         )
         from memory.config_manager import get_skydive_custom_instructions
         custom_sd = get_skydive_custom_instructions()

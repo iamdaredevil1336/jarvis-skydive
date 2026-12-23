@@ -32,6 +32,8 @@ _WH_MOUSE_LL = 14
 _WM_QUIT = 0x0012
 _WM_KEYDOWN = 0x0100
 _WM_SYSKEYDOWN = 0x0104
+_WM_MOUSE_TOGGLE = 0x8001
+_MOUSEMOVE_THROTTLE_S = 0.025
 
 _MOUSE_MSG_KINDS = {
     0x0200: "mouse_move",
@@ -151,17 +153,34 @@ class TakeoverMonitor:
 class Win32LowLevelHook:
     """Runs listen-only WH_KEYBOARD_LL + WH_MOUSE_LL on a dedicated Win32 message thread."""
 
-    def __init__(self, monitor: TakeoverMonitor):
+    def __init__(self, monitor: TakeoverMonitor, *, initial_mouse_watch: bool = False):
         self._monitor = monitor
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
         self._ready = threading.Event()
         self._active = False
+        self._mouse_hook_active = False
+        self._want_mouse_watch = bool(initial_mouse_watch)
         self._stop = False
 
     @property
     def active(self) -> bool:
         return self._active
+
+    @property
+    def mouse_hook_active(self) -> bool:
+        return self._mouse_hook_active
+
+    def set_mouse_watch(self, enabled: bool) -> None:
+        """Dynamically attach/detach WH_MOUSE_LL so idle desktop mouse has zero Python hook lag."""
+        want = bool(enabled)
+        self._want_mouse_watch = want
+        tid = self._thread_id
+        if sys.platform == "win32" and tid and self._active:
+            try:
+                ctypes.windll.user32.PostThreadMessageW(tid, _WM_MOUSE_TOGGLE, 1 if want else 0, 0)
+            except Exception:
+                pass
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -246,9 +265,18 @@ class Win32LowLevelHook:
                     pass
             return user32.CallNextHookEx(None, n_code, wparam, lparam)
 
+        last_move_ts = 0.0
+
         def mouse_cb(n_code, wparam, lparam):
+            nonlocal last_move_ts
             if n_code >= 0:
-                kind = _MOUSE_MSG_KINDS.get(int(wparam))
+                wp = int(wparam)
+                if wp == 0x0200:
+                    now_m = time.monotonic()
+                    if (now_m - last_move_ts) < _MOUSEMOVE_THROTTLE_S:
+                        return user32.CallNextHookEx(None, n_code, wparam, lparam)
+                    last_move_ts = now_m
+                kind = _MOUSE_MSG_KINDS.get(wp)
                 if kind is not None:
                     try:
                         info = MSLLHOOKSTRUCT.from_address(int(lparam))
@@ -265,16 +293,27 @@ class Win32LowLevelHook:
         kbd_ref = hook_proc_t(kbd_cb)
         mouse_ref = hook_proc_t(mouse_cb)
         hk_kbd = user32.SetWindowsHookExW(_WH_KEYBOARD_LL, kbd_ref, None, 0)
-        hk_mouse = user32.SetWindowsHookExW(_WH_MOUSE_LL, mouse_ref, None, 0)
-        self._active = bool(hk_kbd and hk_mouse)
+        hk_mouse = user32.SetWindowsHookExW(_WH_MOUSE_LL, mouse_ref, None, 0) if self._want_mouse_watch else None
+        self._mouse_hook_active = bool(hk_mouse)
+        self._active = bool(hk_kbd)
         self._ready.set()
 
         if self._active and not self._stop:
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
-                pass
+                if int(msg.message) == _WM_MOUSE_TOGGLE:
+                    want = bool(msg.wParam)
+                    if want and not hk_mouse:
+                        hk_mouse = user32.SetWindowsHookExW(_WH_MOUSE_LL, mouse_ref, None, 0)
+                        self._mouse_hook_active = bool(hk_mouse)
+                    elif not want and hk_mouse:
+                        user32.UnhookWindowsHookEx(hk_mouse)
+                        hk_mouse = None
+                        self._mouse_hook_active = False
+                        self._monitor.reset_mouse_anchor()
 
         if hk_kbd:
             user32.UnhookWindowsHookEx(hk_kbd)
         if hk_mouse:
             user32.UnhookWindowsHookEx(hk_mouse)
+        self._mouse_hook_active = False
         self._active = False

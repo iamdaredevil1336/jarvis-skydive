@@ -276,6 +276,14 @@ class SkydiveWatcher:
             t.join(timeout=1.0)
         self._scope = "window"
 
+    def set_mouse_watch(self, enabled: bool) -> None:
+        h = self._ll_hook
+        if h is not None:
+            try:
+                h.set_mouse_watch(bool(enabled))
+            except Exception:
+                pass
+
     def _can_poll(self) -> bool:
         try:
             import ctypes

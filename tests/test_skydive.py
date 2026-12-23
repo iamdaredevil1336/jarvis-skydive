@@ -1107,6 +1107,52 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_perf_mouse_hook_toggle_and_tool_runtime_binding(self):
+        from core.skydive_background import BackgroundAct
+        from core.skydive_hooks import TakeoverMonitor, Win32LowLevelHook
+
+        # 1) Win32LowLevelHook must start with mouse hook OFF to avoid OS cursor lag
+        mon = TakeoverMonitor()
+        hook = Win32LowLevelHook(mon)
+        self.assertFalse(hook.mouse_hook_active)
+        if sys.platform == "win32":
+            self.assertTrue(hook.start())
+            try:
+                self.assertFalse(hook.mouse_hook_active)
+                hook.set_mouse_watch(True)
+                time.sleep(0.06)
+                self.assertTrue(hook.mouse_hook_active)
+                hook.set_mouse_watch(False)
+                time.sleep(0.06)
+                self.assertFalse(hook.mouse_hook_active)
+            finally:
+                hook.stop()
+
+        # 2) actions/skydive_control routes background mode via UIA without real mouse clicks
+        ctrl = SkydiveController(initial_mode="background", persist_fn=None)
+        skydive_control.bind_controller(ctrl)
+        btn = screenview.Element(eid=1, role="button", name="SaveDraft", value="", left=40, top=40, width=90, height=30)
+        view = screenview.View(source="uia", degraded=False, app="App.exe", title="App", elements=[btn])
+        with mock.patch.object(screenview, "look", return_value=view), \
+             mock.patch.object(screenact, "click") as m_click, \
+             mock.patch.object(skydive_control._BG_DRIVER, "execute", return_value=BackgroundAct(ok=True, action="invoke", pattern="InvokePattern")) as m_bg:
+            res_bg = skydive_control.skydive_control({"action": "click", "eid": 1, "target_text": "SaveDraft"})
+        self.assertIn("status=done", res_bg)
+        m_bg.assert_called_once()
+        m_click.assert_not_called()
+
+        # 3) bind_runtime routes run_task to bound SkydiveTaskRunner cleanly
+        class FakeRunner:
+            def run_task(self, goal):
+                from core.skydive_planner import TaskRunResult
+                return TaskRunResult(ok=True, status="done", summary=f"Executed: {goal}", steps_executed=[{"ok": True}])
+
+        skydive_control.bind_runtime(ctrl, runner=FakeRunner())
+        res_run = skydive_control.skydive_control({"action": "run_task", "goal": "Open Display settings"})
+        self.assertIn("status=done", res_run)
+        self.assertIn("Executed: Open Display settings", res_run)
+        skydive_control.bind_controller(ctrl)
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
@@ -1231,6 +1277,11 @@ class SkydiveOverlayQtTests(unittest.TestCase):
         self.assertEqual(overlay.close_button_count(), 1)
         self.assertIsNone(overlay.dismiss_button("a1"))
 
+        overlay.move_ai_cursor({"x": 450, "y": 300, "label": "Click Here", "color": "green", "duration_ms": 60})
+        self.assertEqual(overlay._tick.interval(), 30)
+        time.sleep(0.14)
+        overlay._on_tick()
+        self.assertEqual(overlay._tick.interval(), 200)
         overlay.clear_annotations()
         self.assertEqual(overlay.annotation_count(), 0)
         self.assertEqual(overlay.close_button_count(), 0)
