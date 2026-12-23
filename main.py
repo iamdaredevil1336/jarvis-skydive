@@ -671,7 +671,9 @@ class JarvisLive:
             on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
         )
         self._skydive_history = ScreenHistory()
-        from memory.config_manager import get_skydive_custom_instructions
+        from memory.config_manager import get_skydive_barge_in, get_skydive_custom_instructions, get_skydive_stream_fps
+        self._skydive_barge_in = get_skydive_barge_in()
+        self._skydive_stream_fps = get_skydive_stream_fps()
         self._skydive_planner = VisionPlanner(self._skydive, self._skydive_executor)
         self._skydive_runner = SkydiveTaskRunner(
             self._skydive,
@@ -692,6 +694,12 @@ class JarvisLive:
 
         def _on_skydive_state(snap: dict) -> None:
             self.ui.set_skydive_state(snap)
+            try:
+                from memory.config_manager import get_skydive_barge_in, get_skydive_stream_fps
+                self._skydive_barge_in = get_skydive_barge_in()
+                self._skydive_stream_fps = get_skydive_stream_fps()
+            except Exception:
+                pass
             watcher = getattr(self, "_skydive_watcher", None)
             if watcher is not None:
                 watch_mouse = (
@@ -2035,11 +2043,9 @@ class JarvisLive:
 
     async def _stream_skydive_screen(self):
         """Change-gated continuous screen video stream for Skydive (Gemini Live)."""
-        from memory.config_manager import get_skydive_stream_fps
-
         err_streak = 0
         while True:
-            fps = get_skydive_stream_fps()
+            fps = getattr(self, "_skydive_stream_fps", 1.0)
             interval = 1.0 / max(0.2, fps)
             if not self._skydive.is_active():
                 self._skydive.set_stream_status(False)
@@ -2103,8 +2109,7 @@ class JarvisLive:
             if jarvis_speaking:
                 # While Skydive is active and barge-in is enabled, allow sustained
                 # non-echo user speech to interrupt JARVIS mid-sentence.
-                from memory.config_manager import get_skydive_barge_in
-                if self._skydive.is_active() and get_skydive_barge_in():
+                if self._skydive.is_active() and self._skydive_barge_in:
                     try:
                         if self._echo.is_user_speech(
                             indata, SEND_SAMPLE_RATE, _pcm_level(indata)
@@ -2314,7 +2319,7 @@ class JarvisLive:
                                 route = self._speech_router.on_partial(
                                     partial_in,
                                     skydive_active=self._skydive.is_active(),
-                                    task_running=bool(getattr(self, "_skydive_task_active", False)),
+                                    task_running=(self._skydive_runner.is_running or bool(getattr(self, "_skydive_task_active", False))),
                                 )
                                 if route.get("kind") == "stop":
                                     self._skydive.emergency_stop("voice_stop")
@@ -2381,15 +2386,29 @@ class JarvisLive:
                                 self._keep_task(asyncio.create_task(_cam_close()))
 
                     if response.tool_call:
-                        fn_responses = []
-                        for fc in response.tool_call.function_calls:
-                            print(f"[JARVIS] 📞 {fc.name}")
-                            fr = await self._execute_tool(fc)
-                            fn_responses.append(fr)
-                        await self.session.send_tool_response(
-                            function_responses=fn_responses
-                        )
-                        await self._flush_pending_vision()
+                        calls = list(response.tool_call.function_calls or ())
+                        active_sess = self.session
+
+                        async def _run_tool_batch(_calls=calls, _sess=active_sess):
+                            try:
+                                fn_responses = []
+                                for fc in _calls:
+                                    print(f"[JARVIS] 📞 {fc.name}")
+                                    fr = await self._execute_tool(fc)
+                                    fn_responses.append(fr)
+                                if self.session is _sess and _sess is not None:
+                                    lock = self._live_send_lock
+                                    if lock is not None:
+                                        async with lock:
+                                            if self.session is _sess:
+                                                await _sess.send_tool_response(function_responses=fn_responses)
+                                    else:
+                                        await _sess.send_tool_response(function_responses=fn_responses)
+                                    await self._flush_pending_vision()
+                            except Exception as exc:
+                                print(f"[JARVIS] ❌ Tool batch error: {exc}")
+
+                        self._keep_task(asyncio.create_task(_run_tool_batch()))
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
             traceback.print_exc()

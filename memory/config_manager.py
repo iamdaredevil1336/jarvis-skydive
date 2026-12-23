@@ -46,13 +46,20 @@ def _locked(fn):
     return wrapper
 
 
+_CONFIG_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE: tuple[str, int, int, dict] | None = None
+
+
 def _write_config(data: dict) -> None:
+    global _CONFIG_CACHE
     ensure_config_dir()
     tmp = CONFIG_FILE.with_name(CONFIG_FILE.name + ".tmp")
     tmp.write_text(json.dumps(data, indent=4), encoding="utf-8")
     for attempt in range(20):
         try:
             os.replace(tmp, CONFIG_FILE)
+            with _CONFIG_CACHE_LOCK:
+                _CONFIG_CACHE = None
             return
         except PermissionError:
             # Windows: an antivirus scan or a reader can hold the file for a
@@ -98,12 +105,30 @@ def save_api_keys(gemini_api_key: str) -> None:
     _write_config(data)
 
 def load_api_keys() -> dict:
+    global _CONFIG_CACHE
     if not CONFIG_FILE.exists():
+        with _CONFIG_CACHE_LOCK:
+            _CONFIG_CACHE = None
         return {}
+    path_key = str(CONFIG_FILE)
+    try:
+        st = CONFIG_FILE.stat()
+        mtime_ns = int(st.st_mtime_ns)
+        fsize = int(st.st_size)
+        with _CONFIG_CACHE_LOCK:
+            if _CONFIG_CACHE is not None and _CONFIG_CACHE[:3] == (path_key, mtime_ns, fsize):
+                return dict(_CONFIG_CACHE[3])
+    except OSError:
+        mtime_ns = -1
+        fsize = -1
     for attempt in range(3):
         try:
             data = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
+            parsed = data if isinstance(data, dict) else {}
+            if mtime_ns >= 0:
+                with _CONFIG_CACHE_LOCK:
+                    _CONFIG_CACHE = (path_key, mtime_ns, fsize, dict(parsed))
+            return parsed
         except Exception as e:
             if attempt == 2:
                 # Plain text: an emoji here raised UnicodeEncodeError on a

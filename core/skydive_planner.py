@@ -632,7 +632,12 @@ class SkydiveTaskRunner:
 
         self._lock = threading.Lock()
         self._replan_event = threading.Event()
+        self._running = threading.Event()
         self._pending_feedback: str = ""
+
+    @property
+    def is_running(self) -> bool:
+        return self._running.is_set()
 
     def correct_mid_task(self, feedback: str) -> None:
         """Accept a live user correction ('no, the other one') and force immediate replan."""
@@ -673,6 +678,19 @@ class SkydiveTaskRunner:
         instant_match: bool = True,
     ) -> TaskRunResult:
         """Run `task` end-to-end with Auto-routing, verification, replanning, and 2-failure stop rule."""
+        self._running.set()
+        try:
+            return self._run_task_impl(task, mode=mode, instant_match=instant_match)
+        finally:
+            self._running.clear()
+
+    def _run_task_impl(
+        self,
+        task: str,
+        *,
+        mode: str | None = None,
+        instant_match: bool = True,
+    ) -> TaskRunResult:
         from core.skydive import classify_auto_route
         from core.skydive_instant import match_instant
 
