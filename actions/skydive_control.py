@@ -416,6 +416,7 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
             res_run.summary or "Skydive task did not complete.",
             status=res_run.status,
             attempts=res_run.attempts,
+            hint="Explain the issue briefly to the user and wait for guidance; do not immediately retry run_task.",
         )
 
     if action == "clear_highlights":

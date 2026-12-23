@@ -1590,9 +1590,9 @@ class SkydiveActionToolTests(unittest.TestCase):
         cmds_addr = match_instant("address bar", os_name="Windows")
         self.assertEqual(cmds_addr[0]["keys"], "ctrl+l")
 
-        # Strict LineParser accepts open URLs and browser surfing lines cleanly
+        # Strict LineParser accepts open URLs and browser surfing lines cleanly and ignores ``` fences
         p = LineParser()
-        parsed = p.feed('open "https://www.google.com/search?q=skydive"\npress ctrl+l\nscroll down 5\n')
+        parsed = p.feed('```\nopen "https://www.google.com/search?q=skydive"\npress ctrl+l\nscroll down 5\n```\n')
         self.assertEqual([c["action"] for c in parsed], ["open", "press", "scroll"])
         self.assertEqual(p.errors, [])
 
@@ -1676,6 +1676,38 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertEqual([a[0] for a in surf_drv.actions], ["open", "scroll", "click"])
         finally:
             ex.shutdown()
+
+    def test_planner_stream_afc_disabled_and_ladder_fallback(self):
+        import threading
+        from core import gemini
+        from core.skydive_planner import ScreenFrame, _default_gemini_stream
+
+        seen_calls = []
+
+        class _FakeModels:
+            def generate_content_stream(self, *, model, contents, config):
+                seen_calls.append((model, config))
+                if len(seen_calls) == 1:
+                    raise RuntimeError("429 RESOURCE_EXHAUSTED")
+                yield type("Chunk", (), {"text": "press left\ndone\n"})()
+
+        fake_client = type("FakeClient", (), {"models": _FakeModels()})()
+        frame = ScreenFrame(
+            jpeg_bytes=b"\xff\xd8\xff\xd9",
+            image_size=(100, 100),
+            captured_at=time.monotonic(),
+            captured_iso="2026-12-23T00:00:00Z",
+        )
+        ev = threading.Event()
+        with mock.patch.object(gemini, "client", return_value=fake_client), \
+             mock.patch.object(gemini, "_cool") as m_cool:
+            chunks = list(_default_gemini_stream("gemini-3.8-flash", "seek back", frame, ev))
+
+        self.assertEqual("".join(chunks), "press left\ndone\n")
+        self.assertGreaterEqual(len(seen_calls), 2)
+        self.assertEqual(seen_calls[0][0], "gemini-3.8-flash")
+        self.assertTrue(seen_calls[0][1].automatic_function_calling.disable)
+        m_cool.assert_called_once()
 
 
 if __name__ == "__main__":

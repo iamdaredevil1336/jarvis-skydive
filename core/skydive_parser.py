@@ -247,7 +247,7 @@ class LineParser:
 
     def parse_line(self, raw: str) -> dict | None:
         line = (raw or "").strip()
-        if not line:
+        if not line or line.startswith("```"):
             return None
         try:
             return self._parse_strict(line)

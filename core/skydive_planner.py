@@ -291,31 +291,82 @@ def _default_gemini_stream(
     frame: ScreenFrame,
     cancel_event: threading.Event,
 ) -> Iterable[str]:
-    """Stream text chunks from configured Gemini model or `prov:` fallback."""
+    """Stream text chunks from configured Gemini model with automatic ladder & Live fallback."""
     if cancel_event.is_set():
         return
+    from core import gemini
+
     if model.startswith("prov:"):
-        from core import gemini
         reply = gemini.text([prompt], tier=model, timeout_ms=20_000)
         if reply and not cancel_event.is_set():
             yield reply
         return
 
     from google.genai import types
-    from core import gemini
 
-    cl = gemini.client(timeout_ms=20_000)
     contents: list[Any] = [prompt]
     if frame.jpeg_bytes:
         contents.append(types.Part.from_bytes(data=frame.jpeg_bytes, mime_type="image/jpeg"))
-    # Note: Gemini 3.8 Flash rejects thinking_level="minimal"; keep default/low cleanly.
-    cfg = types.GenerateContentConfig(temperature=0.1)
-    for chunk in cl.models.generate_content_stream(model=model, contents=contents, config=cfg):
+
+    # Disable AFC explicitly to prevent google-genai "Direct use of AFC in generate_content_stream" warnings.
+    afc_disabled = types.AutomaticFunctionCallingConfig(disable=True)
+    cfg = types.GenerateContentConfig(temperature=0.1, automatic_function_calling=afc_disabled)
+
+    raw_ladder = [model] + [
+        m for m in gemini._LADDERS.get(gemini.FAST, ())
+        if m != gemini.LIVE and not str(m).startswith(gemini.PROVIDER_PREFIX)
+    ]
+    deduped_rest: list[str] = []
+    for m in raw_ladder:
+        if m and m not in deduped_rest:
+            deduped_rest.append(m)
+    candidates = gemini.usable_rungs(deduped_rest)
+
+    try:
+        cl = gemini.client(timeout_ms=20_000)
+    except Exception as exc:
+        print(f"[Skydive Planner] Gemini client error: {exc}")
+        return
+
+    last_err = ""
+    for cand in candidates:
         if cancel_event.is_set():
-            break
-        txt = getattr(chunk, "text", None)
-        if txt:
-            yield txt
+            return
+        emitted = False
+        try:
+            for chunk in cl.models.generate_content_stream(model=cand, contents=contents, config=cfg):
+                if cancel_event.is_set():
+                    return
+                txt = getattr(chunk, "text", None)
+                if txt:
+                    emitted = True
+                    yield txt
+            if emitted:
+                return
+            last_err = f"{cand} returned empty stream"
+            print(f"[Skydive Planner] {cand}: empty response stream, trying fallback...")
+        except Exception as exc:
+            msg = str(exc)
+            last_err = f"{cand}: {type(exc).__name__}: {msg[:120]}"
+            print(f"[Skydive Planner] {last_err}")
+            if gemini.is_key_error(msg):
+                raise
+            if gemini.is_quota_error(msg):
+                gemini._cool(cand)
+            elif gemini.is_gone_error(msg):
+                gemini._cool(cand, gemini._GONE_SECONDS)
+            elif gemini.is_unavailable_error(msg):
+                gemini._cool(cand, gemini._UNAVAILABLE_SECONDS)
+
+    # Final fallback through gemini.text (Live throwaway session + configured sidecar),
+    # which uses the separate Live API quota pool when REST text models are exhausted.
+    if not cancel_event.is_set():
+        reply = gemini.text(contents, tier=gemini.FAST, config=cfg, timeout_ms=20_000)
+        if reply and not cancel_event.is_set():
+            yield reply
+            return
+        if last_err:
+            raise RuntimeError(last_err)
 
 
 class VisionPlanner:
@@ -434,6 +485,7 @@ class VisionPlanner:
                 for cmd in parser.flush():
                     _dispatch(cmd)
         except Exception as exc:
+            print(f"[Skydive Planner] stream failed ({model_name}): {exc}")
             return PlanResult(
                 ok=False,
                 commands=commands,
@@ -446,9 +498,11 @@ class VisionPlanner:
                 first_token_ms=first_token_ms,
             )
 
-        if parser.errors and self.on_parse_error:
-            for err in parser.errors:
-                self.on_parse_error(err)
+        if parser.errors:
+            print(f"[Skydive Planner] rejected {len(parser.errors)} line(s): {parser.errors[:2]}")
+            if self.on_parse_error:
+                for err in parser.errors:
+                    self.on_parse_error(err)
 
         return PlanResult(
             ok=bool(commands),
@@ -851,7 +905,12 @@ class SkydiveTaskRunner:
 
             if not plan.commands:
                 failures += 1
-                last_reason = plan.error or "No valid commands planned."
+                if plan.error:
+                    last_reason = plan.error
+                elif plan.parse_errors:
+                    last_reason = f"Planner emitted {len(plan.parse_errors)} unparseable line(s)."
+                else:
+                    last_reason = "No valid commands planned."
                 history.append(f"plan_failed: {last_reason}")
                 if failures >= self.max_failures:
                     msg = f"I could not plan or verify a working step after {failures} tries ({last_reason}). Please guide me."
