@@ -880,6 +880,79 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_background_uia_mode_and_drive_fallback_prompt(self):
+        from core.skydive_background import BackgroundAct, BackgroundUiaDriver
+        from core.skydive_executor import SkydiveExecutor
+
+        class FakeDriveDriver:
+            def __init__(self):
+                self.drive_calls = []
+            def click(self, target, button="left", clicks=1):
+                self.drive_calls.append(("click", getattr(target, "x", None)))
+                return screenact.Act(ok=True, action="click")
+            def type_text(self, text, target=None, clear_first=False):
+                self.drive_calls.append(("type", text))
+                return screenact.Act(ok=True, action="type")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        bg_calls = []
+        def fake_uia_patterns(op, **kw):
+            bg_calls.append((op, kw.get("target_text"), kw.get("text")))
+            if kw.get("target_text") == "CustomCanvas":
+                return BackgroundAct(ok=False, action=op, supported=False, needs_drive=True, error="No InvokePattern")
+            return BackgroundAct(ok=True, action=op, pattern="InvokePattern" if op == "invoke" else "ValuePattern", detail="ok")
+
+        ctrl = SkydiveController(initial_mode="background", persist_fn=None)
+        drv = FakeDriveDriver()
+        bg_drv = BackgroundUiaDriver(pattern_exec=fake_uia_patterns)
+        pending_callbacks = []
+        ex = SkydiveExecutor(
+            ctrl,
+            driver=drv,
+            background_driver=bg_drv,
+            confirm_handler=lambda k, t, d, fn: (pending_callbacks.append((k, t, d, fn)), "[CONFIRMATION_PENDING]")[1],
+        )
+        try:
+            btn = screenview.Element(eid=1, role="button", name="Next", value="", left=20, top=20, width=80, height=30)
+            pw = screenview.Element(eid=2, role="edit", name="Password", value="", left=20, top=60, width=120, height=28, protected=True)
+            canvas_btn = screenview.Element(eid=3, role="unknown", name="CustomCanvas", value="", left=20, top=110, width=120, height=60)
+            v = screenview.View(source="uia", degraded=False, app="App.exe", title="App", elements=[btn, pw, canvas_btn])
+
+            with mock.patch.object(screenview, "look", return_value=v):
+                # 1) UIA button invokes in Background with zero Drive calls
+                r1 = ex.submit({"action": "click", "eid": 1, "target_text": "Next"}).result(timeout=2)
+                self.assertTrue(r1["ok"])
+                self.assertEqual(r1["mode"], "background")
+                self.assertEqual(r1["pattern"], "InvokePattern")
+                self.assertEqual(drv.drive_calls, [])
+
+                # 2) Protected password field is blocked even in Background UIA
+                r_pw = ex.submit({"action": "type", "eid": 2, "text": "hunter2"}).result(timeout=2)
+                self.assertFalse(r_pw["ok"])
+                self.assertEqual(r_pw["safety_decision"], "deny")
+
+                # 3) Unsupported UIA control does NOT silently switch to Drive — asks user first!
+                r_canvas = ex.submit({"action": "click", "eid": 3, "target_text": "CustomCanvas"}).result(timeout=2)
+                self.assertTrue(r_canvas["needs_drive"])
+                self.assertTrue(r_canvas["confirmation_pending"])
+                self.assertEqual(len(pending_callbacks), 1)
+                self.assertEqual(pending_callbacks[0][0], "skydive_drive_fallback")
+                self.assertEqual(drv.drive_calls, [])
+
+                # Only when user explicitly accepts fallback confirmation does Drive run
+                user_res = pending_callbacks[0][3]()
+                self.assertIn("status=done", user_res)
+                self.assertEqual(len(drv.drive_calls), 1)
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(

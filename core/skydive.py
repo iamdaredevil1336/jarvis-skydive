@@ -248,8 +248,12 @@ _MODE_ALIASES = {
     "enable": "auto",
     "enabled": "auto",
     "guidance": "guide",
+    "background": "background",
+    "bg": "background",
+    "uia": "background",
     "live": "act",
     "control": "act",
+    "drive": "act",
     "dry": "dry_run",
     "dry-run": "dry_run",
     "dryrun": "dry_run",
@@ -399,8 +403,8 @@ class SkydiveController:
         if mode in ("guide", "dry_run", "off"):
             eff = mode
             need_conf = False
-        elif mode == "act":
-            eff = "act"
+        elif mode in ("act", "background"):
+            eff = mode
             need_conf = bool(confirm_required or clean_risk in ("sensitive", "destructive"))
         else:  # mode == "auto"
             if clean_intent in ("dry", "dry_run", "preview", "simulate"):

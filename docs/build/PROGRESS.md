@@ -1,11 +1,12 @@
 # Mark LVIII Live Progress
 
-- **Current task ID & status:** `P4.3` (`in_progress`) — Build `core/skydive_background.py` (`BackgroundUiaDriver` using Windows UIA `InvokePattern`, `SelectionItemPattern`, `TogglePattern`, `ValuePattern`, `ScrollPattern` without moving the pointer), add `background` mode to `config_manager.py` / `SkydiveController` / `SkydiveExecutor` / `SkydiveFloatingBar`, and prompt user confirmation before falling back to `Drive`.
+- **Current task ID & status:** `P4.4` (`in_progress`) — Add Auto mode routing (`classify_auto_route` in `core/skydive.py`, integration in `SkydiveController`, `SkydiveTaskRunner`, and panel feedback): route `"how do I ..."` / explanatory questions to `Guide`, previews to `Dry-run`, and action requests to `Background` (UIA) or `Drive` per safety & capability rules.
 - **Done so far:**
   - Phase 1–3 complete (`40ef62f`..`c36c335`).
-  - `P4.1` (`4eb5a1a`) — Guide annotations upgrade (per-mark `×`, arrow drawing, colors).
-  - `P4.2` (committing) — Dry-run mode (numbered amber plan overlay + panel list + zero OS input guarantee).
-- **Files being edited now:** `core/skydive_background.py`, `memory/config_manager.py`, `core/skydive.py`, `core/skydive_executor.py`, `gui/skydive_overlay.py`, `tests/test_skydive.py`
-- **Next exact step:** Commit `[P4.2]`, build `core/skydive_background.py`, wire `background` mode & Drive fallback confirmation into `SkydiveController`, `SkydiveExecutor`, and `SkydiveFloatingBar`, test offline, tick `P4.3`, and commit `[P4.3]`.
-- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `22/22 OK` (`2.196s`).
+  - `P4.1` (`4eb5a1a`) — Guide annotations upgrade.
+  - `P4.2` (`a37f0cc`) — Dry-run mode.
+  - `P4.3` (committing) — `core/skydive_background.py` (`BackgroundUiaDriver`) + `background` mode + explicit confirmation before Drive fallback.
+- **Files being edited now:** `core/skydive.py`, `core/skydive_planner.py`, `tests/test_skydive.py`
+- **Next exact step:** Commit `[P4.3]`, add `classify_auto_route()` + `background` support in `Auto` mode + `SkydiveTaskRunner` auto-intent propagation & panel badge updates, run full Phase 4 verification suite, tick `P4.4`, and commit `[P4.4]`.
+- **Last test command & result:** `python3.14 tests\test_skydive.py` -> `23/23 OK` (`2.532s`).
 - **Open problems & questions for user:** Pending user decision on the 14 historical test episodes in `memory/jarvis_memory.db`.

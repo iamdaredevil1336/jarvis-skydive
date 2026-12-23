@@ -29,6 +29,7 @@ from core.skydive import (
     primary_logical_rect,
     release_held_modifiers,
 )
+from core.skydive_background import BackgroundUiaDriver
 from core.skydive_safety import assess_action
 
 _OVERLAY_VERBS = frozenset({"point", "circle", "arrow", "highlight", "note", "clear_highlights"})
@@ -92,6 +93,7 @@ class SkydiveExecutor:
         controller: SkydiveController,
         *,
         driver: Any | None = None,
+        background_driver: BackgroundUiaDriver | None = None,
         on_say: Callable[[str], None] | None = None,
         on_done: Callable[[str], None] | None = None,
         on_annotate: Callable[[dict], None] | None = None,
@@ -101,6 +103,7 @@ class SkydiveExecutor:
     ):
         self.controller = controller
         self.driver = driver or ScreenActDriver()
+        self.background_driver = background_driver or BackgroundUiaDriver()
         self.on_say = on_say
         self.on_done = on_done
         self.on_annotate = on_annotate
@@ -363,12 +366,67 @@ class SkydiveExecutor:
 
         if verdict.decision == "confirm" or need_conf:
             desc = verdict.reason or f"Allow {action} on {cmd.get('label') or cmd.get('target') or 'target'}?"
-            pending_msg = self.confirm_handler(f"skydive_{action}", f"SKYDIVE · CONFIRM {action.upper()}", desc, _perform)
-            return {"ok": True, "action": action, "target_origin": target_origin, "confirmation_pending": True, "message": pending_msg}
+            fn_to_confirm = _perform
+            if eff_mode == "background":
+                def _bg_then_maybe_drive() -> str:
+                    bg_res = self.background_driver.execute(action, cmd, element=el)
+                    if bg_res.ok:
+                        return outcome.done("skydive_background", act=action, pattern=bg_res.pattern, detail=bg_res.detail)
+                    return outcome.failed("skydive_background", bg_res.error or "Background UIA action failed.")
+                fn_to_confirm = _bg_then_maybe_drive
+            pending_msg = self.confirm_handler(f"skydive_{action}", f"SKYDIVE · CONFIRM {action.upper()}", desc, fn_to_confirm)
+            return {"ok": True, "action": action, "target_origin": target_origin, "mode": eff_mode, "confirmation_pending": True, "message": pending_msg}
+
+        if eff_mode == "background":
+            bg_res = self.background_driver.execute(action, cmd, element=el)
+            if bg_res.ok:
+                if pt is not None and hasattr(self.controller, "emit_ai_cursor"):
+                    self.controller.emit_ai_cursor(
+                        int(pt.x),
+                        int(pt.y),
+                        label=f"BG · {bg_res.pattern or action}",
+                        color="cyan",
+                        duration_ms=int(speed_prof["cursor_fly_ms"]),
+                    )
+                return {
+                    "ok": True,
+                    "action": action,
+                    "mode": "background",
+                    "target_origin": target_origin,
+                    "pattern": bg_res.pattern,
+                    "detail": outcome.done("skydive_background", act=action, pattern=bg_res.pattern, detail=bg_res.detail),
+                }
+            if bg_res.needs_drive:
+                drive_desc = (
+                    f"'{action}' lacks Windows UIA background support ({bg_res.error}). "
+                    "Switch to Drive (real mouse/keyboard) for this step?"
+                )
+                pending_drive = self.confirm_handler(
+                    "skydive_drive_fallback",
+                    "SKYDIVE · SWITCH TO DRIVE?",
+                    drive_desc,
+                    _perform,
+                )
+                return {
+                    "ok": True,
+                    "action": action,
+                    "mode": "background",
+                    "target_origin": target_origin,
+                    "needs_drive": True,
+                    "confirmation_pending": True,
+                    "message": pending_drive,
+                }
+            return {
+                "ok": False,
+                "action": action,
+                "mode": "background",
+                "target_origin": target_origin,
+                "error": bg_res.error or "Background UIA action failed.",
+            }
 
         res_str = _perform()
         ok = "status=done" in res_str
-        return {"ok": ok, "action": action, "target_origin": target_origin, "detail": res_str}
+        return {"ok": ok, "action": action, "mode": eff_mode, "target_origin": target_origin, "detail": res_str}
 
     def _resolve_geometry(self, cmd: dict) -> tuple[int, int, int, int]:
         if cmd.get("x") is not None and cmd.get("y") is not None:

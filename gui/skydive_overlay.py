@@ -531,7 +531,9 @@ class SkydiveFloatingBar(QWidget):
 
         self._btn_auto = self._mk_btn("AUTO", lambda: self.mode_requested.emit("auto"))
         self._btn_guide = self._mk_btn("GUIDE", lambda: self.mode_requested.emit("guide"))
-        self._btn_act = self._mk_btn("ACT", lambda: self.mode_requested.emit("act"))
+        self._btn_bg = self._mk_btn("BG", lambda: self.mode_requested.emit("background"))
+        self._btn_bg.setToolTip("Background UIA (acts without moving your pointer)")
+        self._btn_act = self._mk_btn("DRIVE", lambda: self.mode_requested.emit("act"))
         self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
         self._btn_channel = self._mk_btn("VOICE", lambda: self.channel_toggled.emit())
         self._btn_channel.setToolTip("Switch Voice / Text mode in same session  [Ctrl+D]")
@@ -548,6 +550,7 @@ class SkydiveFloatingBar(QWidget):
         for b in (
             self._btn_auto,
             self._btn_guide,
+            self._btn_bg,
             self._btn_act,
             self._btn_dry,
             self._btn_channel,
@@ -692,16 +695,22 @@ class SkydiveFloatingBar(QWidget):
         elif self._mode == "auto":
             if eff == "act":
                 badge_col = C.GREEN
-                badge_txt = "SKYDIVE · AUTO→ACT"
+                badge_txt = "SKYDIVE · AUTO→DRIVE"
+            elif eff == "background":
+                badge_col = "#38BDF8"
+                badge_txt = "SKYDIVE · AUTO→BG"
             elif eff == "dry_run":
                 badge_col = C.ACC2
                 badge_txt = "SKYDIVE · AUTO→DRY"
             else:
                 badge_col = C.PRI
                 badge_txt = "SKYDIVE · AUTO→GUIDE"
+        elif self._mode == "background":
+            badge_col = "#38BDF8"
+            badge_txt = "SKYDIVE · BG (UIA)"
         elif self._mode == "act":
             badge_col = C.GREEN
-            badge_txt = "SKYDIVE · ACT"
+            badge_txt = "SKYDIVE · DRIVE"
         elif self._mode == "dry_run":
             badge_col = C.ACC2
             badge_txt = "SKYDIVE · DRY-RUN"
@@ -762,6 +771,7 @@ class SkydiveFloatingBar(QWidget):
         for mode_name, btn, accent in (
             ("auto", self._btn_auto, C.WHITE),
             ("guide", self._btn_guide, C.PRI),
+            ("background", self._btn_bg, "#38BDF8"),
             ("act", self._btn_act, C.GREEN),
             ("dry_run", self._btn_dry, C.ACC2),
         ):

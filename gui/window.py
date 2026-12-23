@@ -2669,7 +2669,7 @@ class MainWindow(QMainWindow):
                 self._log.append_log(f"ERR: Skydive pause toggle failed — {e}")
 
     def _toggle_skydive_drawer(self) -> None:
-        cycle = {"off": "auto", "auto": "guide", "guide": "act", "act": "dry_run", "dry_run": "off"}
+        cycle = {"off": "auto", "auto": "guide", "guide": "background", "background": "act", "act": "dry_run", "dry_run": "off"}
         cur = str(self._skydive_state.get("mode") or "off").lower()
         want = cycle.get(cur, "auto")
         self._emit_skydive_mode(want)

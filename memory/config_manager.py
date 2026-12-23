@@ -188,7 +188,7 @@ def save_push_to_talk_enabled(enabled: bool) -> None:
     _save_flag("push_to_talk_enabled", enabled)
 
 
-SKYDIVE_MODES = ("off", "auto", "guide", "act", "dry_run")
+SKYDIVE_MODES = ("off", "auto", "guide", "background", "act", "dry_run")
 
 
 def get_skydive_mode() -> str:
