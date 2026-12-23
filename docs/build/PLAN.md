@@ -67,7 +67,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
   - Show planned steps (`point`, `highlight`, `note`, step list) cleanly on overlay/panel while guaranteeing zero OS input events sent.
 - [x] **P4.3 — Background UIA mode**
   - Add background Windows UI Automation execution (`InvokePattern`, `ValuePattern`, `SelectionItemPattern` via `pywinauto` without moving user's pointer) in `core/skydive_background.py`; when a target lacks UIA support, prompt user before switching to `Drive`.
-- [ ] **P4.4 — Auto routing**
+- [x] **P4.4 — Auto routing**
   - Route `"how do I ..."` / explanatory questions automatically to `Guide`, action requests to `Background`/`Drive` per safety & capability rules, with clear mode feedback on panel.
 
 ---

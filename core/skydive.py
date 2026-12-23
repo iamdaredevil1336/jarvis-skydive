@@ -271,6 +271,40 @@ def normalize_skydive_mode(mode: str | None) -> str:
     return raw if raw in SKYDIVE_MODES else "off"
 
 
+_GUIDE_QUESTION_RE = re.compile(
+    r"^\s*(?:how\s+(?:do|can|to|should)\b|where\s+(?:is|do|can)\b|"
+    r"show\s+me\s+how\b|teach\s+me\b|walk\s+me\s+through\b|point\s+out\b|"
+    r"which\s+(?:button|menu|tab|option)\b|what\s+(?:does|is)\b|explain\b)",
+    re.I,
+)
+_PREVIEW_RE = re.compile(r"\b(?:dry[\s-]*run|preview|simulate|what\s+would\s+you\s+do)\b", re.I)
+
+
+def classify_auto_route(
+    utterance: str,
+    *,
+    uia_available: bool = False,
+    prefer_background: bool = True,
+    risk: str = "normal",
+) -> tuple[str, str]:
+    """Route a user utterance in `auto` mode into ``(intent, panel_reason)``.
+
+    - Explanatory / ``how do I`` questions -> ``guide`` (marks & notes only).
+    - Simulation / preview requests or unconfirmed destructive risk -> ``dry_run``.
+    - Action requests -> ``background`` when Windows UIA is available, else ``act`` (Drive).
+    """
+    clean = " ".join(str(utterance or "").split()).strip()
+    if not clean or clean.endswith("?") or _GUIDE_QUESTION_RE.search(clean):
+        return "guide", "Auto → Guide (explanatory question)"
+    if _PREVIEW_RE.search(clean):
+        return "dry_run", "Auto → Dry-run (preview requested)"
+    if str(risk or "normal").strip().lower() == "destructive":
+        return "dry_run", "Auto → Dry-run (high-risk preview)"
+    if uia_available and prefer_background and sys.platform == "win32":
+        return "background", "Auto → Background (UIA without moving pointer)"
+    return "act", "Auto → Drive (hands-free control)"
+
+
 @dataclass
 class SkydiveState:
     mode: str = "off"
@@ -410,7 +444,14 @@ class SkydiveController:
             if clean_intent in ("dry", "dry_run", "preview", "simulate"):
                 eff = "dry_run"
                 need_conf = False
-            elif clean_intent in ("act", "execute", "do", "click", "type", "automate"):
+            elif clean_intent in ("background", "bg", "uia"):
+                if clean_risk == "destructive" and not confirm_required:
+                    eff = "dry_run"
+                    need_conf = True
+                else:
+                    eff = "background"
+                    need_conf = bool(confirm_required or clean_risk in ("sensitive", "destructive"))
+            elif clean_intent in ("act", "execute", "do", "click", "type", "automate", "drive"):
                 if clean_risk == "destructive" and not confirm_required:
                     eff = "dry_run"
                     need_conf = True
@@ -442,8 +483,10 @@ class SkydiveController:
                 return False, "Skydive is in GUIDE mode (visual annotations only)."
             if self._state.mode == "dry_run":
                 return False, "Skydive is in DRY-RUN mode (actions simulated only)."
-            if self._state.mode == "auto" and str(intent or "").lower() not in ("act", "execute", "do", "click", "type", "automate"):
-                return False, "Skydive AUTO defaulted to GUIDE (pass intent='act' for hands-free actuation)."
+            if self._state.mode == "auto" and str(intent or "").lower() not in (
+                "act", "execute", "do", "click", "type", "automate", "drive", "background", "bg", "uia"
+            ):
+                return False, "Skydive AUTO defaulted to GUIDE (pass intent='act' or 'background' for actuation)."
             if self._state.paused:
                 reason = self._state.pause_reason or "paused by user"
                 return False, f"Skydive actuation is paused ({reason})."

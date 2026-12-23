@@ -351,6 +351,7 @@ class VisionPlanner:
         feedback: str = "",
         history: Iterable[str] = (),
         custom_instructions: str = "",
+        default_intent: str = "",
         submit: bool = True,
     ) -> PlanResult:
         """Stream one planning turn, feeding every complete line straight into `executor`."""
@@ -383,6 +384,8 @@ class VisionPlanner:
         first_token_ms = 0.0
 
         def _dispatch(cmd: dict[str, Any]) -> None:
+            if default_intent and "intent" not in cmd:
+                cmd["intent"] = default_intent
             commands.append(cmd)
             raw_lines.append(str(cmd.get("action") or ""))
             if submit:
@@ -647,7 +650,8 @@ class SkydiveTaskRunner:
         mode: str | None = None,
         instant_match: bool = True,
     ) -> TaskRunResult:
-        """Run `task` end-to-end with verification, replanning, and 2-failure stop rule."""
+        """Run `task` end-to-end with Auto-routing, verification, replanning, and 2-failure stop rule."""
+        from core.skydive import classify_auto_route
         from core.skydive_instant import match_instant
 
         t_start = time.monotonic()
@@ -661,6 +665,18 @@ class SkydiveTaskRunner:
         last_reason = ""
         model_total_ms = 0.0
         verify_total_ms = 0.0
+
+        active_mode = (mode or getattr(self.controller, "mode", "guide")).strip().lower()
+        auto_intent = ""
+        if active_mode == "auto":
+            uia_view = self.look_fn() if self.look_fn is not None else None
+            uia_ok = bool(uia_view is not None and getattr(uia_view, "source", "") == "uia" and getattr(uia_view, "elements", None))
+            auto_intent, route_reason = classify_auto_route(task, uia_available=uia_ok)
+            if hasattr(self.controller, "resolve_execution_mode"):
+                self.controller.resolve_execution_mode(intent=auto_intent)
+            if hasattr(self.controller, "set_caption"):
+                self.controller.set_caption(route_reason, task=task)
+            history.append(f"route: {route_reason}")
 
         # 1) Deterministic instant-command fast path (still runs through safety gate & executor)
         if instant_match:
@@ -676,6 +692,8 @@ class SkydiveTaskRunner:
                 for cmd in instant_cmds:
                     if self.controller.stopped_locked:
                         return TaskRunResult(ok=False, status="cancelled", summary="Stopped by emergency stop.", steps_executed=steps_executed, history=history)
+                    if auto_intent:
+                        cmd["intent"] = auto_intent
                     res = self.executor.submit(cmd, frame_ts=before.captured_at if before else None).result(timeout=15)
                     steps_executed.append(res)
                     ver = self._verify(before, cmd, res)
@@ -730,10 +748,11 @@ class SkydiveTaskRunner:
             plan = self.planner.plan_and_stream(
                 task,
                 frame,
-                mode=mode,
+                mode=(auto_intent if auto_intent in ("guide", "dry_run") else mode),
                 feedback=feedback,
                 history=history,
                 custom_instructions=custom_instr,
+                default_intent=auto_intent,
                 submit=True,
             )
             model_total_ms += plan.model_ms

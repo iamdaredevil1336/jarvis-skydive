@@ -953,6 +953,91 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_auto_mode_routing(self):
+        from PIL import Image, ImageDraw
+        from core.skydive import classify_auto_route
+        from core.skydive_background import BackgroundAct, BackgroundUiaDriver
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
+
+        # Classifier unit checks
+        self.assertEqual(classify_auto_route("How do I change display resolution?")[0], "guide")
+        self.assertEqual(classify_auto_route("Preview deleting old files")[0], "dry_run")
+        if sys.platform == "win32":
+            self.assertEqual(classify_auto_route("Click Next Page", uia_available=True)[0], "background")
+        self.assertEqual(classify_auto_route("Click the canvas button", uia_available=False)[0], "act")
+
+        class FakeDriveDriver:
+            def __init__(self):
+                self.calls = []
+            def click(self, target, button="left", clicks=1):
+                self.calls.append(("click", getattr(target, "eid", None), getattr(target, "x", None)))
+                return screenact.Act(ok=True, action="click")
+            def type_text(self, text, target=None, clear_first=False):
+                return screenact.Act(ok=True, action="type")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        bg_calls = []
+        bg_drv = BackgroundUiaDriver(
+            pattern_exec=lambda op, **kw: (bg_calls.append(op), BackgroundAct(ok=True, action=op, pattern="InvokePattern"))[1]
+        )
+        drv = FakeDriveDriver()
+        ctrl = SkydiveController(initial_mode="auto", persist_fn=None)
+        annots = []
+        ctrl.on_annotate = annots.append
+        ex = SkydiveExecutor(ctrl, driver=drv, background_driver=bg_drv)
+
+        img1 = Image.new("RGB", (640, 360), (20, 24, 30))
+        img2 = img1.copy()
+        ImageDraw.Draw(img2).rectangle((40, 40, 360, 260), fill=(235, 240, 250))
+        seq = {"imgs": [img1, img2], "i": 0}
+        mon = {"left": 0, "top": 0, "width": 640, "height": 360}
+        def cap():
+            im = seq["imgs"][min(seq["i"], len(seq["imgs"]) - 1)]
+            seq["i"] += 1
+            return im, dict(mon), 1.0
+
+        btn = screenview.Element(eid=1, role="button", name="Next Page", value="", left=50, top=50, width=80, height=30)
+        uia_view = screenview.View(source="uia", degraded=False, app="App.exe", title="App", elements=[btn])
+        hist = ScreenHistory(min_interval_s=0.05)
+
+        try:
+            # 1) "How do I ..." question routes to GUIDE -> cyan marks, ZERO driver/BG calls
+            planner_q = VisionPlanner(
+                ctrl, ex,
+                stream_fn=lambda m, p, f, ev: iter(['click #1\n', 'done "Shown"\n']),
+            )
+            runner_q = SkydiveTaskRunner(ctrl, ex, planner_q, hist, capture_fn=cap, own_rects_fn=lambda: [], look_fn=lambda: uia_view, settle_s=0.01)
+            with mock.patch.object(screenview, "look", return_value=uia_view):
+                res_q = runner_q.run_task("How do I go to the next page?")
+            self.assertTrue(res_q.ok)
+            self.assertEqual(ctrl.effective_mode, "guide")
+            self.assertEqual(drv.calls, [])
+            self.assertEqual(bg_calls, [])
+            self.assertTrue(any(a["color"] == "cyan" for a in annots))
+
+            # 2) Action request with UIA control on Windows routes to BACKGROUND (AUTO->BG), zero pointer move
+            seq["i"] = 0
+            hist.reset()
+            with mock.patch.object(screenview, "look", return_value=uia_view):
+                res_act = runner_q.run_task("Click Next Page")
+            self.assertTrue(res_act.ok)
+            if sys.platform == "win32":
+                self.assertEqual(ctrl.effective_mode, "background")
+                self.assertEqual(bg_calls, ["invoke"])
+                self.assertEqual(drv.calls, [])
+            else:
+                self.assertEqual(ctrl.effective_mode, "act")
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
