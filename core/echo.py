@@ -286,3 +286,73 @@ class EchoGuard:
             return False
         except Exception:
             return False      # any doubt: do not interrupt
+
+
+from dataclasses import dataclass as _dataclass
+
+
+@_dataclass(frozen=True)
+class MicDecision:
+    """Per-block routing outcome for JARVIS microphone input."""
+
+    stream: bool
+    feed_wake: bool = False
+    interrupt: bool = False
+    clear_tail: bool = False
+    update_meter: bool = False
+    barge_hits: int = 0
+
+
+def evaluate_mic_frame(
+    *,
+    wake_enabled: bool,
+    awake: bool,
+    ptt_enabled: bool,
+    ptt_held: bool,
+    user_muted: bool,
+    phone_active: bool,
+    jarvis_speaking: bool,
+    tail_active: bool,
+    full_mic_always: bool,
+    skydive_active: bool,
+    skydive_barge_in: bool,
+    is_user_speech: bool,
+    barge_hits: int,
+    required_blocks: int,
+) -> MicDecision:
+    """Decide whether to feed wake detector, interrupt playback, and stream PCM.
+
+    Ensures full continuous mic access whenever the user has not explicitly muted
+    or enabled push-to-talk — independent of screen/mouse/keyboard touch or
+    whether Skydive is paused/off.
+    """
+    if wake_enabled and not awake:
+        return MicDecision(stream=False, feed_wake=True, barge_hits=0)
+    if (ptt_enabled and not ptt_held) or user_muted or phone_active:
+        return MicDecision(stream=False, barge_hits=0)
+
+    if jarvis_speaking:
+        allow_barge = full_mic_always or (skydive_active and skydive_barge_in)
+        if allow_barge and is_user_speech:
+            nxt_hits = int(barge_hits) + 1
+            if nxt_hits >= max(1, int(required_blocks)):
+                return MicDecision(
+                    stream=bool(full_mic_always),
+                    interrupt=True,
+                    update_meter=True,
+                    barge_hits=0,
+                )
+            return MicDecision(
+                stream=bool(full_mic_always),
+                interrupt=False,
+                update_meter=True,
+                barge_hits=nxt_hits,
+            )
+        return MicDecision(stream=False, update_meter=False, barge_hits=0)
+
+    if tail_active:
+        if is_user_speech:
+            return MicDecision(stream=True, clear_tail=True, update_meter=True, barge_hits=0)
+        return MicDecision(stream=False, update_meter=False, barge_hits=0)
+
+    return MicDecision(stream=True, update_meter=True, barge_hits=0)

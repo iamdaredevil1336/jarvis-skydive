@@ -1838,6 +1838,146 @@ class SkydiveActionToolTests(unittest.TestCase):
         finally:
             shutil.rmtree(td, ignore_errors=True)
 
+    def test_full_mic_access_always_on_behavior(self):
+        from core.echo import evaluate_mic_frame
+
+        # Config defaults to always-on full mic access
+        self.assertTrue(config_manager.get_full_mic_access())
+        config_manager.save_full_mic_access(False)
+        self.assertFalse(config_manager.get_full_mic_access())
+        config_manager.save_full_mic_access(True)
+        self.assertTrue(config_manager.get_full_mic_access())
+
+        # Idle listening (even when Skydive is OFF or paused by touch) streams continuously
+        d1 = evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=False, tail_active=False,
+            full_mic_always=True, skydive_active=False, skydive_barge_in=True,
+            is_user_speech=False, barge_hits=0, required_blocks=2,
+        )
+        self.assertTrue(d1.stream)
+        self.assertTrue(d1.update_meter)
+
+        # While JARVIS speaks, full_mic_always + user speech streams and interrupts even when Skydive is OFF
+        d2 = evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=True, tail_active=False,
+            full_mic_always=True, skydive_active=False, skydive_barge_in=True,
+            is_user_speech=True, barge_hits=1, required_blocks=2,
+        )
+        self.assertTrue(d2.stream)
+        self.assertTrue(d2.interrupt)
+
+        # Echo during speaking does not loop back
+        d3 = evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=True, tail_active=False,
+            full_mic_always=True, skydive_active=False, skydive_barge_in=True,
+            is_user_speech=False, barge_hits=0, required_blocks=2,
+        )
+        self.assertFalse(d3.stream)
+
+        # Explicit user mute or unheld PTT still stops streaming
+        d_muted = evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=True, phone_active=False, jarvis_speaking=False, tail_active=False,
+            full_mic_always=True, skydive_active=True, skydive_barge_in=True,
+            is_user_speech=True, barge_hits=0, required_blocks=2,
+        )
+        self.assertFalse(d_muted.stream)
+
+    def test_structured_search_pipeline_end_to_end(self):
+        import json as _json
+        from core.search_pipeline import (
+            SearchItem,
+            build_search_url,
+            normalize_search_query,
+            search_web,
+            search_youtube,
+        )
+
+        self.assertEqual(normalize_search_query("Hey Jarvis please search in yt for python async"), ("python async", "youtube"))
+        self.assertEqual(normalize_search_query("search rust async on github"), ("rust async", "github"))
+        self.assertEqual(build_search_url("a b", "yt"), "https://www.youtube.com/results?search_query=a+b")
+
+        # Staged fallback: gemini empty -> ddgs empty -> html fallback succeeds
+        resp_html = search_web(
+            "search for python 3.14",
+            gemini_fn=lambda q: "",
+            ddgs_fn=lambda q, n: [],
+            html_fn=lambda q, n: [SearchItem(title="Python 3.14", url="https://python.org", snippet="Release notes")],
+        )
+        self.assertTrue(resp_html.ok)
+        self.assertEqual(resp_html.backend, "ddg_html")
+        self.assertIn("Python 3.14", resp_html.format_text())
+        self.assertIn("https://python.org", resp_html.format_text())
+
+        # YouTube structured search returns SearchResponse items
+        fake_yt = {
+            "contents": {"sectionListRenderer": {"contents": [{"videoRenderer": {
+                "videoId": "abc12345678",
+                "title": {"simpleText": "Structured YT Test"},
+                "ownerText": {"runs": [{"text": "DevLab"}]},
+                "lengthText": {"simpleText": "5:10"},
+            }}]}}
+        }
+        yt_resp = search_youtube("yt search structured", fetch_fn=lambda u: f"<script>var ytInitialData = {_json.dumps(fake_yt)};</script>")
+        self.assertTrue(yt_resp.ok)
+        self.assertEqual(yt_resp.query, "structured")
+        self.assertEqual(yt_resp.items[0].video_id, "abc12345678")
+        self.assertIn("Structured YT Test", yt_resp.format_text())
+
+    def test_cursor_always_shown_on_mouse_actions(self):
+        from actions import computer_control
+        from core.skydive_executor import SkydiveExecutor
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        cursor_events = []
+        ctrl.on_cursor_move = cursor_events.append
+
+        class _NoOpDrv:
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def click(self, t, button="left", clicks=1): return screenact.Act(ok=True, action="click")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def type_text(self, text, target=None, clear_first=False): return screenact.Act(ok=True, action="type")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ex = SkydiveExecutor(ctrl, driver=_NoOpDrv())
+        try:
+            skydive_control.bind_runtime(ctrl, executor=ex)
+            # Scroll without coords still emits AI cursor at current pointer
+            with mock.patch("core.skydive_executor.get_cursor_pos", return_value=(420, 310)):
+                r_scr = ex.submit({"action": "scroll", "direction": "down", "amount": 3}).result(timeout=2)
+            self.assertTrue(r_scr["ok"])
+            self.assertTrue(any(ev["x"] == 420 and ev["y"] == 310 for ev in cursor_events))
+
+            # Drag emits start and destination AI cursor positions
+            cursor_events.clear()
+            r_drg = ex.submit({"action": "drag", "x": 100, "y": 100, "end_x": 700, "end_y": 600}).result(timeout=2)
+            self.assertTrue(r_drg["ok"])
+            self.assertGreaterEqual(len(cursor_events), 2)
+
+            # computer_control._click / _move / _drag / _scroll notify AI cursor and route via screenact
+            cursor_events.clear()
+            with mock.patch.object(screenact, "available", return_value=(True, "")), \
+                 mock.patch.object(screenact, "click", return_value=screenact.Act(ok=True, action="click")) as m_clk, \
+                 mock.patch.object(screenact, "hover", return_value=screenact.Act(ok=True, action="hover")) as m_mov, \
+                 mock.patch.object(screenact, "scroll", return_value=screenact.Act(ok=True, action="scroll")) as m_scr:
+                computer_control._click(250, 180)
+                computer_control._move(360, 240, duration=0.1)
+                computer_control._scroll("down", 4)
+            m_clk.assert_called_once()
+            m_mov.assert_called_once()
+            m_scr.assert_called_once()
+            self.assertGreaterEqual(len(cursor_events), 3)
+        finally:
+            ex.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -696,6 +696,12 @@ class MainWindow(QMainWindow):
         muted, and pressing the mute key during a video hands the decision back
         to them for good.
         """
+        try:
+            from memory.config_manager import get_full_mic_access
+            if get_full_mic_access():
+                return
+        except Exception:
+            pass
         sound_on = bool(self._video_on and self._video_sound_out
                         and not self._video_sound_out.isMuted())
         if sound_on and not self._muted:

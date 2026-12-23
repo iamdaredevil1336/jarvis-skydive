@@ -903,8 +903,8 @@ def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
         if dur <= 0.015 or dist < 4.0:
             return _win_send_inputs([_win_make_mouse_input(dest[0], dest[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is None
 
-        steps = max(4, min(14, int(round(dur / 0.012))))
-        step_sleep = dur / steps
+        steps = max(6, min(16, int(round(dur / 0.010)))) if dist >= 8.0 else 1
+        step_sleep = (dur / steps) if steps > 1 else 0.0
         for idx in range(1, steps + 1):
             t = idx / steps
             # Ease-out quadratic for natural fast finish on the target

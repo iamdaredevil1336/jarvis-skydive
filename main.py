@@ -671,9 +671,10 @@ class JarvisLive:
             on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
         )
         self._skydive_history = ScreenHistory()
-        from memory.config_manager import get_skydive_barge_in, get_skydive_custom_instructions, get_skydive_stream_fps
+        from memory.config_manager import get_full_mic_access, get_skydive_barge_in, get_skydive_custom_instructions, get_skydive_stream_fps
         self._skydive_barge_in = get_skydive_barge_in()
         self._skydive_stream_fps = get_skydive_stream_fps()
+        self._full_mic_access = get_full_mic_access()
         self._skydive_planner = VisionPlanner(self._skydive, self._skydive_executor)
         self._skydive_runner = SkydiveTaskRunner(
             self._skydive,
@@ -2079,86 +2080,58 @@ class JarvisLive:
             await asyncio.sleep(interval)
 
     async def _listen_audio(self):
-        print("[JARVIS] 🎤 Mic started")
+        from core.echo import evaluate_mic_frame
+
+        print("[JARVIS] 🎤 Mic started (full continuous access active)")
         loop = asyncio.get_event_loop()
 
         def callback(indata, frames, time_info, status):
-            # ── Wake-word gate ───────────────────────────────────────────────
-            # While asleep, the mic audio NEVER goes to Gemini (nothing is
-            # streamed, so JARVIS can't respond to speech not addressed to it and
-            # nothing leaves the machine). Frames are instead handed to the local
-            # detector, which runs its model in ITS OWN thread — the cost here is
-            # only a queue push, so the audio path is never slowed. When wake word
-            # is off (default) or we're awake, this is a single boolean check.
-            if self._wake_enabled and not self._awake:
+            with self._speaking_lock:
+                jarvis_speaking = self._is_speaking
+            tail_on = (not jarvis_speaking) and self._tail_active()
+            if not jarvis_speaking and not tail_on and self._echo._hist:
+                self._echo.reset()
+
+            is_user = False
+            if (jarvis_speaking or tail_on) and not self.ui.muted and not self._phone_active:
+                try:
+                    is_user = self._echo.is_user_speech(indata, SEND_SAMPLE_RATE, _pcm_level(indata))
+                except Exception:
+                    is_user = False
+
+            dec = evaluate_mic_frame(
+                wake_enabled=self._wake_enabled,
+                awake=self._awake,
+                ptt_enabled=self._ptt_enabled,
+                ptt_held=self._ptt_held,
+                user_muted=self.ui.muted,
+                phone_active=self._phone_active,
+                jarvis_speaking=jarvis_speaking,
+                tail_active=tail_on,
+                full_mic_always=self._full_mic_access,
+                skydive_active=self._skydive.is_active(),
+                skydive_barge_in=self._skydive_barge_in,
+                is_user_speech=is_user,
+                barge_hits=self._barge_hits,
+                required_blocks=self._echo.required_blocks,
+            )
+            self._barge_hits = dec.barge_hits
+            if dec.feed_wake:
                 det = self._wake_detector
                 if det is not None:
                     det.feed(indata)
                 return
-            with self._speaking_lock:
-                jarvis_speaking = self._is_speaking
-
-            # ── Barge-in ─────────────────────────────────────────────────────
-            # While JARVIS talks the mic is not streamed, but it is still worth
-            # listening to locally: if the user starts speaking, cut the answer
-            # short the way a person would stop when interrupted.
-            #
-            # The whole difficulty is echo — on speakers the mic hears JARVIS.
-            # So the test is not "is the mic loud" but "is the mic louder than
-            # the echo of what we are playing right now", sustained long enough
-            # that a cough or a keystroke cannot trigger it.
-            if jarvis_speaking:
-                # While Skydive is active and barge-in is enabled, allow sustained
-                # non-echo user speech to interrupt JARVIS mid-sentence.
-                if self._skydive.is_active() and self._skydive_barge_in:
-                    try:
-                        if self._echo.is_user_speech(
-                            indata, SEND_SAMPLE_RATE, _pcm_level(indata)
-                        ):
-                            self._barge_hits += 1
-                            if self._barge_hits >= self._echo.required_blocks:
-                                self._barge_hits = 0
-                                loop.call_soon_threadsafe(self.interrupt)
-                        else:
-                            self._barge_hits = 0
-                    except Exception:
-                        self._barge_hits = 0
-                return
-            self._barge_hits = 0
-
-            # ── Echo tail ────────────────────────────────────────────────────
-            # The speaking flag has dropped but the speakers have not finished.
-            # Sending this to the model is how an assistant hears itself, decides
-            # it was addressed, and answers its own last sentence. The microphone
-            # stays OPEN — the guard only drops blocks that are our own voice, so
-            # replying the instant it stops still works.
-            if self._tail_active():
-                try:
-                    if not self._echo.is_user_speech(
-                            indata, SEND_SAMPLE_RATE, _pcm_level(indata)):
-                        return
-                    self._tail_until = 0.0      # a real voice ends the tail early
-                except Exception:
-                    return
-            elif self._echo._hist:
-                self._echo.reset()
-
-            # ── Push-to-talk ─────────────────────────────────────────────────
-            # When it is on the microphone is closed by default and the chord
-            # opens it, which is the whole point: nothing leaves the machine
-            # unless you are holding the key.
-            if self._ptt_enabled and not self._ptt_held:
-                return
-            
-            if not self.ui.muted and not self._phone_active:
+            if dec.clear_tail:
+                self._tail_until = 0.0
+            if dec.interrupt:
+                loop.call_soon_threadsafe(self.interrupt)
+            if dec.stream:
                 data = indata.tobytes()
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
                     {"data": data, "mime_type": "audio/pcm"}
                 )
-                # Feed the live mic level to the HUD so the waveform reacts to
-                # the user's actual voice while listening. Purely cosmetic — any
-                # failure here must never disturb the mic.
+            if dec.update_meter:
                 try:
                     self.ui.set_audio_level(_pcm_level(indata))
                 except Exception:

@@ -197,11 +197,36 @@ def _smart_type(text: str, clear_first: bool = True) -> str:
     return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
 
 
+def _notify_cursor(x: int | None, y: int | None, label: str, duration_ms: int = 160) -> None:
+    try:
+        from actions.skydive_control import show_cursor_at
+        from core.skydive import get_cursor_pos
+
+        if x is None or y is None:
+            x, y = get_cursor_pos()
+        show_cursor_at(int(x), int(y), label=label, color="green", duration_ms=duration_ms)
+    except Exception:
+        pass
+
+
 def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
-    _require_pyautogui()
     if x is not None and y is not None:
-        pyautogui.click(x, y, button=button, clicks=clicks)
-        return f"{'Double-c' if clicks == 2 else 'C'}licked ({x}, {y}) [{button}]"
+        ix, iy = int(x), int(y)
+        _notify_cursor(ix, iy, f"{'double ' if clicks == 2 else ''}{button} click")
+        try:
+            from core import screenact
+            if screenact.available()[0]:
+                res = screenact.click(screenact.Point(ix, iy, origin="vision", label="click"), button=button, clicks=clicks)
+                if res.ok:
+                    return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
+        except Exception:
+            pass
+        _require_pyautogui()
+        pyautogui.moveTo(ix, iy, duration=0.12)
+        pyautogui.click(ix, iy, button=button, clicks=clicks)
+        return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
+    _notify_cursor(None, None, f"{button} click")
+    _require_pyautogui()
     pyautogui.click(button=button, clicks=clicks)
     return f"Clicked at current position [{button}]"
 
@@ -219,11 +244,18 @@ def _press(key: str) -> str:
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
+    _notify_cursor(None, None, f"scroll {direction}")
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.scroll(direction, max(1, min(60, abs(int(amount)))))
+            if res.ok:
+                return f"Scrolled {direction} ×{max(1, min(60, abs(int(amount))))}"
+    except Exception:
+        pass
     _require_pyautogui()
     vertical   = direction in ("up", "down")
     amount     = max(1, min(60, abs(int(amount))))
-    # `amount` is wheel notches. pyautogui counts 1/120 of a notch on Windows and
-    # whole notches elsewhere, so "scroll 3" moved the page by nothing on Windows.
     units      = amount * 120 if sys.platform == "win32" else amount
     clicks     = units if direction in ("up", "right") else -units
     pyautogui.scroll(clicks) if vertical else pyautogui.hscroll(clicks)
@@ -231,16 +263,41 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
 
 
 def _move(x: int, y: int, duration: float = 0.3) -> str:
+    ix, iy = int(x), int(y)
+    _notify_cursor(ix, iy, "move", duration_ms=max(80, int(duration * 1000)))
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.hover(screenact.Point(ix, iy, origin="vision", label="move"), duration=duration)
+            if res.ok:
+                return f"Mouse → ({ix}, {iy})"
+    except Exception:
+        pass
     _require_pyautogui()
-    pyautogui.moveTo(x, y, duration=duration)
-    return f"Mouse → ({x}, {y})"
+    pyautogui.moveTo(ix, iy, duration=duration)
+    return f"Mouse → ({ix}, {iy})"
 
 
 def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
+    ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
+    _notify_cursor(ix1, iy1, "drag start", duration_ms=140)
+    _notify_cursor(ix2, iy2, "drag", duration_ms=max(140, int(duration * 1000)))
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.drag(
+                screenact.Point(ix1, iy1, origin="vision", label="drag-start"),
+                screenact.Point(ix2, iy2, origin="vision", label="drag-end"),
+                duration=duration,
+            )
+            if res.ok:
+                return f"Dragged ({ix1},{iy1}) → ({ix2},{iy2})"
+    except Exception:
+        pass
     _require_pyautogui()
-    pyautogui.moveTo(x1, y1, duration=0.2)
-    pyautogui.dragTo(x2, y2, duration=duration, button="left")
-    return f"Dragged ({x1},{y1}) → ({x2},{y2})"
+    pyautogui.moveTo(ix1, iy1, duration=0.2)
+    pyautogui.dragTo(ix2, iy2, duration=duration, button="left")
+    return f"Dragged ({ix1},{iy1}) → ({ix2},{iy2})"
 
 
 def _clipboard_get() -> str:

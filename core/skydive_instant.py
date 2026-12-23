@@ -9,7 +9,12 @@ from __future__ import annotations
 import platform
 import re
 from typing import Any
-from urllib.parse import quote_plus
+
+from core.search_pipeline import (
+    SEARCH_SITE_ALIASES as _SEARCH_SITE_ALIASES,
+    SITE_URLS as _SITE_URLS,
+    build_search_url as _build_search_url,
+)
 
 _QUESTION_PREFIXES = (
     "how ",
@@ -86,49 +91,6 @@ def _strip_matching_quotes(text: str) -> str:
     return text
 
 
-_SITE_URLS: dict[str, str] = {
-    "google": "https://www.google.com",
-    "youtube": "https://www.youtube.com",
-    "yt": "https://www.youtube.com",
-    "you tube": "https://www.youtube.com",
-    "github": "https://github.com",
-    "wikipedia": "https://www.wikipedia.org",
-    "reddit": "https://www.reddit.com",
-    "gmail": "https://mail.google.com",
-    "chatgpt": "https://chatgpt.com",
-    "stackoverflow": "https://stackoverflow.com",
-    "amazon": "https://www.amazon.com",
-    "netflix": "https://www.netflix.com",
-    "bing": "https://www.bing.com",
-    "duckduckgo": "https://duckduckgo.com",
-}
-
-_SEARCH_SITE_ALIASES: dict[str, str] = {
-    "yt": "youtube",
-    "you tube": "youtube",
-    "youtube": "youtube",
-    "google": "google",
-    "github": "github",
-    "wikipedia": "wikipedia",
-    "wiki": "wikipedia",
-    "reddit": "reddit",
-    "amazon": "amazon",
-    "bing": "bing",
-    "duckduckgo": "duckduckgo",
-    "ddg": "duckduckgo",
-}
-
-_SEARCH_TEMPLATES: dict[str, str] = {
-    "google": "https://www.google.com/search?q={q}",
-    "youtube": "https://www.youtube.com/results?search_query={q}",
-    "github": "https://github.com/search?q={q}",
-    "wikipedia": "https://en.wikipedia.org/w/index.php?search={q}",
-    "reddit": "https://www.reddit.com/search/?q={q}",
-    "amazon": "https://www.amazon.com/s?k={q}",
-    "bing": "https://www.bing.com/search?q={q}",
-    "duckduckgo": "https://duckduckgo.com/?q={q}",
-}
-
 _BARE_DOMAIN_RE = re.compile(
     r"^(?:localhost(?::\d+)?|(?:[a-z0-9-]+\.)+[a-z]{2,15}(?::\d+)?)(?:[/?#]\S*)?$",
     re.I,
@@ -168,12 +130,6 @@ def _resolve_web_url(target: str) -> str | None:
     if low in _SITE_URLS:
         return _SITE_URLS[low]
     return normalize_web_target(clean)
-
-
-def _build_search_url(query: str, site: str = "google") -> str:
-    canon = _SEARCH_SITE_ALIASES.get(site.strip().lower(), site.strip().lower())
-    tpl = _SEARCH_TEMPLATES.get(canon, _SEARCH_TEMPLATES["google"])
-    return tpl.format(q=quote_plus(query.strip()))
 
 
 def match_instant(utterance: str, *, os_name: str | None = None) -> list[dict[str, Any]] | None:

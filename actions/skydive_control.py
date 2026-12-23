@@ -63,6 +63,25 @@ def get_controller() -> SkydiveController:
         return _CONTROLLER
 
 
+def show_cursor_at(
+    x: int,
+    y: int,
+    *,
+    label: str = "",
+    color: str = "green",
+    duration_ms: int | None = None,
+) -> bool:
+    """Notify the active HUD overlay to show and fly JARVIS's AI cursor to `(x, y)`."""
+    ctrl = _CONTROLLER
+    if ctrl is None or not hasattr(ctrl, "emit_ai_cursor"):
+        return False
+    try:
+        ctrl.emit_ai_cursor(int(x), int(y), label=label, color=color, duration_ms=duration_ms)
+        return True
+    except Exception:
+        return False
+
+
 def _emit_overlay(ctrl: SkydiveController, player, payload: dict) -> None:
     if ctrl.on_annotate is not None:
         ctrl.emit_annotation(payload)
@@ -256,11 +275,24 @@ def _execute_act(
             )
 
         ctrl.set_caption(f"Acting: {label}", task=action)
+        prof = ctrl.speed_profile() if hasattr(ctrl, "speed_profile") else {"cursor_fly_ms": 220}
+        if action in ("move", "click", "double_click", "right_click", "drag", "scroll") or (action == "type" and pt is not None):
+            if pt is not None:
+                ctrl.emit_ai_cursor(pt.x, pt.y, label=label, color="green", duration_ms=int(prof["cursor_fly_ms"]))
+            else:
+                cx_cur, cy_cur = get_cursor_pos()
+                ctrl.emit_ai_cursor(cx_cur, cy_cur, label=label, color="green", duration_ms=int(prof["cursor_fly_ms"]))
+
         ctrl.begin_ai_action(settle_s=0.7)
         end_cursor: tuple[int, int] | None = None
         try:
             target = el if el is not None else pt
-            if action == "click":
+            if action == "move":
+                if target is None:
+                    return outcome.failed("skydive_control", "move requires eid, target_text, or x/y.")
+                res = screenact.hover(target)
+                end_cursor = (pt.x, pt.y) if pt is not None else None
+            elif action == "click":
                 if target is None:
                     return outcome.failed("skydive_control", "click requires eid, target_text, or x/y.")
                 res = screenact.click(target)
@@ -298,6 +330,7 @@ def _execute_act(
                 ex, ey, _, _ = normalized_to_logical(
                     float(params["end_x"]), float(params["end_y"]), coord_space=coord_space
                 )
+                ctrl.emit_ai_cursor(ex, ey, label=label, color="green", duration_ms=int(prof.get("drag_duration_s", 0.35) * 1000))
                 end_pt = screenact.Point(ex, ey, origin="vision", label="drag-end")
                 res = screenact.drag(target, end_pt)
                 end_cursor = (ex, ey)

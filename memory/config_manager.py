@@ -204,6 +204,15 @@ def save_wake_word_enabled(enabled: bool) -> None:
     _write_config(data)
 
 
+def get_full_mic_access() -> bool:
+    """Whether JARVIS keeps continuous microphone access anytime not manually muted."""
+    return bool(load_api_keys().get("full_mic_access", True))
+
+
+def save_full_mic_access(enabled: bool) -> None:
+    _save_flag("full_mic_access", bool(enabled))
+
+
 def get_push_to_talk_enabled() -> bool:
     """Hold-a-key-to-speak. When on, the mic is closed unless the chord is held."""
     return load_api_keys().get("push_to_talk_enabled", False)

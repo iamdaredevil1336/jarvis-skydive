@@ -81,113 +81,30 @@ def _open_url(url: str) -> None:
         print(f"[YouTube] ⚠️ open_url failed: {e}")
 
 
-_YT_COOKIES = {
-    "CONSENT": "YES+cb.20210328-17-p0.en+FX+667",
-    "SOCS": "CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
-}
-
-
-def _iter_video_renderers(node):
-    """Yield videoRenderer dicts recursively from ytInitialData."""
-    if isinstance(node, dict):
-        vr = node.get("videoRenderer")
-        if isinstance(vr, dict) and vr.get("videoId"):
-            yield vr
-        for v in node.values():
-            if isinstance(v, (dict, list)):
-                yield from _iter_video_renderers(v)
-    elif isinstance(node, list):
-        for item in node:
-            if isinstance(item, (dict, list)):
-                yield from _iter_video_renderers(item)
-
-
-def _extract_yt_initial_data(html: str) -> dict | None:
-    for marker in ("var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = "):
-        idx = html.find(marker)
-        if idx == -1:
-            continue
-        start = html.find("{", idx + len(marker))
-        if start == -1:
-            continue
-        try:
-            obj, _ = json.JSONDecoder().raw_decode(html, start)
-            if isinstance(obj, dict):
-                return obj
-        except Exception:
-            continue
-    return None
+from core.search_pipeline import search_youtube as _search_youtube
 
 
 def _scrape_videos(query: str, max_results: int = 6) -> list[dict]:
-    """Search YouTube and return metadata dicts [{video_id, title, channel, duration, views, url}]."""
+    """Search YouTube via core.search_pipeline and return metadata dicts."""
     if not _REQUESTS_OK or not str(query or "").strip():
         return []
+    import requests as _req
 
-    search_url = (
-        f"https://www.youtube.com/results"
-        f"?search_query={quote_plus(query.strip())}"
-        f"&sp={_YT_VIDEO_FILTER}"
-    )
+    def _fetch(url: str) -> str:
+        return _req.get(url, headers=HEADERS, cookies=_YT_COOKIES, timeout=10).text
 
-    try:
-        r = requests.get(search_url, headers=HEADERS, cookies=_YT_COOKIES, timeout=10)
-        html = r.text
-        results: list[dict] = []
-        seen: set[str] = set()
-
-        data = _extract_yt_initial_data(html)
-        if data is not None:
-            for vr in _iter_video_renderers(data):
-                vid = str(vr.get("videoId") or "").strip()
-                if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in seen:
-                    continue
-                nav_url = (
-                    vr.get("navigationEndpoint", {})
-                    .get("commandMetadata", {})
-                    .get("webCommandMetadata", {})
-                    .get("url", "")
-                )
-                if "/shorts/" in nav_url:
-                    continue
-                seen.add(vid)
-                runs = vr.get("title", {}).get("runs") or []
-                title = "".join(str(x.get("text") or "") for x in runs if isinstance(x, dict)).strip()
-                title = title or vr.get("title", {}).get("simpleText", "") or vid
-                ch_runs = vr.get("ownerText", {}).get("runs") or vr.get("longBylineText", {}).get("runs") or []
-                channel = "".join(str(x.get("text") or "") for x in ch_runs if isinstance(x, dict)).strip()
-                duration = str(vr.get("lengthText", {}).get("simpleText") or "").strip()
-                views = str(vr.get("shortViewCountText", {}).get("simpleText") or vr.get("viewCountText", {}).get("simpleText") or "").strip()
-                results.append({
-                    "video_id": vid,
-                    "title": title,
-                    "channel": channel or "Unknown",
-                    "duration": duration,
-                    "views": views,
-                    "url": f"https://www.youtube.com/watch?v={vid}",
-                })
-                if len(results) >= max_results:
-                    return results
-
-        # Fallback regex when ytInitialData layout shifts
-        for vid in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html):
-            if vid in seen or f"/shorts/{vid}" in html:
-                continue
-            seen.add(vid)
-            results.append({
-                "video_id": vid,
-                "title": f"Video {vid}",
-                "channel": "YouTube",
-                "duration": "",
-                "views": "",
-                "url": f"https://www.youtube.com/watch?v={vid}",
-            })
-            if len(results) >= max_results:
-                break
-        return results
-    except Exception as e:
-        print(f"[YouTube] ⚠️ scrape_videos failed: {e}")
-        return []
+    resp = _search_youtube(query, max_results=max_results, fetch_fn=_fetch)
+    return [
+        {
+            "video_id": it.video_id,
+            "title": it.title,
+            "channel": it.source,
+            "duration": it.duration,
+            "views": it.views,
+            "url": it.url,
+        }
+        for it in resp.items
+    ]
 
 
 def _scrape_first_video_url(query: str) -> str | None:
@@ -491,6 +408,12 @@ def _handle_trending(parameters: dict, player, speak) -> str:
         speak(spoken)
 
     return result
+
+_YT_COOKIES = {
+    "CONSENT": "YES+cb.20210328-17-p0.en+FX+667",
+    "SOCS": "CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+}
+
 
 def _handle_search(parameters: dict, player, speak=None) -> str:
     from core import outcome

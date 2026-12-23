@@ -232,8 +232,13 @@ class SkydiveAnnotationOverlay(QWidget):
         if self._ai_cursor is not None:
             sx, sy = self._current_cursor_pos(now)
         else:
-            dl, dt, dw, dh = self._desktop_rect
-            sx, sy = float(dl + dw // 2), float(dt + 24)
+            try:
+                from core.skydive import get_cursor_pos
+                cx0, cy0 = get_cursor_pos()
+                sx, sy = float(cx0), float(cy0)
+            except Exception:
+                dl, dt, dw, dh = self._desktop_rect
+                sx, sy = float(dl + dw // 2), float(dt + 24)
         self._ai_cursor = {
             "from_x": sx,
             "from_y": sy,

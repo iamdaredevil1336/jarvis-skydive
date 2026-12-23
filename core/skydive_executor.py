@@ -328,14 +328,24 @@ class SkydiveExecutor:
         def _perform() -> str:
             if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
                 return outcome.failed("skydive_executor", "Cancelled or paused before input.")
-            if pt is not None and hasattr(self.controller, "emit_ai_cursor"):
-                self.controller.emit_ai_cursor(
-                    int(pt.x),
-                    int(pt.y),
-                    label=str(cmd.get("label") or cmd.get("target_text") or action),
-                    color="green",
-                    duration_ms=int(speed_prof["cursor_fly_ms"]),
-                )
+            if hasattr(self.controller, "emit_ai_cursor"):
+                if pt is not None:
+                    self.controller.emit_ai_cursor(
+                        int(pt.x),
+                        int(pt.y),
+                        label=str(cmd.get("label") or cmd.get("target_text") or action),
+                        color="green",
+                        duration_ms=int(speed_prof["cursor_fly_ms"]),
+                    )
+                elif action in ("move", "click", "double_click", "right_click", "drag", "scroll"):
+                    cx_cur, cy_cur = get_cursor_pos()
+                    self.controller.emit_ai_cursor(
+                        int(cx_cur),
+                        int(cy_cur),
+                        label=str(cmd.get("label") or action),
+                        color="green",
+                        duration_ms=int(speed_prof["cursor_fly_ms"]),
+                    )
             delay_s = float(speed_prof.get("pre_action_delay_s", 0.0) or 0.0)
             if pt is not None and delay_s > 0.01:
                 deadline = time.monotonic() + min(1.0, delay_s)
@@ -368,6 +378,14 @@ class SkydiveExecutor:
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "drag":
                     ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), coord_space=str(cmd.get("coord_space") or "normalized"))
+                    if hasattr(self.controller, "emit_ai_cursor"):
+                        self.controller.emit_ai_cursor(
+                            int(ex),
+                            int(ey),
+                            label=str(cmd.get("label") or "drag"),
+                            color="green",
+                            duration_ms=max(120, int(drag_dur * 1000)),
+                        )
                     end_pt = screenact.Point(ex, ey, origin="vision", label="drag-end")
                     r = (
                         self.driver.drag(target, end_pt, duration=drag_dur, move_duration=move_dur)
