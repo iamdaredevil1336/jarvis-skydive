@@ -430,7 +430,7 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
 
     closed, still_open, reason = 0, 0, ""
     for match in group:
-        gone, detail = appidentity.request_close(match)
+        gone, detail = appidentity.request_close(match, spoken=app_name)
         if gone:
             closed += 1
         else:

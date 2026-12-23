@@ -67,13 +67,21 @@ _SEARCH_SETTLE = 0.8
 #  Per-OS launching — no shell on any path
 # ─────────────────────────────────────────────────────────────────────────────
 def _desktop_search(app_name: str) -> bool:
-    """Type the name into the desktop's own search and press Enter.
+    """Type the name into the desktop's own search and press Enter."""
+    if _SYSTEM == "Windows":
+        try:
+            from core import screenact
 
-    The last resort, and the only one that reaches Store apps, shortcuts and
-    anything else with no executable on PATH. It is also the one that cannot be
-    verified from its own return value — which is fine, because nothing here is
-    trusted on its own any more; the process table decides.
-    """
+            ok, _why = screenact.available()
+            if ok:
+                screenact.press("win")
+                time.sleep(_SEARCH_SETTLE)
+                screenact.type_text(app_name)
+                time.sleep(_SEARCH_SETTLE)
+                screenact.press("enter")
+                return True
+        except Exception:
+            pass
     if not _PYAUTOGUI:
         return False
     try:
@@ -91,19 +99,74 @@ def _desktop_search(app_name: str) -> bool:
         return False
 
 
+def _find_windows_app_target(app_name: str) -> str | None:
+    """Resolve installed Windows .exe via App Paths registry or Start Menu .lnk/.url shortcuts."""
+    variants = appidentity.spelling_variants(app_name)
+    if not variants:
+        return None
+
+    try:
+        import winreg
+
+        names_to_try: list[str] = []
+        for cand in (app_name, appidentity.launcher_name(app_name)):
+            c = str(cand or "").strip()
+            if not c:
+                continue
+            names_to_try.append(c if c.lower().endswith(".exe") else f"{c}.exe")
+            names_to_try.append(c)
+
+        for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+            for sub in dict.fromkeys(names_to_try):
+                try:
+                    with winreg.OpenKey(root, rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{sub}") as k:
+                        val, _ = winreg.QueryValueEx(k, "")
+                        path = str(val or "").strip().strip('"')
+                        if path and os.path.exists(path):
+                            return path
+                except OSError:
+                    continue
+    except Exception:
+        pass
+
+    roots = [
+        os.path.expandvars(r"%APPDATA%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.expandvars(r"%PROGRAMDATA%\Microsoft\Windows\Start Menu\Programs"),
+        os.path.join(os.path.expanduser("~"), "Desktop"),
+    ]
+    best_score = 0
+    best_path: str | None = None
+    for base in roots:
+        if not base or not os.path.isdir(base):
+            continue
+        for dirpath, _dirnames, filenames in os.walk(base):
+            for fn in filenames:
+                low_fn = fn.lower()
+                if not low_fn.endswith((".lnk", ".url", ".appref-ms")):
+                    continue
+                if any(bad in low_fn for bad in ("uninstall", "readme", "release notes", "manual", "help")):
+                    continue
+                stem_f = appidentity.fold(os.path.splitext(fn)[0])
+                if not stem_f:
+                    continue
+                score = 0
+                for q in variants:
+                    if stem_f == q:
+                        score = max(score, 100)
+                    elif len(q) >= 4 and (stem_f.startswith(q) or q.startswith(stem_f)):
+                        score = max(score, 75)
+                    elif len(q) >= 4 and q in stem_f:
+                        score = max(score, 50)
+                if score > best_score:
+                    best_score = score
+                    best_path = os.path.join(dirpath, fn)
+                    if best_score >= 100:
+                        return best_path
+    return best_path
+
+
 def _launch_windows(app_name: str) -> bool:
-    """-> was a launch REQUESTED successfully. Never 'did it open'.
-
-    Three routes, none of them a shell:
-
-      1. an executable on PATH, started as a one-element argument vector. The
-         old code passed the raw string with shell=True, which is what let
-         "notepad.exe & whoami" run two things.
-      2. a URI scheme such as `ms-settings:` — handed to the OS handler with
-         os.startfile, which is what the shell would have called anyway,
-         without a command line for anything to be appended to.
-      3. the Start Menu, typed like a person would.
-    """
+    """-> was a launch REQUESTED successfully. Never 'did it open'."""
     resolved = shutil.which(app_name)
     if resolved:
         try:
@@ -116,16 +179,24 @@ def _launch_windows(app_name: str) -> bool:
         except Exception as exc:
             print(f"[open_app] Popen failed for {resolved!r}: {exc}")
 
-    # A scheme, not a path: "ms-settings:", "spotify:", "steam://run/...".
-    # Checked before ":" appears anywhere else — a Windows path has one too,
-    # at index 1, and that is a file, not a scheme.
+    # A scheme, not a path: "ms-settings:", "ms-windows-store:", "spotify:", "steam://run/...".
+    # Drive letters like "C:\foo" have len(scheme) == 1 so they are skipped cleanly.
     scheme, _, rest = app_name.partition(":")
-    if rest and scheme and scheme.isalnum() and len(scheme) > 1:
+    if (scheme and scheme.replace("-", "").replace(".", "").isalnum()
+            and len(scheme) > 1 and (rest or app_name.endswith(":"))):
         try:
             os.startfile(app_name)               # noqa: S606 — no shell involved
             return True
         except Exception as exc:
             print(f"[open_app] startfile failed for {app_name!r}: {exc}")
+
+    shortcut_or_exe = _find_windows_app_target(app_name)
+    if shortcut_or_exe:
+        try:
+            os.startfile(shortcut_or_exe)        # noqa: S606
+            return True
+        except Exception as exc:
+            print(f"[open_app] shortcut launch failed for {shortcut_or_exe!r}: {exc}")
 
     return _desktop_search(app_name)
 

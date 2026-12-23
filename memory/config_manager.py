@@ -309,17 +309,11 @@ def save_skydive_custom_instructions(instructions: str) -> None:
     _save_flag("skydive_custom_instructions", clean)
 
 
-HUD_STYLES = ("face", "core")
+HUD_STYLES = ("face", "custom", "core")
 
 
 def get_hud_style() -> str:
-    """Which centrepiece the HUD draws: the animated head, or the reactor core.
-
-    Taste, not capability — both render in the same software painter and cost
-    about the same. Defaults to the head because that is what MARK LIV shipped
-    with; anyone who preferred the older look can switch back in ⚙ and the
-    choice survives a restart.
-    """
+    """Which centrepiece the HUD draws: the animated head, a custom face, or the reactor core."""
     v = str(load_api_keys().get("hud_style", "face")).strip().lower()
     return v if v in HUD_STYLES else "face"
 
@@ -327,6 +321,15 @@ def get_hud_style() -> str:
 def save_hud_style(style: str) -> None:
     s = str(style or "").strip().lower()
     _save_flag("hud_style", s if s in HUD_STYLES else "face")
+
+
+def get_custom_face_path() -> str:
+    """Optional user-selected custom face image (.png/.jpg/.webp/.gif) or 3D .obj path."""
+    return str(load_api_keys().get("custom_face_path", "") or "").strip()
+
+
+def save_custom_face_path(path: str) -> None:
+    _save_flag("custom_face_path", str(path or "").strip())
 
 
 def get_ui_scale() -> float:

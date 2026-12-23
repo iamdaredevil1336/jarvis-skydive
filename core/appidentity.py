@@ -105,7 +105,10 @@ ALIASES: dict[str, dict[str, str]] = {
     "google chrome":      {"Windows": "chrome",            "Darwin": "Google Chrome",        "Linux": "google-chrome"},
     "firefox":            {"Windows": "firefox",           "Darwin": "Firefox",              "Linux": "firefox"},
     "edge":               {"Windows": "msedge",            "Darwin": "Microsoft Edge",       "Linux": "microsoft-edge"},
+    "microsoft edge":     {"Windows": "msedge",            "Darwin": "Microsoft Edge",       "Linux": "microsoft-edge"},
+    "ms edge":            {"Windows": "msedge",            "Darwin": "Microsoft Edge",       "Linux": "microsoft-edge"},
     "brave":              {"Windows": "brave",             "Darwin": "Brave Browser",        "Linux": "brave-browser"},
+    "brave browser":      {"Windows": "brave",             "Darwin": "Brave Browser",        "Linux": "brave-browser"},
     "safari":             {"Windows": "msedge",            "Darwin": "Safari",               "Linux": "firefox"},
     "opera":              {"Windows": "opera",             "Darwin": "Opera",                "Linux": "opera"},
     "whatsapp":           {"Windows": "WhatsApp",          "Darwin": "WhatsApp",             "Linux": "whatsapp"},
@@ -114,34 +117,62 @@ ALIASES: dict[str, dict[str, str]] = {
     "slack":              {"Windows": "Slack",             "Darwin": "Slack",                "Linux": "slack"},
     "zoom":               {"Windows": "Zoom",              "Darwin": "zoom.us",              "Linux": "zoom"},
     "teams":              {"Windows": "msteams",           "Darwin": "Microsoft Teams",      "Linux": "teams"},
+    "microsoft teams":    {"Windows": "msteams",           "Darwin": "Microsoft Teams",      "Linux": "teams"},
     "skype":              {"Windows": "skype",             "Darwin": "Skype",                "Linux": "skype"},
     "signal":             {"Windows": "signal",            "Darwin": "Signal",               "Linux": "signal"},
     "spotify":            {"Windows": "Spotify",           "Darwin": "Spotify",              "Linux": "spotify"},
     "vlc":                {"Windows": "vlc",               "Darwin": "VLC",                  "Linux": "vlc"},
+    "vlc media player":   {"Windows": "vlc",               "Darwin": "VLC",                  "Linux": "vlc"},
     "netflix":            {"Windows": "Netflix",           "Darwin": "Netflix",              "Linux": "firefox"},
     "vscode":             {"Windows": "code",              "Darwin": "Visual Studio Code",   "Linux": "code"},
+    "vs code":            {"Windows": "code",              "Darwin": "Visual Studio Code",   "Linux": "code"},
     "visual studio code": {"Windows": "code",              "Darwin": "Visual Studio Code",   "Linux": "code"},
     "code":               {"Windows": "code",              "Darwin": "Visual Studio Code",   "Linux": "code"},
+    "cursor":             {"Windows": "Cursor",            "Darwin": "Cursor",               "Linux": "cursor"},
+    "pycharm":            {"Windows": "pycharm64",         "Darwin": "PyCharm",              "Linux": "pycharm"},
     "terminal":           {"Windows": "wt",                "Darwin": "Terminal",             "Linux": "x-terminal-emulator"},
+    "windows terminal":   {"Windows": "wt",                "Darwin": "Terminal",             "Linux": "x-terminal-emulator"},
     "cmd":                {"Windows": "cmd.exe",           "Darwin": "Terminal",             "Linux": "bash"},
+    "command prompt":     {"Windows": "cmd.exe",           "Darwin": "Terminal",             "Linux": "bash"},
     "powershell":         {"Windows": "powershell.exe",    "Darwin": "Terminal",             "Linux": "bash"},
     "postman":            {"Windows": "Postman",           "Darwin": "Postman",              "Linux": "postman"},
     "git":                {"Windows": "git-bash",          "Darwin": "Terminal",             "Linux": "bash"},
     "figma":              {"Windows": "Figma",             "Darwin": "Figma",                "Linux": "figma"},
     "blender":            {"Windows": "blender",           "Darwin": "Blender",              "Linux": "blender"},
+    "obs":                {"Windows": "obs64",             "Darwin": "OBS",                  "Linux": "obs"},
+    "obs studio":         {"Windows": "obs64",             "Darwin": "OBS",                  "Linux": "obs"},
+    "photoshop":          {"Windows": "Photoshop",         "Darwin": "Adobe Photoshop",      "Linux": "gimp"},
+    "acrobat":            {"Windows": "Acrobat",           "Darwin": "Adobe Acrobat",        "Linux": "evince"},
+    "adobe reader":       {"Windows": "AcroRd32",          "Darwin": "Adobe Acrobat Reader", "Linux": "evince"},
     "word":               {"Windows": "winword",           "Darwin": "Microsoft Word",       "Linux": "libreoffice --writer"},
+    "microsoft word":     {"Windows": "winword",           "Darwin": "Microsoft Word",       "Linux": "libreoffice --writer"},
     "excel":              {"Windows": "excel",             "Darwin": "Microsoft Excel",      "Linux": "libreoffice --calc"},
+    "microsoft excel":    {"Windows": "excel",             "Darwin": "Microsoft Excel",      "Linux": "libreoffice --calc"},
     "powerpoint":         {"Windows": "powerpnt",          "Darwin": "Microsoft PowerPoint", "Linux": "libreoffice --impress"},
     "libreoffice":        {"Windows": "soffice",           "Darwin": "LibreOffice",          "Linux": "libreoffice"},
     "notepad":            {"Windows": "notepad.exe",       "Darwin": "TextEdit",             "Linux": "gedit"},
+    "notepad++":          {"Windows": "notepad++",         "Darwin": "TextEdit",             "Linux": "gedit"},
     "textedit":           {"Windows": "notepad.exe",       "Darwin": "TextEdit",             "Linux": "gedit"},
     "explorer":           {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
     "file explorer":      {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
+    "file manager":       {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
+    "windows explorer":   {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
+    "this pc":            {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
     "finder":             {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
     "task manager":       {"Windows": "taskmgr.exe",       "Darwin": "Activity Monitor",     "Linux": "gnome-system-monitor"},
+    "control panel":      {"Windows": "control.exe",       "Darwin": "System Preferences",   "Linux": "gnome-control-center"},
     "settings":           {"Windows": "ms-settings:",      "Darwin": "System Preferences",   "Linux": "gnome-control-center"},
     "calculator":         {"Windows": "calc.exe",          "Darwin": "Calculator",           "Linux": "gnome-calculator"},
     "paint":              {"Windows": "mspaint.exe",       "Darwin": "Preview",              "Linux": "gimp"},
+    "snipping tool":      {"Windows": "SnippingTool.exe",  "Darwin": "Screenshot",           "Linux": "gnome-screenshot"},
+    "microsoft store":    {"Windows": "ms-windows-store:", "Darwin": "App Store",            "Linux": "gnome-software"},
+    "store":              {"Windows": "ms-windows-store:", "Darwin": "App Store",            "Linux": "gnome-software"},
+    "photos":             {"Windows": "ms-photos:",        "Darwin": "Photos",               "Linux": "eog"},
+    "camera":             {"Windows": "microsoft.windows.camera:", "Darwin": "Photo Booth",  "Linux": "cheese"},
+    "clock":              {"Windows": "ms-clock:",         "Darwin": "Clock",                "Linux": "gnome-clocks"},
+    "winrar":             {"Windows": "WinRAR",            "Darwin": "The Unarchiver",       "Linux": "file-roller"},
+    "7zip":               {"Windows": "7zFM",              "Darwin": "The Unarchiver",       "Linux": "file-roller"},
+    "qbittorrent":        {"Windows": "qbittorrent",       "Darwin": "qBittorrent",          "Linux": "qbittorrent"},
     "instagram":          {"Windows": "Instagram",         "Darwin": "Instagram",            "Linux": "firefox"},
     "tiktok":             {"Windows": "TikTok",            "Darwin": "TikTok",               "Linux": "firefox"},
     "notion":             {"Windows": "Notion",            "Darwin": "Notion",               "Linux": "notion"},
@@ -181,40 +212,41 @@ def _contains_word(phrase: str, word: str) -> bool:
     return False
 
 
+_NOISE_PREFIX_RE = re.compile(r"^(?:the|my|this|that)\s+", re.I)
+_NOISE_SUFFIX_RE = re.compile(r"\s+(?:app|application|program|software|window|browser)$", re.I)
+
+
+def _clean_spoken_app(spoken: str) -> str:
+    s = " ".join(str(spoken or "").strip().strip('"').strip("'").split())
+    for _ in range(2):
+        s2 = _NOISE_PREFIX_RE.sub("", s).strip()
+        s2 = _NOISE_SUFFIX_RE.sub("", s2).strip()
+        if s2 == s:
+            break
+        s = s2
+    return s
+
+
 def launcher_name(spoken: str) -> str:
-    """The name this OS starts the application by, or the word itself.
-
-    Falling through unchanged is the important half: it is what makes an
-    application nobody anticipated work, and it is why this map restricts
-    nothing.
-
-    Only two ways to match, both deliberate: the whole phrase IS an alias, or
-    an alias appears in it as a whole word — so "google chrome" and "open
-    chrome please" resolve, and "msedgewebview2" does not. The old third way,
-    the user's word being a fragment of an alias, is gone: it meant a two-letter
-    utterance resolved to whichever alias happened to contain those letters.
-    """
-    key = (spoken or "").lower().strip()
-    if not key:
-        return spoken
-    if key in ALIASES:
-        return ALIASES[key].get(_OS, spoken)
-    # Longest alias first, so "google chrome" is not decided by "chrome".
-    for alias in sorted(ALIASES, key=len, reverse=True):
-        if _contains_word(key, alias):
-            return ALIASES[alias].get(_OS, spoken)
-    return spoken
+    """The name this OS starts the application by, or the word itself."""
+    cleaned = _clean_spoken_app(spoken)
+    for candidate in (spoken, cleaned):
+        key = (candidate or "").lower().strip()
+        if not key:
+            continue
+        if key in ALIASES:
+            return ALIASES[key].get(_OS, spoken)
+        for alias in sorted(ALIASES, key=len, reverse=True):
+            if _contains_word(key, alias):
+                return ALIASES[alias].get(_OS, spoken)
+    return cleaned or spoken
 
 
 def spelling_variants(spoken: str) -> list[str]:
-    """Every folded spelling this request could reasonably be running under.
-
-    Both the word the user said and the OS launcher name for it, because the
-    two differ exactly where it matters: somebody says "vscode" and the process
-    is called `Code`. Deduplicated, empties dropped.
-    """
+    """Every folded spelling this request could reasonably be running under."""
     out: list[str] = []
-    for candidate in (spoken, launcher_name(spoken)):
+    cleaned = _clean_spoken_app(spoken)
+    for candidate in (spoken, cleaned, launcher_name(spoken), launcher_name(cleaned)):
         folded = fold(candidate)
         if folded and folded not in out:
             out.append(folded)
@@ -718,16 +750,8 @@ def wait_for_launch(spoken: str, before: set[int],
 # ─────────────────────────────────────────────────────────────────────────────
 #  Closing
 # ─────────────────────────────────────────────────────────────────────────────
-def _post_close_windows(pid: int) -> int:
-    """Ask each of a process's visible windows to close. Returns how many were
-    asked.
-
-    WM_CLOSE is what clicking the X does: the application decides what happens
-    next, which is what lets it put up "save your changes?" instead of losing
-    them. `psutil.terminate()` on Windows is TerminateProcess — an immediate
-    kill with no such chance — so it must never be the first thing tried on a
-    desktop application somebody is using.
-    """
+def _post_close_windows(pid: int, *, title_queries: list[str] | None = None) -> int:
+    """Ask each matching visible window of `pid` to close via WM_CLOSE."""
     if _OS != "Windows":
         return 0
     try:
@@ -737,6 +761,7 @@ def _post_close_windows(pid: int) -> int:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         WM_CLOSE = 0x0010
         asked = 0
+        q_folded = [fold(q) for q in (title_queries or []) if fold(q)]
 
         WNDENUMPROC = ctypes.WINFUNCTYPE(
             wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
@@ -749,6 +774,15 @@ def _post_close_windows(pid: int) -> int:
             owner = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if int(owner.value) == pid:
+                if q_folded:
+                    ln = user32.GetWindowTextLengthW(hwnd)
+                    if ln <= 0:
+                        return True
+                    buf = ctypes.create_unicode_buffer(ln + 1)
+                    user32.GetWindowTextW(hwnd, buf, ln + 1)
+                    title_f = fold(buf.value)
+                    if not any((q in title_f or title_f in q) for q in q_folded):
+                        return True
                 user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
                 asked += 1
             return True
@@ -760,7 +794,15 @@ def _post_close_windows(pid: int) -> int:
         return 0
 
 
-def request_close(match: Match, timeout: float = 6.0) -> tuple[bool, str]:
+def _pid_has_matching_window(pid: int, title_queries: list[str]) -> bool:
+    if _OS != "Windows" or not title_queries:
+        return False
+    titles = _windows_by_pid().get(pid, [])
+    q_folded = [fold(q) for q in title_queries if fold(q)]
+    return any(any((q in fold(t) or fold(t) in q) for q in q_folded) for t in titles)
+
+
+def request_close(match: Match, timeout: float = 6.0, spoken: str = "") -> tuple[bool, str]:
     """Ask an application to close, politely, and report what actually happened.
 
     -> (gone, detail). `detail` is a cause in plain words, for the model to
@@ -821,8 +863,10 @@ def request_close(match: Match, timeout: float = 6.0) -> tuple[bool, str]:
         return False, ("psutil is not installed, so applications cannot be "
                        "found or closed - run: pip install psutil")
 
-    asked = _post_close_windows(match.pid)
-    if asked == 0:
+    is_uwp_host = os.path.splitext(match.name or "")[0].lower() == "applicationframehost"
+    title_queries = spelling_variants(spoken) if (is_uwp_host and spoken) else None
+    asked = _post_close_windows(match.pid, title_queries=title_queries)
+    if asked == 0 and not is_uwp_host:
         try:
             psutil.Process(match.pid).terminate()
         except psutil.NoSuchProcess:
@@ -832,10 +876,15 @@ def request_close(match: Match, timeout: float = 6.0) -> tuple[bool, str]:
                            "privileges than the assistant")
         except Exception as exc:
             return False, f"the close request failed ({exc})"
+    elif asked == 0 and is_uwp_host:
+        return False, "no matching Store app window was found under that name"
 
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not is_running(match.pid):
+        if is_uwp_host and title_queries:
+            if not _pid_has_matching_window(match.pid, title_queries):
+                return True, ""
+        elif not is_running(match.pid):
             return True, ""
         time.sleep(0.15)
 

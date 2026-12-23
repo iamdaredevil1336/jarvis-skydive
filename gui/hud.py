@@ -23,7 +23,7 @@ from PyQt6.QtCore import (
 )
 from PyQt6.QtGui import (
     QBrush, QColor, QConicalGradient, QDragEnterEvent, QDropEvent, QFont,
-    QFontDatabase, QKeySequence, QLinearGradient, QPainter, QPainterPath,
+    QFontDatabase, QKeySequence, QLinearGradient, QMovie, QPainter, QPainterPath,
     QPen, QPixmap, QRadialGradient, QShortcut,
 )
 from PyQt6.QtWidgets import (
@@ -82,10 +82,18 @@ class HudCanvas(QWidget):
         # settings toggle; the avatar object is kept either way so switching
         # back is instant and costs no reload.
         try:
-            from memory.config_manager import get_hud_style
+            from memory.config_manager import get_custom_face_path, get_hud_style
             self.hud_style = get_hud_style()
+            self._custom_face_path = get_custom_face_path()
         except Exception:
             self.hud_style = "face"
+            self._custom_face_path = ""
+        self._custom_pixmap: QPixmap | None = None
+        self._custom_movie: QMovie | None = None
+        self._custom_avatar = None
+        self._custom_loaded_path: str = ""
+        if self._custom_face_path:
+            self._reload_custom_face(self._custom_face_path)
         self._core_phase = 0.0
 
         self._tick       = 0
@@ -342,6 +350,12 @@ class HudCanvas(QWidget):
                               v_open=v_open, v_wide=v_wide or 0.0,
                               v_level=v_level, v_seq=v_seq,
                               v_hop=(sched[2] if sched is not None else 0.02))
+        elif self._custom_avatar is not None and self.hud_style == "custom":
+            self._custom_avatar.step(dt, amp, speaking=self.speaking,
+                                     muted=self.muted, state=self.state,
+                                     v_open=v_open, v_wide=v_wide or 0.0,
+                                     v_level=v_level, v_seq=v_seq,
+                                     v_hop=(sched[2] if sched is not None else 0.02))
         else:
             if self._reactor is not None:
                 self._reactor.step(dt, self.speaking,
@@ -426,6 +440,116 @@ class HudCanvas(QWidget):
         if self.state == "LISTENING":
             return qcol(C.PRI), qcol(C.GREEN)
         return qcol(C.PRI), qcol(C.PRI_DIM)
+
+    def set_custom_face(self, path: str) -> None:
+        """Load a custom portrait image (.png/.jpg/.webp/.gif) or 3D .obj head cleanly."""
+        self._custom_face_path = str(path or "").strip()
+        self._reload_custom_face(self._custom_face_path)
+        self.update()
+
+    def _reload_custom_face(self, path: str) -> None:
+        if self._custom_movie is not None:
+            try:
+                self._custom_movie.stop()
+            except Exception:
+                pass
+            self._custom_movie = None
+        self._custom_pixmap = None
+        self._custom_avatar = None
+        self._custom_loaded_path = ""
+
+        p = Path(path).expanduser() if path else None
+        if not p or not p.is_file():
+            return
+        self._custom_loaded_path = str(p)
+        ext = p.suffix.lower()
+        if ext == ".obj" and HoloAvatar is not None:
+            try:
+                self._custom_avatar = HoloAvatar(obj_path=p)
+                return
+            except Exception as exc:
+                print(f"[HUD] Custom OBJ load failed ({p.name}): {exc}")
+        elif ext == ".gif":
+            try:
+                mv = QMovie(str(p))
+                if mv.isValid():
+                    mv.setCacheMode(QMovie.CacheModeFlag.CacheAll)
+                    mv.start()
+                    self._custom_movie = mv
+                    return
+            except Exception:
+                pass
+        pm = QPixmap(str(p))
+        if not pm.isNull():
+            self._custom_pixmap = pm
+
+    def _paint_custom_face(self, p: QPainter, cx: float, cy: float, r: float) -> None:
+        """Render custom portrait/GIF or custom 3D .obj head inside animated HUD aura."""
+        main, acc = self._core_colours()
+        if self._custom_avatar is not None:
+            r_obj = min(r * 0.92, (r * 2.1) / max(1.0, self._custom_avatar.SPAN + 0.08))
+            self._custom_avatar.paint(p, cx, cy, r_obj, main, acc, qcol(C.BG))
+            return
+
+        amp = self._amp_disp
+        pulse_r = r * (1.0 + (0.045 * amp if self.speaking else 0.015 * amp))
+
+        # Ambient radial glow driven by voice amplitude
+        aura_r = pulse_r * 1.48
+        grad = QRadialGradient(cx, cy, aura_r)
+        grad.setColorAt(0.0, with_alpha(acc if self.speaking else main, 0.16 + 0.34 * amp))
+        grad.setColorAt(0.55, with_alpha(main, 0.08 + 0.16 * amp))
+        grad.setColorAt(1.0, with_alpha(main, 0.0))
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(grad))
+        p.drawEllipse(QPointF(cx, cy), aura_r, aura_r)
+
+        pm = self._custom_movie.currentPixmap() if self._custom_movie is not None else self._custom_pixmap
+        face_r = pulse_r * 0.88
+        if pm is not None and not pm.isNull():
+            side = max(16, int(round(face_r * 2.0)))
+            scaled = pm.scaled(
+                side, side,
+                Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            sx = max(0, (scaled.width() - side) // 2)
+            sy = max(0, (scaled.height() - side) // 2)
+            p.save()
+            clip = QPainterPath()
+            clip.addEllipse(QPointF(cx, cy), face_r, face_r)
+            p.setClipPath(clip)
+            p.drawPixmap(
+                QRectF(cx - face_r, cy - face_r, face_r * 2.0, face_r * 2.0),
+                scaled,
+                QRectF(sx, sy, side, side),
+            )
+            # Subtle holographic tint overlay
+            p.fillRect(
+                QRectF(cx - face_r, cy - face_r, face_r * 2.0, face_r * 2.0),
+                with_alpha(main, 0.06 + 0.10 * amp),
+            )
+            p.restore()
+        else:
+            p.setPen(QPen(with_alpha(main, 0.55)))
+            p.setFont(px_font(10, QFont.Weight.DemiBold, spacing=1.5))
+            p.drawText(
+                QRectF(cx - face_r, cy - 18, face_r * 2.0, 36),
+                Qt.AlignmentFlag.AlignCenter,
+                "CHOOSE CUSTOM FACE IN ⚙",
+            )
+
+        # Rotating segmented hologram reticle around custom face
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(with_alpha(acc if self.speaking else main, 0.72 + 0.25 * amp), 2.0))
+        p.drawEllipse(QPointF(cx, cy), face_r + 2.0, face_r + 2.0)
+
+        outer_r = face_r + 11.0
+        ang0 = (self._core_phase * 28.0) % 360.0
+        p.setPen(QPen(with_alpha(main, 0.42 + 0.35 * amp), 1.5))
+        box = QRectF(cx - outer_r, cy - outer_r, outer_r * 2.0, outer_r * 2.0)
+        for k in range(3):
+            p.drawArc(box, int((ang0 + k * 120.0) * 16), 72 * 16)
 
     def _paint_core(self, p: QPainter, cx: float, cy: float, r: float,
                     W: float = 0.0, H: float = 0.0):
@@ -610,7 +734,7 @@ class HudCanvas(QWidget):
         band_t = 30.0
         band_h = max(60.0, sy - 14.0 - band_t)
 
-        if self._avatar is not None and self.hud_style == "face":
+        if self.hud_style == "face" and self._avatar is not None:
             r_head = min(fw * 0.355, band_h / (self._avatar.SPAN + 0.08))
             head_cy = band_t + (band_h - self._avatar.SPAN * r_head) / 2.0 + r_head
             if self.muted:
@@ -626,6 +750,8 @@ class HudCanvas(QWidget):
                 else:
                     acc = qcol(C.PRI)
             self._avatar.paint(p, cx, head_cy, r_head, main, acc, qcol(C.BG))
+        elif self.hud_style == "custom":
+            self._paint_custom_face(p, cx, band_t + band_h / 2.0, min(W, band_h) * 0.42)
         elif self._reactor is not None:
             ext = Reactor3D.TOP + Reactor3D.BOTTOM
             r = min(W * 0.25, band_h / ext)

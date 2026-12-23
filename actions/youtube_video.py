@@ -1,10 +1,12 @@
 #youtube_video.py
 import json
+import os
 import re
 import sys
 import time
 import subprocess
 import shutil
+import webbrowser
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import quote_plus
@@ -64,46 +66,133 @@ def _get_api_key() -> str:
 
 def _open_url(url: str) -> None:
     try:
-        if is_mac():
+        if webbrowser.open(url, new=2):
+            return
+    except Exception:
+        pass
+    try:
+        if is_windows():
+            os.startfile(url)  # noqa: S606
+        elif is_mac():
             subprocess.Popen(["open", url])
-        elif is_linux():
-            subprocess.Popen(["xdg-open", url])
         else:
-            subprocess.Popen(["cmd", "/c", "start", "", url], shell=False)
+            subprocess.Popen(["xdg-open", url])
     except Exception as e:
         print(f"[YouTube] ⚠️ open_url failed: {e}")
 
-def _scrape_first_video_url(query: str) -> str | None:
 
-    if not _REQUESTS_OK:
-        return None
+_YT_COOKIES = {
+    "CONSENT": "YES+cb.20210328-17-p0.en+FX+667",
+    "SOCS": "CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+}
+
+
+def _iter_video_renderers(node):
+    """Yield videoRenderer dicts recursively from ytInitialData."""
+    if isinstance(node, dict):
+        vr = node.get("videoRenderer")
+        if isinstance(vr, dict) and vr.get("videoId"):
+            yield vr
+        for v in node.values():
+            if isinstance(v, (dict, list)):
+                yield from _iter_video_renderers(v)
+    elif isinstance(node, list):
+        for item in node:
+            if isinstance(item, (dict, list)):
+                yield from _iter_video_renderers(item)
+
+
+def _extract_yt_initial_data(html: str) -> dict | None:
+    for marker in ("var ytInitialData = ", "window[\"ytInitialData\"] = ", "ytInitialData = "):
+        idx = html.find(marker)
+        if idx == -1:
+            continue
+        start = html.find("{", idx + len(marker))
+        if start == -1:
+            continue
+        try:
+            obj, _ = json.JSONDecoder().raw_decode(html, start)
+            if isinstance(obj, dict):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
+def _scrape_videos(query: str, max_results: int = 6) -> list[dict]:
+    """Search YouTube and return metadata dicts [{video_id, title, channel, duration, views, url}]."""
+    if not _REQUESTS_OK or not str(query or "").strip():
+        return []
 
     search_url = (
         f"https://www.youtube.com/results"
-        f"?search_query={quote_plus(query)}"
+        f"?search_query={quote_plus(query.strip())}"
         f"&sp={_YT_VIDEO_FILTER}"
     )
 
     try:
-        r    = requests.get(search_url, headers=HEADERS, timeout=10)
+        r = requests.get(search_url, headers=HEADERS, cookies=_YT_COOKIES, timeout=10)
         html = r.text
+        results: list[dict] = []
+        seen: set[str] = set()
 
-        video_ids = re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html)
+        data = _extract_yt_initial_data(html)
+        if data is not None:
+            for vr in _iter_video_renderers(data):
+                vid = str(vr.get("videoId") or "").strip()
+                if not re.fullmatch(r"[A-Za-z0-9_-]{11}", vid) or vid in seen:
+                    continue
+                nav_url = (
+                    vr.get("navigationEndpoint", {})
+                    .get("commandMetadata", {})
+                    .get("webCommandMetadata", {})
+                    .get("url", "")
+                )
+                if "/shorts/" in nav_url:
+                    continue
+                seen.add(vid)
+                runs = vr.get("title", {}).get("runs") or []
+                title = "".join(str(x.get("text") or "") for x in runs if isinstance(x, dict)).strip()
+                title = title or vr.get("title", {}).get("simpleText", "") or vid
+                ch_runs = vr.get("ownerText", {}).get("runs") or vr.get("longBylineText", {}).get("runs") or []
+                channel = "".join(str(x.get("text") or "") for x in ch_runs if isinstance(x, dict)).strip()
+                duration = str(vr.get("lengthText", {}).get("simpleText") or "").strip()
+                views = str(vr.get("shortViewCountText", {}).get("simpleText") or vr.get("viewCountText", {}).get("simpleText") or "").strip()
+                results.append({
+                    "video_id": vid,
+                    "title": title,
+                    "channel": channel or "Unknown",
+                    "duration": duration,
+                    "views": views,
+                    "url": f"https://www.youtube.com/watch?v={vid}",
+                })
+                if len(results) >= max_results:
+                    return results
 
-        seen = set()
-        for vid in video_ids:
-            if vid in seen:
+        # Fallback regex when ytInitialData layout shifts
+        for vid in re.findall(r'"videoId":"([A-Za-z0-9_-]{11})"', html):
+            if vid in seen or f"/shorts/{vid}" in html:
                 continue
             seen.add(vid)
-
-            if f'/shorts/{vid}' in html:
-                continue
-            return f"https://www.youtube.com/watch?v={vid}"
-
+            results.append({
+                "video_id": vid,
+                "title": f"Video {vid}",
+                "channel": "YouTube",
+                "duration": "",
+                "views": "",
+                "url": f"https://www.youtube.com/watch?v={vid}",
+            })
+            if len(results) >= max_results:
+                break
+        return results
     except Exception as e:
-        print(f"[YouTube] ⚠️ scrape_first_video_url failed: {e}")
+        print(f"[YouTube] ⚠️ scrape_videos failed: {e}")
+        return []
 
-    return None
+
+def _scrape_first_video_url(query: str) -> str | None:
+    videos = _scrape_videos(query, max_results=3)
+    return videos[0]["url"] if videos else None
 
 def _extract_video_id(url: str) -> str | None:
     match = re.search(
@@ -403,8 +492,43 @@ def _handle_trending(parameters: dict, player, speak) -> str:
 
     return result
 
+def _handle_search(parameters: dict, player, speak=None) -> str:
+    from core import outcome
+
+    query = str(parameters.get("query") or "").strip()
+    if not query:
+        return outcome.failed("youtube_video", "no search query was given")
+
+    open_browser = bool(parameters.get("open_browser", True))
+    if player:
+        player.write_log(f"[YouTube] Searching: {query}")
+
+    videos = _scrape_videos(query, max_results=5)
+    search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}"
+    if open_browser:
+        _open_url(search_url)
+
+    if not videos:
+        return outcome.done(
+            "youtube_video",
+            action="search",
+            query=query,
+            opened_browser=open_browser,
+            url=search_url,
+            detail="Opened YouTube search results page.",
+        )
+
+    lines = [f"YouTube search results for: {query}"]
+    for i, v in enumerate(videos, 1):
+        meta = " · ".join(p for p in (v["channel"], v["duration"], v["views"]) if p)
+        lines.append(f"{i}. {v['title']}" + (f" ({meta})" if meta else ""))
+        lines.append(f"   {v['url']}")
+    return outcome.untrusted("youtube", "\n".join(lines))
+
+
 _ACTION_MAP = {
     "play":      _handle_play,
+    "search":    _handle_search,
     "summarize": _handle_summarize,
     "get_info":  _handle_get_info,
     "trending":  _handle_trending,
@@ -429,7 +553,7 @@ def youtube_video(
     if handler is None:
         return (
             f"Unknown YouTube action: '{action}'. "
-            "Available: play, summarize, get_info, trending."
+            "Available: play, search, summarize, get_info, trending."
         )
 
     try:
@@ -444,17 +568,26 @@ def youtube_video(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "youtube_video",
-    "description": "Controls YouTube. Use for: playing videos, summarizing a video's content, getting video info, or showing trending videos.",
+    "description": (
+        "Searches YouTube, plays videos, summarizes transcripts, gets video info, "
+        "or lists trending videos. Use action='search' whenever the user asks to "
+        "search YouTube (returns top matching titles/links and opens the search "
+        "page cleanly), and action='play' to open and play the top video match."
+    ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "play | summarize | get_info | trending (default: play)"
+                "description": "play | search | summarize | get_info | trending (default: play)"
             },
             "query": {
                 "type": "STRING",
-                "description": "Search query for play action"
+                "description": "Search query for play or search actions"
+            },
+            "open_browser": {
+                "type": "BOOLEAN",
+                "description": "For action='search': also open the YouTube search page in browser (default true)"
             },
             "save": {
                 "type": "BOOLEAN",

@@ -89,6 +89,8 @@ def _strip_matching_quotes(text: str) -> str:
 _SITE_URLS: dict[str, str] = {
     "google": "https://www.google.com",
     "youtube": "https://www.youtube.com",
+    "yt": "https://www.youtube.com",
+    "you tube": "https://www.youtube.com",
     "github": "https://github.com",
     "wikipedia": "https://www.wikipedia.org",
     "reddit": "https://www.reddit.com",
@@ -99,6 +101,21 @@ _SITE_URLS: dict[str, str] = {
     "netflix": "https://www.netflix.com",
     "bing": "https://www.bing.com",
     "duckduckgo": "https://duckduckgo.com",
+}
+
+_SEARCH_SITE_ALIASES: dict[str, str] = {
+    "yt": "youtube",
+    "you tube": "youtube",
+    "youtube": "youtube",
+    "google": "google",
+    "github": "github",
+    "wikipedia": "wikipedia",
+    "wiki": "wikipedia",
+    "reddit": "reddit",
+    "amazon": "amazon",
+    "bing": "bing",
+    "duckduckgo": "duckduckgo",
+    "ddg": "duckduckgo",
 }
 
 _SEARCH_TEMPLATES: dict[str, str] = {
@@ -154,7 +171,8 @@ def _resolve_web_url(target: str) -> str | None:
 
 
 def _build_search_url(query: str, site: str = "google") -> str:
-    tpl = _SEARCH_TEMPLATES.get(site.lower(), _SEARCH_TEMPLATES["google"])
+    canon = _SEARCH_SITE_ALIASES.get(site.strip().lower(), site.strip().lower())
+    tpl = _SEARCH_TEMPLATES.get(canon, _SEARCH_TEMPLATES["google"])
     return tpl.format(q=quote_plus(query.strip()))
 
 
@@ -266,31 +284,38 @@ def match_instant(utterance: str, *, os_name: str | None = None) -> list[dict[st
         keys, label = simple_keys[low]
         return [{"action": "press", "keys": keys, "label": label, "intent": "act"}]
 
-    # 3b. Direct web search ("search youtube for lofi", "google python tutorials", "search for ...")
+    # 3b. Direct web search ("search in yt for lofi", "yt search cats", "google python", "search for ...")
+    _site_pat = r"(?:yt|you\s*tube|youtube|google|github|wikipedia|wiki|reddit|amazon|bing|duckduckgo|ddg)"
     m_site_search = re.fullmatch(
-        r"(?:search|find|look\s+up)\s+(?:on\s+)?(youtube|google|github|wikipedia|reddit|amazon|bing|duckduckgo)\s+for\s+(.{1,120})",
+        rf"(?:search|find|look\s+up)\s+(?:(?:on|in)\s+)?({_site_pat})\s+(?:for\s+)?(.{{1,140}})",
         raw,
         flags=re.I,
     )
     if not m_site_search:
         m_site_search = re.fullmatch(
-            r"(?:search|find)\s+(.{1,120}?)\s+on\s+(youtube|google|github|wikipedia|reddit|amazon|bing|duckduckgo)",
+            rf"({_site_pat})\s+search\s+(?:for\s+)?(.{{1,140}})",
+            raw,
+            flags=re.I,
+        )
+    if not m_site_search:
+        m_site_search = re.fullmatch(
+            rf"(?:search|find|look\s+up)\s+(.{{1,140}}?)\s+(?:on|in)\s+({_site_pat})",
             raw,
             flags=re.I,
         )
         if m_site_search:
             q_txt = _strip_matching_quotes(m_site_search.group(1).strip())
-            site_name = m_site_search.group(2).strip().lower()
+            site_name = _SEARCH_SITE_ALIASES.get(m_site_search.group(2).strip().lower(), "google")
             if q_txt and not _COMPOUND_RE.search(q_txt):
                 return [{"action": "open", "target": _build_search_url(q_txt, site_name), "label": f"search {site_name}: {q_txt}", "intent": "act"}]
     else:
-        site_name = m_site_search.group(1).strip().lower()
+        site_name = _SEARCH_SITE_ALIASES.get(m_site_search.group(1).strip().lower(), "google")
         q_txt = _strip_matching_quotes(m_site_search.group(2).strip())
         if q_txt and not _COMPOUND_RE.search(q_txt):
             return [{"action": "open", "target": _build_search_url(q_txt, site_name), "label": f"search {site_name}: {q_txt}", "intent": "act"}]
 
     m_web_search = re.fullmatch(
-        r"(?:google|search\s+(?:the\s+)?(?:web|google)?\s*for|search\s+for|web\s+search(?:\s+for)?|look\s+up)\s+(.{1,120})",
+        r"(?:google|search\s+(?:the\s+)?(?:web|internet|online|google)?\s*for|search\s+for|web\s+search(?:\s+for)?|look\s+up)\s+(.{1,140})",
         raw,
         flags=re.I,
     )

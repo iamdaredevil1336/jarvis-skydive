@@ -28,11 +28,12 @@ from __future__ import annotations
 import math
 import random
 
+from pathlib import Path
 import numpy as np
 from PyQt6.QtCore import QLineF, QPointF, QRectF, Qt
 from PyQt6.QtGui import QBrush, QColor, QPainter, QPen, QPolygonF, QRadialGradient
 
-from core.avatar_mesh import JAW_MAX, JAW_PIVOT, get_head_mesh
+from core.avatar_mesh import JAW_MAX, JAW_PIVOT, get_custom_head_mesh, get_head_mesh
 
 # Perspective camera distance in head-half-heights. Large enough that the nose
 # does not balloon, small enough to keep a sense of depth.
@@ -124,8 +125,11 @@ class HoloAvatar:
     # see-through glass wireframe. Flip here, or per instance.
     shaded = True
 
-    def __init__(self) -> None:
-        mesh = get_head_mesh()
+    def __init__(self, obj_path: str | Path | None = None) -> None:
+        if obj_path:
+            mesh = get_custom_head_mesh(obj_path)
+        else:
+            mesh = get_head_mesh()
         self._v0 = mesh["verts"]
         self._n0 = mesh["normals"]
         self._jaw = mesh["jaw"]
@@ -142,8 +146,8 @@ class HoloAvatar:
         # The inner-lip ring runs lower-lip left→right, then upper-lip back.
         # Splitting it lets the upper arc anchor a strip of teeth, which is what
         # keeps an open mouth from reading as a hole punched in the face.
-        lips_in = mesh["landmarks"]["lips_in"]
-        self._lip_up = np.concatenate([lips_in[10:], lips_in[:1]])
+        lips_in = self._lm.get("lips_in")
+        self._lip_up = np.concatenate([lips_in[10:], lips_in[:1]]) if lips_in is not None and len(lips_in) > 10 else np.array([], dtype=np.int32)
 
         # Crown (+1.0) down to the bottom of the neck, in head-half-heights.
         # Callers size the head to the room they have with this.
@@ -645,6 +649,8 @@ class HoloAvatar:
             return
 
         lm = self._lm
+        if not lm or "eye_l" not in lm:
+            return
         vis = 1.0 - self._blink
 
         # ── eyes ────────────────────────────────────────────────────────────

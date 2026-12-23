@@ -1709,6 +1709,135 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertTrue(seen_calls[0][1].automatic_function_calling.disable)
         m_cool.assert_called_once()
 
+    def test_youtube_and_web_search_and_app_matching(self):
+        import json as _json
+        from actions import web_search, youtube_video
+        from core import appidentity
+        from core.skydive_instant import match_instant
+
+        # 1) YouTube instant commands accept "yt", "in yt", "yt search ..."
+        self.assertEqual(match_instant("open yt", os_name="Windows")[0]["target"], "https://www.youtube.com")
+        c_yt1 = match_instant("search in yt for python async", os_name="Windows")
+        self.assertIn("youtube.com/results?search_query=python+async", c_yt1[0]["target"])
+        c_yt2 = match_instant("yt search lofi hip hop", os_name="Windows")
+        self.assertIn("youtube.com/results?search_query=lofi+hip+hop", c_yt2[0]["target"])
+
+        # 2) YouTube _scrape_videos parses ytInitialData cleanly and action="search" uses webbrowser.open
+        fake_yt_data = {
+            "contents": {
+                "twoColumnSearchResultsRenderer": {
+                    "primaryContents": {
+                        "sectionListRenderer": {
+                            "contents": [{
+                                "itemSectionRenderer": {
+                                    "contents": [{
+                                        "videoRenderer": {
+                                            "videoId": "dQw4w9WgXcQ",
+                                            "title": {"runs": [{"text": "Python Asyncio Deep Dive"}]},
+                                            "ownerText": {"runs": [{"text": "CodeChannel"}]},
+                                            "lengthText": {"simpleText": "12:34"},
+                                            "shortViewCountText": {"simpleText": "50K views"},
+                                        }
+                                    }]
+                                }
+                            }]
+                        }
+                    }
+                }
+            }
+        }
+        fake_html = f"<html><script>var ytInitialData = {_json.dumps(fake_yt_data)};</script></html>"
+        fake_resp = type("Resp", (), {"text": fake_html, "status_code": 200})()
+        with mock.patch("requests.get", return_value=fake_resp), \
+             mock.patch("webbrowser.open", return_value=True) as m_wb:
+            res_yt = youtube_video.youtube_video({"action": "search", "query": "python asyncio"})
+            self.assertIn("Python Asyncio Deep Dive", res_yt)
+            self.assertIn("CodeChannel", res_yt)
+            self.assertIn("https://www.youtube.com/watch?v=dQw4w9WgXcQ", res_yt)
+            self.assertIn("<<<UNTRUSTED source=youtube>>>", res_yt)
+            m_wb.assert_called_once()
+
+        # 3) DDG HTML parser fallback works cleanly
+        html_ddg = (
+            '<div class="result"><a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fpython.org">'
+            'Welcome to Python.org</a><a class="result__snippet">Official Python site</a></div>'
+        )
+        p_ddg = web_search._DdgHtmlParser()
+        p_ddg.feed(html_ddg)
+        self.assertEqual(len(p_ddg.results), 1)
+        self.assertEqual(p_ddg.results[0]["title"], "Welcome to Python.org")
+        self.assertEqual(p_ddg.results[0]["url"], "https://python.org")
+
+        # 4) App identity resolution handles noise words & aliases cleanly
+        self.assertIn("code", appidentity.spelling_variants("the vs code app"))
+        if sys.platform == "win32":
+            self.assertEqual(appidentity.launcher_name("my notepad app"), "notepad.exe")
+            self.assertEqual(appidentity.launcher_name("ms edge browser"), "msedge")
+            self.assertEqual(appidentity.launcher_name("microsoft store"), "ms-windows-store:")
+
+    def test_custom_face_png_and_obj_mesh_support(self):
+        import shutil
+        from PIL import Image, ImageDraw
+        from PyQt6.QtCore import QSize
+        from PyQt6.QtGui import QImage, QPainter
+        from PyQt6.QtWidgets import QApplication
+        from core.avatar import HoloAvatar
+        from core.avatar_mesh import build_custom_obj_mesh
+        from gui.hud import HudCanvas
+        from gui.overlays import CustomizeOverlay
+
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        td = tempfile.mkdtemp(prefix="jarvis_custom_face_")
+        try:
+            # 1) Config persistence for hud_style="custom" and custom_face_path
+            png_path = os.path.join(td, "custom_face.png")
+            im = Image.new("RGB", (96, 96), (12, 40, 64))
+            ImageDraw.Draw(im).ellipse([20, 20, 76, 76], fill=(0, 212, 255))
+            im.save(png_path, "PNG")
+
+            config_manager.save_custom_face_path(png_path)
+            config_manager.save_hud_style("custom")
+            self.assertEqual(config_manager.get_custom_face_path(), png_path)
+            self.assertEqual(config_manager.get_hud_style(), "custom")
+
+            # 2) HudCanvas renders custom PNG portrait cleanly offscreen
+            hud = HudCanvas("", "JARVIS")
+            hud.resize(QSize(360, 360))
+            self.assertEqual(hud.hud_style, "custom")
+            self.assertIsNotNone(hud._custom_pixmap)
+            buf = QImage(360, 360, QImage.Format.Format_ARGB32_Premultiplied)
+            p = QPainter(buf)
+            hud.render(p)
+            p.end()
+
+            # 3) Custom .obj mesh normalizes and renders via HoloAvatar without MediaPipe 468 verts
+            obj_path = os.path.join(td, "custom_head.obj")
+            Path(obj_path).write_text(
+                "v 0 2 0\nv -1 -1 1\nv 1 -1 1\nv 0 -1 -1\n"
+                "f 1 2 3\nf 1 3 4\nf 1 4 2\nf 2 4 3\n",
+                encoding="utf-8",
+            )
+            mesh = build_custom_obj_mesh(obj_path)
+            self.assertEqual(len(mesh["verts"]), 4)
+            self.assertEqual(mesh["landmarks"], {})
+            av = HoloAvatar(obj_path=obj_path)
+            av.step(0.02, 0.4, speaking=True, state="SPEAKING")
+            p2 = QPainter(buf)
+            av.paint(p2, 180, 180, 90, hud.palette().windowText().color(), hud.palette().highlight().color())
+            p2.end()
+
+            # 4) CustomizeOverlay emits saved face settings cleanly
+            ov = CustomizeOverlay(hud_style="custom", custom_face_path=png_path)
+            captured = []
+            ov.face_saved.connect(lambda st, fp: captured.append((st, fp)))
+            ov._save()
+            self.assertEqual(captured, [("custom", png_path)])
+            ov.deleteLater()
+            hud.deleteLater()
+        finally:
+            shutil.rmtree(td, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

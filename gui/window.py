@@ -2555,24 +2555,32 @@ class MainWindow(QMainWindow):
 
     def _refresh_hud_btn(self):
         from memory.config_manager import get_hud_style
-        face = get_hud_style() == "face"
-        # Neither state is "off", so both read as active — this is a choice
-        # between two things, not a switch with a disabled side.
-        self._hud_btn.setText("🧑  HUD: ANIMATED FACE" if face
-                              else "◉  HUD: REACTOR CORE")
+        style = get_hud_style()
+        if style == "custom":
+            self._hud_btn.setText("🖼  HUD: CUSTOM FACE")
+            self._hud_btn.setToolTip("Showing your custom face/mesh. Tap to switch HUD style.")
+        elif style == "face":
+            self._hud_btn.setText("🧑  HUD: ANIMATED FACE")
+            self._hud_btn.setToolTip(
+                "An animated head that speaks your words and shows what JARVIS is "
+                "doing. Tap to switch HUD style."
+            )
+        else:
+            self._hud_btn.setText("◉  HUD: REACTOR CORE")
+            self._hud_btn.setToolTip(
+                "A 3-D reactor core that turns with the state and moves with your "
+                "voice. Tap to switch HUD style."
+            )
         self._hud_btn.setStyleSheet(btn_css("choice"))
-        self._hud_btn.setToolTip(
-            "An animated head that speaks your words and shows what JARVIS is "
-            "doing. Tap to switch to the reactor core."
-            if face else
-            "A 3-D reactor core that turns with the state and moves with your "
-            "voice. Tap to switch to the animated head.")
 
     def _toggle_hud_style(self):
-        """Swap the centrepiece. Both objects stay in memory, so the change is
-        instant and switching back costs nothing."""
-        from memory.config_manager import get_hud_style, save_hud_style
-        want = "core" if get_hud_style() == "face" else "face"
+        """Cycle the centrepiece: face -> custom (if set) -> core -> face."""
+        from memory.config_manager import get_custom_face_path, get_hud_style, save_hud_style
+        cur = get_hud_style()
+        has_custom = bool(get_custom_face_path())
+        order = ["face", "custom", "core"] if has_custom else ["face", "core"]
+        idx = order.index(cur) if cur in order else 0
+        want = order[(idx + 1) % len(order)]
         save_hud_style(want)
         try:
             self.hud.hud_style = want
@@ -2580,9 +2588,12 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._refresh_hud_btn()
-        self._log.append_log(
-            "SYS: HUD switched to the animated face." if want == "face"
-            else "SYS: HUD switched to the reactor core.")
+        labels = {
+            "face": "the animated 3D face",
+            "custom": "your custom face",
+            "core": "the reactor core",
+        }
+        self._log.append_log(f"SYS: HUD switched to {labels.get(want, want)}.")
 
     def _ensure_skydive_ui(self):
         """Lazily create the click-through Skydive overlay and floating pill bar."""
@@ -2855,6 +2866,8 @@ class MainWindow(QMainWindow):
             cfg.get("ui_color", "") or DEFAULT_UI_COLOR,
             cfg.get("voice_name", ""),
             cfg.get("skydive_custom_instructions", ""),
+            cfg.get("hud_style", "face") or "face",
+            cfg.get("custom_face_path", ""),
             parent=cw,
         )
         ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
@@ -2866,9 +2879,37 @@ class MainWindow(QMainWindow):
         )
         ov.on_preview = self._preview_ui_color
         ov.instructions_saved.connect(self._apply_skydive_instructions)
+        ov.face_saved.connect(self._apply_custom_face_update)
         ov.saved.connect(self._apply_name_update)
         ov.show()
         self._customize_overlay = ov
+
+    def _apply_custom_face_update(self, style: str, face_path: str) -> None:
+        from memory.config_manager import (
+            get_custom_face_path,
+            get_hud_style,
+            save_custom_face_path,
+            save_hud_style,
+        )
+        clean_path = str(face_path or "").strip()
+        clean_style = str(style or "face").strip().lower()
+        if clean_style == "custom" and not clean_path:
+            clean_style = "face"
+        changed = clean_path != get_custom_face_path() or clean_style != get_hud_style()
+        save_custom_face_path(clean_path)
+        save_hud_style(clean_style)
+        try:
+            self.hud.set_custom_face(clean_path)
+            self.hud.hud_style = clean_style
+            self.hud.update()
+        except Exception:
+            pass
+        self._refresh_hud_btn()
+        if changed:
+            if clean_style == "custom" and clean_path:
+                self._log.append_log(f"SYS: Custom JARVIS face applied — {os.path.basename(clean_path)}")
+            else:
+                self._log.append_log(f"SYS: HUD style set to {clean_style}.")
 
     def _apply_skydive_instructions(self, text: str) -> None:
         from memory.config_manager import get_skydive_custom_instructions, save_skydive_custom_instructions

@@ -1,9 +1,13 @@
 #web_search.py
 import json
+import re
 import sys
 import threading
 import time
+from html import unescape
+from html.parser import HTMLParser
 from pathlib import Path
+from urllib.parse import parse_qs, quote_plus, unquote, urlparse
 
 # ── Gemini grounding quota circuit breaker ────────────────────────────────────
 # The google_search grounding tool has its own small quota, separate from plain
@@ -127,6 +131,70 @@ def _get_ddgs():
         return DDGS
 
 
+class _DdgHtmlParser(HTMLParser):
+    """Lightweight fallback parser for DuckDuckGo HTML results."""
+
+    def __init__(self):
+        super().__init__()
+        self.results: list[dict] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_href = ""
+        self._cur_title: list[str] = []
+        self._cur_snippet: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        cls = attr_map.get("class", "")
+        if tag == "a" and "result__a" in cls:
+            self._in_title = True
+            self._cur_href = attr_map.get("href", "")
+            self._cur_title = []
+        elif tag in ("a", "div", "span") and "result__snippet" in cls:
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag):
+        if tag == "a" and self._in_title:
+            self._in_title = False
+            title = " ".join("".join(self._cur_title).split())
+            href = self._cur_href
+            if "uddg=" in href:
+                qs = parse_qs(urlparse(href).query)
+                href = unquote(qs.get("uddg", [href])[0])
+            if title and href:
+                self.results.append({"title": unescape(title), "snippet": "", "url": href})
+        elif self._in_snippet and tag in ("a", "div", "span"):
+            self._in_snippet = False
+            if self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = unescape(" ".join("".join(self._cur_snippet).split()))
+
+    def handle_data(self, data):
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def _ddg_html_search(query: str, max_results: int = 6) -> list[dict]:
+    try:
+        import requests
+
+        resp = requests.get(
+            f"https://html.duckduckgo.com/html/?q={quote_plus(query)}",
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124.0.0.0 Safari/537.36"},
+            timeout=10,
+        )
+        if resp.status_code != 200 or not resp.text:
+            return []
+        parser = _DdgHtmlParser()
+        parser.feed(resp.text)
+        return parser.results[:max_results]
+    except Exception as e:
+        print(f"[WebSearch] ⚠️ DDG HTML fallback failed: {e}")
+        return []
+
+
 def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
     DDGS = _get_ddgs()
     results = []
@@ -140,6 +208,8 @@ def _ddg_search(query: str, max_results: int = 6) -> list[dict]:
                 })
     except Exception as e:
         print(f"[WebSearch] ⚠️ DDG text() failed: {e}")
+    if not results:
+        results = _ddg_html_search(query, max_results=max_results)
     return results
 
 

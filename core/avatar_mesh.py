@@ -75,11 +75,15 @@ JAW_MAX = 0.115                  # radians of drop at full amplitude (~6.6°)
 
 def _load_obj(path: Path):
     verts, faces = [], []
-    for line in path.read_text(encoding="utf-8").splitlines():
-        if line.startswith("v "):
-            verts.append([float(x) for x in line.split()[1:4]])
-        elif line.startswith("f "):
-            faces.append([int(t.split("/")[0]) - 1 for t in line.split()[1:4]])
+    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        s = line.strip()
+        if s.startswith("v "):
+            verts.append([float(x) for x in s.split()[1:4]])
+        elif s.startswith("f "):
+            toks = s.split()[1:]
+            idx = [int(t.split("/")[0]) - 1 for t in toks if t]
+            for k in range(1, len(idx) - 1):
+                faces.append([idx[0], idx[k], idx[k + 1]])
     return np.array(verts, dtype=np.float64), np.array(faces, dtype=np.int64)
 
 
@@ -341,6 +345,7 @@ def build_head() -> dict:
 
 
 _CACHE: dict | None = None
+_CUSTOM_CACHE: dict[str, dict] = {}
 
 
 def get_head_mesh() -> dict:
@@ -349,3 +354,51 @@ def get_head_mesh() -> dict:
     if _CACHE is None:
         _CACHE = build_head()
     return _CACHE
+
+
+def build_custom_obj_mesh(obj_path: str | Path) -> dict:
+    """Load and normalize any Wavefront .obj face/head mesh cleanly for HoloAvatar."""
+    p = Path(obj_path).expanduser().resolve()
+    verts, faces = _load_obj(p)
+    if len(verts) < 3 or len(faces) < 1:
+        raise ValueError(f"Custom OBJ mesh has insufficient geometry: {p.name}")
+
+    mn, mx = verts.min(axis=0), verts.max(axis=0)
+    span_xyz = np.maximum(mx - mn, 1e-6)
+    centre = (mn + mx) * 0.5
+    scale = 2.0 / float(span_xyz[1] if span_xyz[1] > 1e-5 else span_xyz.max())
+    verts = (verts - centre) * scale
+
+    n_pts = len(verts)
+    normals = _vertex_normals(verts, faces, verts)
+    edges = _unique_edges(faces)
+    if len(edges) > 4500:
+        edges = edges[::max(1, len(edges) // 3500)]
+    fade = np.ones(n_pts, dtype=np.float32)
+    jaw = np.clip((-verts[:, 1] - 0.12) / 0.75, 0.0, 1.0) * np.clip(0.35 + 0.65 * verts[:, 2], 0.0, 1.0)
+    zeros = np.zeros(n_pts, dtype=np.float32)
+
+    return {
+        "face_group": np.ones(len(faces), dtype=np.float32),
+        "brow": zeros,
+        "lips": zeros,
+        "lip_centre": np.array([0.0, -0.35, 0.45], dtype=np.float32),
+        "verts": np.ascontiguousarray(verts, dtype=np.float32),
+        "normals": np.ascontiguousarray(normals, dtype=np.float32),
+        "faces": np.ascontiguousarray(faces, dtype=np.int32),
+        "edges": np.ascontiguousarray(edges, dtype=np.int32),
+        "jaw": np.ascontiguousarray(jaw, dtype=np.float32),
+        "fade": fade,
+        "landmarks": {},
+        "n_face": n_pts,
+        "n_head": n_pts,
+        "span": (float(verts[:, 1].max()), float(verts[:, 1].min())),
+    }
+
+
+def get_custom_head_mesh(obj_path: str | Path) -> dict:
+    """Cached loader for user-supplied .obj face meshes."""
+    key = str(Path(obj_path).expanduser().resolve())
+    if key not in _CUSTOM_CACHE:
+        _CUSTOM_CACHE[key] = build_custom_obj_mesh(key)
+    return _CUSTOM_CACHE[key]

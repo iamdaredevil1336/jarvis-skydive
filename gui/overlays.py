@@ -283,14 +283,16 @@ class HueWheel(QWidget):
 
 
 class CustomizeOverlay(QWidget):
-    """Floating overlay — change assistant name, user name, UI colour and voice."""
+    """Floating overlay — change assistant name, user name, UI colour, voice, and HUD face."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
     instructions_saved = pyqtSignal(str)
-    _OW, _OH = 400, 668
+    face_saved = pyqtSignal(str, str)        # hud_style ('face'|'custom'|'core'), custom_face_path
+    _OW, _OH = 410, 738
 
     def __init__(self, assistant_name="JARVIS", user_name="",
-                 ui_color=DEFAULT_UI_COLOR, voice="", custom_instructions="", parent=None):
+                 ui_color=DEFAULT_UI_COLOR, voice="", custom_instructions="",
+                 hud_style="face", custom_face_path="", parent=None):
         super().__init__(parent)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setStyleSheet(f"""
@@ -402,6 +404,59 @@ class CustomizeOverlay(QWidget):
         self._hex_input.textEdited.connect(self._on_hex_edited)
         lay.addWidget(self._hex_input)
 
+        # ── HUD Face / Style (3D Face | Custom Photo/.OBJ | Reactor Core) ────
+        self._sel_hud_style = (hud_style or "face").strip().lower()
+        if self._sel_hud_style not in ("face", "custom", "core"):
+            self._sel_hud_style = "face"
+        self._sel_face_path = str(custom_face_path or "").strip()
+        lay.addSpacing(3)
+        lay.addWidget(_lbl("HUD FACE / STYLE", 8, color=C.TEXT_DIM,
+                            align=Qt.AlignmentFlag.AlignLeft))
+        self._hud_style_btns: dict[str, QPushButton] = {}
+        style_row = QHBoxLayout(); style_row.setSpacing(4)
+        for st_key, st_lbl in (("face", "3D FACE"), ("custom", "CUSTOM FACE"), ("core", "REACTOR")):
+            sb = QPushButton(st_lbl)
+            sb.setCheckable(True)
+            sb.setFixedHeight(26)
+            sb.setFont(hud_font(8, QFont.Weight.Bold))
+            sb.setCursor(Qt.CursorShape.PointingHandCursor)
+            sb.clicked.connect(lambda _=False, k=st_key: self._on_hud_style_pick(k))
+            self._hud_style_btns[st_key] = sb
+            style_row.addWidget(sb)
+        lay.addLayout(style_row)
+
+        face_pick_row = QHBoxLayout(); face_pick_row.setSpacing(6)
+        pick_btn = QPushButton("CHOOSE PHOTO / .OBJ")
+        pick_btn.setFixedHeight(26)
+        pick_btn.setFont(hud_font(8, QFont.Weight.Bold))
+        pick_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        pick_btn.setStyleSheet(f"""
+            QPushButton {{ background: transparent; color: {C.PRI};
+                border: 1px solid {C.BORDER_B}; border-radius: 3px; padding: 0 8px; }}
+            QPushButton:hover {{ background: {C.PRI_GHO}; }}
+        """)
+        pick_btn.clicked.connect(self._browse_custom_face)
+        face_pick_row.addWidget(pick_btn)
+
+        self._face_file_lbl = QLabel()
+        self._face_file_lbl.setFont(hud_font(8))
+        self._face_file_lbl.setStyleSheet(f"color: {C.TEXT_MED}; background: transparent;")
+        face_pick_row.addWidget(self._face_file_lbl, 1)
+
+        reset_face_btn = QPushButton("RESET")
+        reset_face_btn.setFixedSize(52, 26)
+        reset_face_btn.setFont(hud_font(7, QFont.Weight.Bold))
+        reset_face_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset_face_btn.setStyleSheet(f"""
+            QPushButton {{ background: transparent; color: {C.TEXT_DIM};
+                border: 1px solid {C.BORDER}; border-radius: 3px; }}
+            QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+        """)
+        reset_face_btn.clicked.connect(self._reset_custom_face)
+        face_pick_row.addWidget(reset_face_btn)
+        lay.addLayout(face_pick_row)
+        self._refresh_hud_style_ui()
+
         lay.addSpacing(4)
         lay.addWidget(_lbl("SKYDIVE CUSTOM INSTRUCTIONS  (applies to every session)", 8,
                             color=C.TEXT_DIM, align=Qt.AlignmentFlag.AlignLeft))
@@ -450,6 +505,46 @@ class CustomizeOverlay(QWidget):
         lay.addLayout(btn_row)
 
     # ── voice selection ──────────────────────────────────────────────────────
+    def _on_hud_style_pick(self, style: str):
+        self._sel_hud_style = style
+        self._refresh_hud_style_ui()
+
+    def _browse_custom_face(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Choose Custom JARVIS Face",
+            "",
+            "Images & 3D Meshes (*.png *.jpg *.jpeg *.webp *.bmp *.gif *.obj);;All Files (*)",
+        )
+        if path:
+            self._sel_face_path = path.strip()
+            self._sel_hud_style = "custom"
+            self._refresh_hud_style_ui()
+
+    def _reset_custom_face(self):
+        self._sel_face_path = ""
+        self._sel_hud_style = "face"
+        self._refresh_hud_style_ui()
+
+    def _refresh_hud_style_ui(self):
+        for k, b in self._hud_style_btns.items():
+            on = (k == self._sel_hud_style)
+            b.setChecked(on)
+            if on:
+                b.setStyleSheet(f"""
+                    QPushButton {{ background: {C.PRI_GHO}; color: {C.PRI};
+                        border: 1px solid {C.PRI}; border-radius: 3px; }}
+                """)
+            else:
+                b.setStyleSheet(f"""
+                    QPushButton {{ background: transparent; color: {C.TEXT_MED};
+                        border: 1px solid {C.BORDER}; border-radius: 3px; }}
+                    QPushButton:hover {{ color: {C.TEXT}; border-color: {C.BORDER_B}; }}
+                """)
+        fname = os.path.basename(self._sel_face_path) if self._sel_face_path else "Default 3D Holo Head"
+        self._face_file_lbl.setText(fname[:24] + ("…" if len(fname) > 24 else ""))
+        self._face_file_lbl.setToolTip(self._sel_face_path or "Using built-in 3D holographic face")
+
     def _on_voice_pick(self, name: str):
         self._sel_voice = name
         self._refresh_voice_btns()
@@ -514,6 +609,7 @@ class CustomizeOverlay(QWidget):
         user = self._user_input.text().strip()
         instr = self._instr_input.toPlainText().strip()
         self.instructions_saved.emit(instr)
+        self.face_saved.emit(self._sel_hud_style, self._sel_face_path)
         self.saved.emit(name, user, self._sel_color or DEFAULT_UI_COLOR, self._sel_voice)
         self.hide()
 
