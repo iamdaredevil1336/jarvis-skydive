@@ -869,16 +869,40 @@ class SkydiveOverlayQtTests(unittest.TestCase):
 
         bar = SkydiveFloatingBar()
         requested = []
+        mutes = []
+        stops = []
         bar.mode_requested.connect(requested.append)
-        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": False, "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Auto guide"})
+        bar.mic_mute_toggled.connect(mutes.append)
+        bar.stop_requested.connect(lambda: stops.append(True))
+        bar.set_state({
+            "mode": "auto",
+            "effective_mode": "guide",
+            "paused": False,
+            "muted": False,
+            "screen_sharing": True,
+            "stream_target": "Gemini Live",
+            "current_step": "Click Next Page",
+            "transcript": "help me open display settings",
+            "caption": "Auto guide",
+        })
         self.assertTrue(bar.isVisible())
         self.assertIn("AUTO→GUIDE", bar._badge.text())
         self.assertIn("LIVE → Gemini Live", bar._share_pill.text())
-        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
+        self.assertIn("Click Next Page", bar._step_lbl.text())
+        self.assertIn("display settings", bar._transcript_lbl.text())
+        self.assertEqual(bar._btn_mic.text(), "MIC ON")
+
+        bar._btn_mic.click()
+        self.assertEqual(mutes, [True])
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
         self.assertIn("SCREEN PRIVATE", bar._share_pill.text())
+        self.assertEqual(bar._btn_mic.text(), "MIC MUTED")
+
         bar._btn_auto.click()
         bar._btn_act.click()
+        bar._btn_stop.click()
         self.assertEqual(requested, ["auto", "act"])
+        self.assertEqual(stops, [True])
         bar.set_state({"mode": "off", "paused": False, "caption": ""})
         self.assertFalse(bar.isVisible())
         bar.close()

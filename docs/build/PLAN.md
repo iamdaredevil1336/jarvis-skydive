@@ -50,7 +50,7 @@ Every task from Section 6, split so each subtask touches at most ~3 files / ~200
 
 ## Phase 3 (`P3`): Experience
 
-- [ ] **P3.1 — Top-center floating panel upgrade**
+- [x] **P3.1 — Top-center floating panel upgrade**
   - Update `gui/skydive_overlay.py` panel: compact top-center layout showing active mode, current step, live transcript snippet, Stop button, mic mute toggle, and screen-sending indicator.
 - [ ] **P3.2 — Seamless Voice/Text switching (`Ctrl+D`) & early/interruptible execution**
   - Bind `Ctrl+D` to switch voice/text cleanly within the same session (`gui/window.py`, `ui.py`, `main.py`), output replies spoken or on screen, support mid-task verbal correction/interruption and reversible early execution while user finishes speaking.

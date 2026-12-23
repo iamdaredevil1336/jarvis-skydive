@@ -701,6 +701,8 @@ class JarvisLive:
         self.ui.on_skydive_mode_change = self._on_skydive_mode_change
         self.ui.on_skydive_pause_toggle = self._on_skydive_pause_toggle
         self.ui.on_skydive_panic = lambda: self._skydive.emergency_stop("ui_stop")
+        self.ui.on_mute_changed = self._skydive.set_muted_state
+        self._skydive.set_muted_state(self.ui.muted)
         self.ui.set_skydive_state(self._skydive.snapshot())
 
         self._skydive_watcher = SkydiveWatcher(
@@ -1307,6 +1309,7 @@ class JarvisLive:
         if self._wake_enabled and not self._awake:
             self.ui.write_log("SYS: I'm asleep — say 'Hey Jarvis' or tap WAKE NOW first.")
             return
+        self._skydive.set_transcript(text)
         asyncio.run_coroutine_threadsafe(
             self.session.send_client_content(
                 turns={"role": "user", "parts": [{"text": text}]},
@@ -2257,6 +2260,7 @@ class JarvisLive:
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
+                                self._skydive.set_transcript(full_in)
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",

@@ -161,6 +161,7 @@ class MainWindow(QMainWindow):
         self.on_skydive_mode_change  = None  # callable: (mode: str) -> None
         self.on_skydive_pause_toggle = None  # callable: (pause: bool) -> None
         self.on_skydive_panic        = None  # callable: () -> None
+        self.on_mute_changed         = None  # callable: (muted: bool) -> None
         self._skydive_overlay = None
         self._skydive_bar     = None
         self._skydive_state   = {"mode": "off", "paused": False}
@@ -2585,8 +2586,18 @@ class MainWindow(QMainWindow):
                 bar = SkydiveFloatingBar()
                 bar.mode_requested.connect(self._emit_skydive_mode)
                 bar.pause_toggled.connect(self._emit_skydive_pause)
-                bar.stop_requested.connect(lambda: self._emit_skydive_mode("off"))
+                bar.mic_mute_toggled.connect(lambda m: self._set_muted(m))
+                bar.stop_requested.connect(self._emit_skydive_panic)
                 self._skydive_bar = bar
+
+    def _emit_skydive_panic(self) -> None:
+        if self.on_skydive_panic:
+            try:
+                self.on_skydive_panic()
+                return
+            except Exception as e:
+                self._log.append_log(f"ERR: Skydive stop failed — {e}")
+        self._emit_skydive_mode("off")
 
     def _emit_skydive_mode(self, mode: str) -> None:
         if self.on_skydive_mode_change:
@@ -3019,6 +3030,13 @@ class MainWindow(QMainWindow):
         self._muted = muted
         self.hud.muted = muted
         self._style_mute_btn()
+        if self._skydive_bar is not None:
+            self._skydive_bar.set_state({**self._skydive_state, "muted": muted})
+        if self.on_mute_changed:
+            try:
+                self.on_mute_changed(muted)
+            except Exception:
+                pass
         if muted:
             self._apply_state("MUTED")
             self._log.append_log("SYS: Microphone muted." + (f" {note}" if note else ""))

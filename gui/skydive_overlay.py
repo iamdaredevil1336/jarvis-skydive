@@ -260,10 +260,11 @@ class SkydiveAnnotationOverlay(QWidget):
 
 
 class SkydiveFloatingBar(QWidget):
-    """Compact always-on-top Skydive HUD pill bar excluded from screen capture."""
+    """Compact always-on-top Skydive HUD top-center panel excluded from screen capture."""
 
     mode_requested = pyqtSignal(str)
     pause_toggled = pyqtSignal(bool)
+    mic_mute_toggled = pyqtSignal(bool)
     stop_requested = pyqtSignal()
 
     def __init__(self, parent=None):
@@ -280,6 +281,7 @@ class SkydiveFloatingBar(QWidget):
         self._mode = "off"
         self._effective_mode = "off"
         self._paused = False
+        self._muted = False
         self._screen_sharing = False
         self._stream_target = ""
         self._drag_offset: QPoint | None = None
@@ -294,8 +296,12 @@ class SkydiveFloatingBar(QWidget):
         )
         outer.addWidget(frame)
 
-        row = QHBoxLayout(frame)
-        row.setContentsMargins(10, 6, 10, 6)
+        col_lay = QVBoxLayout(frame)
+        col_lay.setContentsMargins(10, 6, 10, 6)
+        col_lay.setSpacing(4)
+
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(6)
 
         self._badge = QLabel("SKYDIVE · OFF")
@@ -306,22 +312,49 @@ class SkydiveFloatingBar(QWidget):
         self._share_pill.setFont(px_font(10, QFont.Weight.DemiBold, spacing=0.6))
         row.addWidget(self._share_pill)
 
-        self._caption = QLabel("Ctrl+Shift+Space · 2×Esc Panic")
-        self._caption.setFont(px_font(11))
-        self._caption.setStyleSheet(f"color: {C.TEXT_MED}; padding: 0 4px;")
-        self._caption.setMaximumWidth(260)
-        row.addWidget(self._caption)
-
         self._btn_auto = self._mk_btn("AUTO", lambda: self.mode_requested.emit("auto"))
         self._btn_guide = self._mk_btn("GUIDE", lambda: self.mode_requested.emit("guide"))
         self._btn_act = self._mk_btn("ACT", lambda: self.mode_requested.emit("act"))
         self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
+        self._btn_mic = self._mk_btn("MIC ON", self._emit_mic_toggle)
         self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
         self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
 
-        for b in (self._btn_auto, self._btn_guide, self._btn_act, self._btn_dry, self._btn_pause, self._btn_stop):
+        for b in (
+            self._btn_auto,
+            self._btn_guide,
+            self._btn_act,
+            self._btn_dry,
+            self._btn_mic,
+            self._btn_pause,
+            self._btn_stop,
+        ):
             row.addWidget(b)
+        col_lay.addLayout(row)
 
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.setSpacing(10)
+
+        self._step_lbl = QLabel("STEP: Idle")
+        self._step_lbl.setFont(px_font(10, QFont.Weight.DemiBold))
+        self._step_lbl.setStyleSheet(f"color: {C.PRI};")
+        self._step_lbl.setMaximumWidth(260)
+        row2.addWidget(self._step_lbl)
+
+        self._transcript_lbl = QLabel("Ready · voice or Ctrl+D text")
+        self._transcript_lbl.setFont(px_font(10))
+        self._transcript_lbl.setStyleSheet(f"color: {C.TEXT_MED};")
+        self._transcript_lbl.setMaximumWidth(320)
+        row2.addWidget(self._transcript_lbl, 1)
+
+        self._caption = QLabel("Ctrl+Shift+Space · 2×Esc Panic")
+        self._caption.setFont(px_font(10))
+        self._caption.setStyleSheet(f"color: {C.TEXT_DIM};")
+        self._caption.setMaximumWidth(220)
+        row2.addWidget(self._caption)
+
+        col_lay.addLayout(row2)
         self._apply_visual_state()
 
     def _mk_btn(self, text: str, slot) -> QPushButton:
@@ -334,6 +367,9 @@ class SkydiveFloatingBar(QWidget):
 
     def _emit_pause_toggle(self) -> None:
         self.pause_toggled.emit(not self._paused)
+
+    def _emit_mic_toggle(self) -> None:
+        self.mic_mute_toggled.emit(not self._muted)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -357,10 +393,23 @@ class SkydiveFloatingBar(QWidget):
         self._mode = str(state.get("mode") or "off").lower()
         self._effective_mode = str(state.get("effective_mode") or ("guide" if self._mode == "auto" else self._mode)).lower()
         self._paused = bool(state.get("paused", False))
+        if "muted" in state:
+            self._muted = bool(state.get("muted", False))
         self._screen_sharing = bool(state.get("screen_sharing", False)) and not self._paused and self._mode != "off"
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
         self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
+        step = str(state.get("current_step") or "").strip()
+        if not step and caption:
+            step = caption
+        step_disp = (step[:45] + "...") if len(step) > 48 else step
+        self._step_lbl.setText(f"STEP: {step_disp}" if step_disp else "STEP: Idle")
+        transcript = " ".join(str(state.get("transcript") or "").split())
+        if transcript:
+            t_disp = ("..." + transcript[-58:]) if len(transcript) > 61 else transcript
+            self._transcript_lbl.setText(t_disp)
+        else:
+            self._transcript_lbl.setText("Ready · voice or Ctrl+D text")
         self._apply_visual_state()
 
         if self._mode == "off":
@@ -414,6 +463,13 @@ class SkydiveFloatingBar(QWidget):
                 f"color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; padding: 1px 6px;"
             )
         self._btn_pause.setText("RESUME" if self._paused else "PAUSE")
+        self._btn_mic.setText("MIC MUTED" if self._muted else "MIC ON")
+        mic_col = C.RED if self._muted else C.GREEN
+        self._btn_mic.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {mic_col}; "
+            f"border: 1px solid {mic_col}; padding: 0 8px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
 
         for mode_name, btn, accent in (
             ("auto", self._btn_auto, C.WHITE),

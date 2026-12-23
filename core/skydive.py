@@ -273,6 +273,9 @@ class SkydiveState:
     stream_target: str = ""
     pause_reason: str = ""
     caption: str = ""
+    current_step: str = ""
+    transcript: str = ""
+    muted: bool = False
     active_task: str = ""
 
 
@@ -327,6 +330,9 @@ class SkydiveController:
                 "stream_target": self._state.stream_target,
                 "pause_reason": self._state.pause_reason,
                 "caption": self._state.caption,
+                "current_step": self._state.current_step,
+                "transcript": self._state.transcript,
+                "muted": self._state.muted,
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
@@ -443,6 +449,7 @@ class SkydiveController:
                 self._ai_cursor = None
                 self._human_watch_until = 0.0
                 self._state.caption = ""
+                self._state.current_step = ""
                 self._state.screen_sharing = False
                 self._state.stream_target = ""
             snap = self.snapshot()
@@ -490,6 +497,33 @@ class SkydiveController:
             self._state.caption = str(text or "")[:160]
             if task is not None:
                 self._state.active_task = str(task or "")[:80]
+            snap = self.snapshot()
+        self._emit_state(snap)
+
+    def set_step(self, step_text: str) -> None:
+        clean = str(step_text or "").strip()[:140]
+        with self._lock:
+            if self._state.current_step == clean:
+                return
+            self._state.current_step = clean
+            snap = self.snapshot()
+        self._emit_state(snap)
+
+    def set_transcript(self, text: str) -> None:
+        clean = " ".join(str(text or "").split())[-140:]
+        with self._lock:
+            if self._state.transcript == clean:
+                return
+            self._state.transcript = clean
+            snap = self.snapshot()
+        self._emit_state(snap)
+
+    def set_muted_state(self, muted: bool) -> None:
+        val = bool(muted)
+        with self._lock:
+            if self._state.muted == val:
+                return
+            self._state.muted = val
             snap = self.snapshot()
         self._emit_state(snap)
 

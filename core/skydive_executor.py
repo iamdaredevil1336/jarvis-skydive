@@ -200,6 +200,12 @@ class SkydiveExecutor:
     def _execute_job(self, job: ExecutorJob) -> dict[str, Any]:
         cmd = job.cmd
         action = str(cmd.get("action") or "").strip().lower()
+        step_desc = str(cmd.get("label") or cmd.get("target") or cmd.get("target_text") or cmd.get("keys") or action).strip()
+        if action and hasattr(self.controller, "set_step"):
+            try:
+                self.controller.set_step(f"{action.upper()}: {step_desc}" if step_desc != action else action.upper())
+            except Exception:
+                pass
 
         if self.controller.stopped_locked:
             return {"ok": False, "action": action, "error": "Emergency stop locked; user resume required."}

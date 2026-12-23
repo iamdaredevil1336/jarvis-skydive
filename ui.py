@@ -409,6 +409,14 @@ class JarvisUI:
     def on_skydive_panic(self, cb):
         self._win.on_skydive_panic = cb
 
+    @property
+    def on_mute_changed(self):
+        return self._win.on_mute_changed
+
+    @on_mute_changed.setter
+    def on_mute_changed(self, cb):
+        self._win.on_mute_changed = cb
+
     def set_skydive_state(self, state: dict) -> None:
         """Thread-safe: update floating Skydive bar and drawer badge."""
         self._win._skydive_state_sig.emit(dict(state or {}))
