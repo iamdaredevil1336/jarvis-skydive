@@ -173,28 +173,153 @@ def _user_profile() -> dict:
         pass
     return {}
 
-def _type(text: str, interval: float = 0.03) -> str:
+def _focus_previous_non_self_window() -> bool:
+    """Bring the top-most visible non-assistant application window to the foreground."""
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        from core import appidentity, screenview
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        skip_classes = {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "windows.ui.core.corewindow"}
+        found_pid = 0
+        found_hwnd = 0
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _visit(hwnd, _lp):
+            nonlocal found_pid, found_hwnd
+            if not user32.IsWindowVisible(hwnd) or user32.IsIconic(hwnd):
+                return True
+            if user32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(hwnd, cls_buf, 128)
+            if cls_buf.value.strip().lower() in skip_classes:
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            p = int(pid.value)
+            if not p or screenview.is_own_pid(p):
+                return True
+            found_pid = p
+            found_hwnd = int(hwnd)
+            return False
+
+        user32.EnumWindows(WNDENUMPROC(_visit), 0)
+        if not found_hwnd:
+            return False
+        try:
+            user32.ShowWindow(found_hwnd, 9)  # SW_RESTORE
+            user32.SetForegroundWindow(found_hwnd)
+            time.sleep(0.08)
+            return True
+        except Exception:
+            if found_pid:
+                import psutil
+                nm = psutil.Process(found_pid).name()
+                ms = appidentity.running(nm)
+                return bool(ms and appidentity.focus(ms[0]))
+    except Exception:
+        return False
+    return False
+
+
+def _ensure_keyboard_target(params: dict | None = None) -> tuple[Any, str | None]:
+    """Ensure keyboard focus is in the target window/field and return `(screenact_target, err)`."""
+    p = params or {}
+    want_app = str(p.get("app_name") or "").strip()
+    want_title = str(p.get("title") or "").strip()
+    has_point_arg = (
+        p.get("x") is not None and p.get("y") is not None
+    ) or bool(str(p.get("target_text") or p.get("description") or "").strip())
+
+    if want_app:
+        try:
+            from core import screenact
+            screenact.focus_app(want_app)
+            time.sleep(0.08)
+        except Exception:
+            pass
+    elif want_title:
+        _focus_window(want_title)
+
+    if has_point_arg:
+        pt = _resolve_target_point(p)
+        if pt is None:
+            lbl = str(p.get("target_text") or p.get("description") or "").strip()
+            return None, f"Element not found on screen: '{lbl}'"
+        from core import screenact
+        lbl = str(p.get("target_text") or p.get("description") or "field").strip()
+        _notify_cursor(pt[0], pt[1], lbl or "type")
+        return screenact.Point(pt[0], pt[1], origin="vision", label=lbl), None
+
+    try:
+        from core import screenact
+        if screenact._self_has_keyboard():
+            _focus_previous_non_self_window()
+    except Exception:
+        pass
+    return None, None
+
+
+def _type(text: str, interval: float = 0.03, *, target=None, clear_first: bool = False) -> str:
+    txt = str(text if text is not None else "")
+    if not txt:
+        return outcome.failed("computer_control", "type requires non-empty text")
+    _skydive_guard_begin()
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.type_text(txt, target=target, clear_first=clear_first)
+            if res.ok:
+                return f"Typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
+            return outcome.failed("computer_control", res.error or "typing failed")
+    except Exception as exc:
+        return outcome.failed("computer_control", f"typing error: {exc}")
+    finally:
+        _skydive_guard_end()
     _require_pyautogui()
-    time.sleep(0.3)
-    pyautogui.typewrite(text, interval=interval)
-    return f"Typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+    time.sleep(0.15)
+    pyautogui.typewrite(txt, interval=interval)
+    return f"Typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
 
 
-def _smart_type(text: str, clear_first: bool = True) -> str:
+def _smart_type(text: str, clear_first: bool = True, *, target=None) -> str:
+    txt = str(text if text is not None else "")
+    if not txt:
+        return outcome.failed("computer_control", "smart_type requires non-empty text")
+    if clear_first and target is None:
+        clr_res = _clear_field()
+        if "status=failed" in str(clr_res):
+            return clr_res
+        time.sleep(0.06)
+
+    _skydive_guard_begin()
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.type_text(txt, target=target, clear_first=(clear_first and target is not None))
+            if res.ok:
+                return f"Smart-typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
+            return outcome.failed("computer_control", res.error or "smart_type failed")
+    except Exception as exc:
+        return outcome.failed("computer_control", f"smart_type error: {exc}")
+    finally:
+        _skydive_guard_end()
+
     _require_pyautogui()
-    if clear_first:
-        _clear_field()
-        time.sleep(0.1)
-
-    if len(text) > 20 and _require_pyperclip():
-        pyperclip.copy(text)
+    if len(txt) > 20 and _require_pyperclip():
+        pyperclip.copy(txt)
         time.sleep(0.1)
         paste_key = "command" if _get_os() == "mac" else "ctrl"
         pyautogui.hotkey(paste_key, "v")
-        return f"Smart-typed (clipboard): {text[:60]}{'…' if len(text) > 60 else ''}"
+        return f"Smart-typed (clipboard): {txt[:60]}{'…' if len(txt) > 60 else ''}"
 
-    pyautogui.typewrite(text, interval=0.04)
-    return f"Smart-typed: {text[:60]}{'…' if len(text) > 60 else ''}"
+    pyautogui.typewrite(txt, interval=0.03)
+    return f"Smart-typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
 
 
 def _notify_cursor(x: int | None, y: int | None, label: str, duration_ms: int = 160) -> None:
@@ -305,15 +430,46 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: 
 
 
 def _hotkey(*keys) -> str:
+    parts = [str(k).strip() for k in keys if str(k).strip()]
+    if not parts:
+        return outcome.failed("computer_control", "hotkey requires keys")
+    chord = "+".join(parts)
+    _skydive_guard_begin()
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.press(chord)
+            if res.ok:
+                return f"Hotkey: {chord}"
+            return outcome.failed("computer_control", res.error or f"hotkey failed: {chord}")
+    except Exception as exc:
+        return outcome.failed("computer_control", f"hotkey error: {exc}")
+    finally:
+        _skydive_guard_end()
     _require_pyautogui()
-    pyautogui.hotkey(*keys)
-    return f"Hotkey: {'+'.join(keys)}"
+    pyautogui.hotkey(*parts)
+    return f"Hotkey: {chord}"
 
 
 def _press(key: str) -> str:
+    k = str(key or "").strip()
+    if not k:
+        return outcome.failed("computer_control", "press requires a key")
+    _skydive_guard_begin()
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            res = screenact.press(k)
+            if res.ok:
+                return f"Pressed: {k}"
+            return outcome.failed("computer_control", res.error or f"press failed: {k}")
+    except Exception as exc:
+        return outcome.failed("computer_control", f"press error: {exc}")
+    finally:
+        _skydive_guard_end()
     _require_pyautogui()
-    pyautogui.press(key)
-    return f"Pressed: {key}"
+    pyautogui.press(k)
+    return f"Pressed: {k}"
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
@@ -384,10 +540,10 @@ def _clipboard_get() -> str:
 def _clipboard_paste(text: str) -> str:
     if _require_pyperclip():
         pyperclip.copy(text)
-        time.sleep(0.1)
-        _require_pyautogui()
-        paste_key = "command" if _get_os() == "mac" else "ctrl"
-        pyautogui.hotkey(paste_key, "v")
+        time.sleep(0.08)
+        res = _hotkey("ctrl", "v")
+        if "status=failed" in str(res):
+            return res
         return f"Pasted: {text[:60]}{'…' if len(text) > 60 else ''}"
     return "pyperclip not available"
 
@@ -401,11 +557,13 @@ def _screenshot(save_path: str | None = None) -> str:
 
 
 def _clear_field() -> str:
-    _require_pyautogui()
-    select_key = "command" if _get_os() == "mac" else "ctrl"
-    pyautogui.hotkey(select_key, "a")
-    time.sleep(0.1)
-    pyautogui.press("delete")
+    r1 = _hotkey("ctrl", "a")
+    if "status=failed" in str(r1):
+        return r1
+    time.sleep(0.06)
+    r2 = _press("delete")
+    if "status=failed" in str(r2):
+        return r2
     return "Field cleared"
 
 def _focus_window(title: str) -> str:
@@ -700,12 +858,19 @@ def computer_control(
     try:
 
         if action == "type":
-            return _type(params.get("text", ""))
+            tgt, err = _ensure_keyboard_target(params)
+            if err:
+                return outcome.failed("computer_control", err)
+            return _type(params.get("text", ""), target=tgt, clear_first=bool(params.get("clear_first", False)))
 
         if action == "smart_type":
+            tgt, err = _ensure_keyboard_target(params)
+            if err:
+                return outcome.failed("computer_control", err)
             return _smart_type(
                 params.get("text", ""),
                 clear_first=params.get("clear_first", True),
+                target=tgt,
             )
 
         if action in ("click", "left_click", "double_click", "right_click"):
@@ -736,12 +901,14 @@ def computer_control(
             )
 
         if action == "hotkey":
+            _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
             raw  = params.get("keys", "")
-            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else raw
+            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else list(raw or [])
             return _hotkey(*keys)
 
         if action == "press":
-            return _press(params.get("key", "enter"))
+            _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
+            return _press(params.get("key") or params.get("keys") or "enter")
 
         if action == "scroll":
             return _scroll(
@@ -750,9 +917,11 @@ def computer_control(
             )
 
         if action == "copy":
+            _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
             return _clipboard_get()
 
         if action == "paste":
+            _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
             return _clipboard_paste(params.get("text", ""))
 
         if action == "screenshot":
@@ -816,10 +985,11 @@ TOOL = {
     "name": "computer_control",
     "description": (
         "Direct always-available computer control: click, double_click, right_click, "
-        "move, drag, scroll, type, hotkeys, screenshots, UI element lookup, and CLOSE "
-        "an application. Always works even when Skydive HUD is OFF, and visibly displays "
-        "JARVIS's cursor. For click/move you can pass x,y OR target_text/description "
-        "(resolved via Windows UI Automation + OCR + vision). "
+        "move, drag, scroll, type, smart_type, press, hotkey, screenshots, UI element "
+        "lookup, and CLOSE an application. Always works even when Skydive HUD is OFF, "
+        "and visibly displays JARVIS's cursor. Typing sends exact Unicode text "
+        "(including newlines and symbols) and auto-focuses the target field/app when "
+        "passed `target_text`, `x`/`y`, `app_name`, or `title`. "
         "Use action='close_app' with 'app_name' whenever the user asks to "
         "close, quit or exit a program - 'close Spotify', 'quit Chrome'. "
         "Always name the application in 'app_name'; there is no action that "

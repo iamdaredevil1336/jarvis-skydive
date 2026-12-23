@@ -992,10 +992,18 @@ _WIN_VK: dict[str, tuple[int, bool]] = {
     "up": (0x26, True), "right": (0x27, True), "down": (0x28, True),
     "printscreen": (0x2C, True), "insert": (0x2D, True), "delete": (0x2E, True),
     "winleft": (0x5B, True), "winright": (0x5C, True), "apps": (0x5D, True),
-    "equal": (0xBB, False), "minus": (0xBD, False), "comma": (0xBC, False),
-    "period": (0xBE, False), "slash": (0xBF, False),
+    "equal": (0xBB, False), "plus": (0xBB, False), "minus": (0xBD, False),
+    "comma": (0xBC, False), "period": (0xBE, False), "slash": (0xBF, False),
+    "semicolon": (0xBA, False), ";": (0xBA, False),
+    "apostrophe": (0xDE, False), "'": (0xDE, False),
+    "grave": (0xC0, False), "`": (0xC0, False),
+    "bracketleft": (0xDB, False), "[": (0xDB, False),
+    "backslash": (0xDC, False), "\\": (0xDC, False),
+    "bracketright": (0xDD, False), "]": (0xDD, False),
+    "numlock": (0x90, True),
     **{f"f{i}": (0x6F + i, False) for i in range(1, 13)},
     **{str(i): (0x30 + i, False) for i in range(10)},
+    **{f"num{i}": (0x60 + i, False) for i in range(10)},
     **{chr(c): (c - 32, False) for c in range(ord("a"), ord("z") + 1)},
 }
 
@@ -1147,7 +1155,9 @@ def _paste(text: str) -> Optional[str]:
 
     time.sleep(CLIPBOARD_S)
     try:
-        pyautogui.hotkey(normalise_key("ctrl"), "v")
+        res_v = press("ctrl+v")
+        if not res_v.ok:
+            pyautogui.hotkey(normalise_key("ctrl"), "v")
         time.sleep(CLIPBOARD_S * 2)
     finally:
         # Restored in a finally block on purpose: a failed paste is no reason

@@ -2035,6 +2035,86 @@ class SkydiveActionToolTests(unittest.TestCase):
             out_ref = computer_control.computer_control({"action": "click", "x": 100, "y": 100})
             self.assertIn("status=failed", out_ref)
 
+    def test_keyboard_typing_unicode_focus_and_auto_instant(self):
+        from PIL import Image, ImageDraw
+        from actions import computer_control
+        from core.skydive_background import BackgroundAct, BackgroundUiaDriver
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
+
+        # 1) Win32 Unicode typer emits SKYDIVE_INPUT_TAG + VK_RETURN/VK_TAB + punctuation VKs cleanly
+        if sys.platform == "win32":
+            batches = []
+            with mock.patch.object(screenact, "_win_send_inputs", side_effect=lambda recs, **kw: (batches.append(list(recs)), None)[1]):
+                err = screenact._type_windows("Hi\n\t✓")
+                self.assertIsNone(err)
+                self.assertTrue(all(r.ki.dwExtraInfo == screenact.SKYDIVE_INPUT_TAG for r in batches[0]))
+                # Contains VK_RETURN (0x0D) and VK_TAB (0x09)
+                vks = [r.ki.wVk for r in batches[0]]
+                self.assertIn(0x0D, vks)
+                self.assertIn(0x09, vks)
+                self.assertTrue(screenact._press_windows(["ctrl", "["], presses=1))
+
+        # 2) computer_control type / smart_type / press / hotkey route via tagged screenact + auto-focus external window
+        ed = screenview.Element(eid=3, role="edit", name="Editor", value="", left=120, top=220, width=300, height=50)
+        v = screenview.View(source="uia", degraded=False, app="notepad.exe", title="Untitled", elements=[ed])
+        with mock.patch.object(screenact, "available", return_value=(True, "")), \
+             mock.patch.object(screenview, "look", return_value=v), \
+             mock.patch.object(screenact, "type_text", return_value=screenact.Act(ok=True, action="type")) as m_tt, \
+             mock.patch.object(screenact, "press", return_value=screenact.Act(ok=True, action="press")) as m_pr, \
+             mock.patch.object(screenact, "_self_has_keyboard", return_value=True), \
+             mock.patch.object(computer_control, "_focus_previous_non_self_window", return_value=True) as m_prev:
+            out_t = computer_control.computer_control({"action": "type", "text": "Line 1\nLine 2 ✓", "target_text": "Editor"})
+            self.assertIn("Typed:", out_t)
+            self.assertEqual(m_tt.call_args[0][0], "Line 1\nLine 2 ✓")
+            self.assertEqual(m_tt.call_args[1]["target"].x, 270)
+
+            out_auto_fg = computer_control.computer_control({"action": "type", "text": "direct words"})
+            self.assertIn("Typed:", out_auto_fg)
+            m_prev.assert_called_once()
+
+            computer_control.computer_control({"action": "hotkey", "keys": "ctrl+shift+t"})
+            computer_control.computer_control({"action": "press", "key": "enter"})
+            self.assertGreaterEqual(m_pr.call_count, 2)
+
+        # 3) Skydive Auto mode instant "write ..." runs Drive typing cleanly without Background UIA stalling
+        ctrl_auto = SkydiveController(initial_mode="auto", persist_fn=None)
+        typed_calls = []
+
+        class FakeKeyDrv:
+            def type_text(self, text, target=None, clear_first=False):
+                typed_calls.append(text)
+                return screenact.Act(ok=True, action="type", detail=text)
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def click(self, t, button="left", clicks=1): return screenact.Act(ok=True, action="click")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        bg_drv = BackgroundUiaDriver(pattern_exec=lambda *a, **kw: BackgroundAct(ok=False, action="set_value", needs_drive=True, error="No ValuePattern"))
+        ex = SkydiveExecutor(ctrl_auto, driver=FakeKeyDrv(), background_driver=bg_drv)
+        im1 = Image.new("RGB", (120, 80), (15, 20, 25))
+        im2 = im1.copy()
+        ImageDraw.Draw(im2).rectangle([10, 10, 80, 60], fill=(220, 230, 240))
+        caps = [(im1, {"left": 0, "top": 0, "width": 120, "height": 80}, 1.0), (im2, {"left": 0, "top": 0, "width": 120, "height": 80}, 1.0)]
+        try:
+            runner = SkydiveTaskRunner(
+                ctrl_auto, ex, VisionPlanner(ctrl_auto, ex), ScreenHistory(),
+                capture_fn=lambda: caps.pop(0) if caps else (im2, {"left": 0, "top": 0, "width": 120, "height": 80}, 1.0),
+                own_rects_fn=lambda: [],
+                look_fn=lambda: v,
+                settle_s=0.0,
+            )
+            res = runner.run_task("write hello world as requested")
+            self.assertTrue(res.ok, res.summary)
+            self.assertEqual(typed_calls, ["hello world as requested"])
+        finally:
+            ex.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

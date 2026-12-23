@@ -824,7 +824,19 @@ class SkydiveTaskRunner:
                     if self.controller.stopped_locked:
                         return TaskRunResult(ok=False, status="cancelled", summary="Stopped by emergency stop.", steps_executed=steps_executed, history=history)
                     if auto_intent:
-                        cmd["intent"] = auto_intent
+                        act_name = str(cmd.get("action") or "").lower()
+                        if auto_intent in ("guide", "dry_run"):
+                            cmd["intent"] = auto_intent
+                        elif auto_intent == "background" and (
+                            cmd.get("eid") is not None
+                            or cmd.get("target_text")
+                            or act_name in ("open", "focus_app")
+                        ):
+                            cmd["intent"] = "background"
+                        else:
+                            # Untargeted typing, shortcuts, and free scrolling keep Drive intent
+                            # instead of stalling on UIA control lookup in Auto mode.
+                            cmd.setdefault("intent", "act")
                     res = self.executor.submit(cmd, frame_ts=before.captured_at if before else None).result(timeout=15)
                     steps_executed.append(res)
                     ver = self._verify(before, cmd, res)
