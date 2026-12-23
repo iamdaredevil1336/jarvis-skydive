@@ -6,10 +6,11 @@ import sys
 import time
 import subprocess
 import shutil
-import webbrowser
 from pathlib import Path
 from datetime import datetime
 from urllib.parse import quote_plus
+
+from core.search_pipeline import open_url_in_chrome, search_youtube as _search_youtube
 
 try:
     import pyautogui
@@ -66,17 +67,8 @@ def _get_api_key() -> str:
 
 def _open_url(url: str) -> None:
     try:
-        if webbrowser.open(url, new=2):
+        if open_url_in_chrome(url):
             return
-    except Exception:
-        pass
-    try:
-        if is_windows():
-            os.startfile(url)  # noqa: S606
-        elif is_mac():
-            subprocess.Popen(["open", url])
-        else:
-            subprocess.Popen(["xdg-open", url])
     except Exception as e:
         print(f"[YouTube] ⚠️ open_url failed: {e}")
 

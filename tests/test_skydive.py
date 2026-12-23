@@ -1541,17 +1541,19 @@ class SkydiveActionToolTests(unittest.TestCase):
         sent_batches = []
         with mock.patch.object(screenact, "_win_send_inputs", side_effect=lambda recs, **kw: (sent_batches.append(list(recs)), None)[1]):
             if sys.platform == "win32":
-                self.assertTrue(screenact._click_windows(button="left", clicks=1))
+                self.assertTrue(screenact._click_windows(button="left", clicks=1, x=220, y=330, hold_s=0.0))
                 self.assertTrue(screenact._wheel_windows(amount=-360, horizontal=False))
                 self.assertTrue(screenact._press_windows(["ctrl", "l"], presses=1))
-                self.assertGreaterEqual(len(sent_batches), 3)
-                # Click batch (down + up)
+                self.assertGreaterEqual(len(sent_batches), 4)
+                # Separate DOWN (0x0002) and UP (0x0004) batches carrying SKYDIVE_INPUT_TAG
                 self.assertEqual(sent_batches[0][0].mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+                self.assertTrue(sent_batches[0][0].mi.dwFlags & 0x0002)
+                self.assertTrue(sent_batches[1][0].mi.dwFlags & 0x0004)
                 # Negative wheel delta masked cleanly into uint32 DWORD
-                self.assertEqual(sent_batches[1][0].mi.mouseData, (-360) & 0xFFFFFFFF)
-                self.assertEqual(sent_batches[1][0].mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+                self.assertEqual(sent_batches[2][0].mi.mouseData, (-360) & 0xFFFFFFFF)
+                self.assertEqual(sent_batches[2][0].mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
                 # Ctrl+L shortcut batch carries SKYDIVE_INPUT_TAG
-                self.assertEqual(sent_batches[2][0].ki.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
+                self.assertEqual(sent_batches[3][0].ki.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
             else:
                 rec = screenact._win_make_mouse_input(dx=10, dy=20, mouse_data=-120, flags=0x0800)
                 self.assertEqual(rec.mi.dwExtraInfo, screenact.SKYDIVE_INPUT_TAG)
@@ -1596,15 +1598,18 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertEqual([c["action"] for c in parsed], ["open", "press", "scroll"])
         self.assertEqual(p.errors, [])
 
-        # open_app & ScreenActDriver.open_target route websites directly to webbrowser.open
-        with mock.patch("webbrowser.open", return_value=True) as m_wb:
+        # open_app & ScreenActDriver.open_target route websites directly through Chrome
+        with mock.patch("core.search_pipeline.find_chrome_executable", return_value=r"C:\Program Files\Google\Chrome\Application\chrome.exe"), \
+             mock.patch("subprocess.Popen") as m_popen:
             res_oa = open_app_mod.open_app({"app_name": "reddit.com"})
             self.assertIn("status=done", res_oa)
             self.assertIn("url=https://reddit.com", res_oa)
+            self.assertIn("browser=chrome", res_oa)
             drv = ScreenActDriver()
             act_url = drv.open_target("wikipedia.org/wiki/Python")
             self.assertTrue(act_url.ok)
-            self.assertEqual(m_wb.call_count, 2)
+            self.assertEqual(m_popen.call_count, 2)
+            self.assertIn("chrome.exe", m_popen.call_args_list[0][0][0][0].lower())
 
         # Multi-step web surfing loop in SkydiveTaskRunner (open -> scroll -> click link -> done)
         ctrl = SkydiveController(initial_mode="act", persist_fn=None)
@@ -1749,13 +1754,13 @@ class SkydiveActionToolTests(unittest.TestCase):
         fake_html = f"<html><script>var ytInitialData = {_json.dumps(fake_yt_data)};</script></html>"
         fake_resp = type("Resp", (), {"text": fake_html, "status_code": 200})()
         with mock.patch("requests.get", return_value=fake_resp), \
-             mock.patch("webbrowser.open", return_value=True) as m_wb:
+             mock.patch("actions.youtube_video.open_url_in_chrome", return_value=True) as m_chr:
             res_yt = youtube_video.youtube_video({"action": "search", "query": "python asyncio"})
             self.assertIn("Python Asyncio Deep Dive", res_yt)
             self.assertIn("CodeChannel", res_yt)
             self.assertIn("https://www.youtube.com/watch?v=dQw4w9WgXcQ", res_yt)
             self.assertIn("<<<UNTRUSTED source=youtube>>>", res_yt)
-            m_wb.assert_called_once()
+            m_chr.assert_called_once()
 
         # 3) DDG HTML parser fallback works cleanly
         html_ddg = (
@@ -1977,6 +1982,58 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertGreaterEqual(len(cursor_events), 3)
         finally:
             ex.shutdown()
+
+    def test_always_on_computer_click_no_startup_news_and_chrome_default(self):
+        from actions import browser_control, computer_control
+        from core.routines.desktop import seed_defaults
+        from core.routines.engine import RoutineEngine
+
+        # 1) Startup news briefing defaults OFF cleanly
+        self.assertFalse(config_manager.get_brief_enabled())
+        self.assertEqual(config_manager.get_preferred_browser(), "chrome")
+
+        td = tempfile.mkdtemp(prefix="jarvis_routines_test_")
+        try:
+            r_path = Path(td) / "routines.json"
+            eng = RoutineEngine(r_path, host=object(), autostart=False)
+            seed_defaults(eng, config_manager.get_brief_enabled())
+            brief_r = eng.find_builtin("briefing")
+            self.assertIsNotNone(brief_r)
+            self.assertFalse(brief_r["enabled"])
+            self.assertFalse(brief_r["options"]["news"])
+        finally:
+            import shutil
+            shutil.rmtree(td, ignore_errors=True)
+
+        # 2) browser_control prefers Chrome when installed
+        with mock.patch("core.search_pipeline.find_chrome_executable", return_value=r"C:\Program Files\Google\Chrome\Application\chrome.exe"):
+            self.assertEqual(browser_control._detect_default_browser(), "chrome")
+
+        # 3) computer_control clicks ALWAYS work even when Skydive mode is OFF, supporting UIA target_text & normalized coords
+        ctrl_off = SkydiveController(initial_mode="off", persist_fn=None)
+        cursors = []
+        ctrl_off.on_cursor_move = cursors.append
+        skydive_control.bind_runtime(ctrl_off)
+
+        btn = screenview.Element(eid=5, role="button", name="Play Video", value="", left=200, top=300, width=100, height=40)
+        fake_v = screenview.View(source="uia", degraded=False, app="chrome.exe", title="YouTube", elements=[btn])
+        with mock.patch.object(screenact, "available", return_value=(True, "")), \
+             mock.patch.object(screenview, "look", return_value=fake_v), \
+             mock.patch.object(screenact, "click", return_value=screenact.Act(ok=True, action="click", point=(250, 320))) as m_clk:
+            out_txt = computer_control.computer_control({"action": "click", "target_text": "Play Video"})
+            self.assertIn("Clicked (250, 320)", out_txt)
+            self.assertEqual(m_clk.call_args[0][0].x, 250)
+            self.assertEqual(m_clk.call_args[0][0].y, 320)
+
+            out_norm = computer_control.computer_control({"action": "click", "x": 500, "y": 500, "coord_space": "normalized"})
+            self.assertIn("Clicked", out_norm)
+            self.assertGreaterEqual(len(cursors), 2)
+
+        # Refusal from screenact (e.g. SELF_POINT) returns honest failed status rather than silent success
+        with mock.patch.object(screenact, "available", return_value=(True, "")), \
+             mock.patch.object(screenact, "click", return_value=screenact.Act(ok=False, action="click", error=screenact.SELF_POINT)):
+            out_ref = computer_control.computer_control({"action": "click", "x": 100, "y": 100})
+            self.assertIn("status=failed", out_ref)
 
 
 if __name__ == "__main__":

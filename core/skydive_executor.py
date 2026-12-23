@@ -17,12 +17,12 @@ from __future__ import annotations
 import queue
 import threading
 import time
-import webbrowser
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from core import confirm, outcome, screenact, screenview
+from core.search_pipeline import open_url_in_chrome
 from core.skydive import (
     SkydiveController,
     get_cursor_pos,
@@ -85,13 +85,13 @@ class ScreenActDriver:
         web_url = normalize_web_target(target)
         if web_url:
             try:
-                opened = webbrowser.open(web_url, new=2)
+                opened = open_url_in_chrome(web_url)
                 if not opened:
                     from actions.open_app import open_app
                     res = open_app({"app_name": web_url})
                     ok = "status=failed" not in str(res)
                     return screenact.Act(ok=ok, action="open", target=web_url, detail=str(res), error="" if ok else str(res))
-                return screenact.Act(ok=True, action="open", target=web_url, detail=f"opened URL {web_url}")
+                return screenact.Act(ok=True, action="open", target=web_url, detail=f"opened URL in Chrome: {web_url}")
             except Exception as exc:
                 return screenact.Act(ok=False, action="open", target=web_url, error=str(exc))
 

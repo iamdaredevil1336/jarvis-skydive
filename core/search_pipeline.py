@@ -11,10 +11,15 @@ from dataclasses import dataclass, field
 from html import unescape
 from html.parser import HTMLParser
 import json
+import os
+import platform
 import re
+import shutil
+import subprocess
 import time
 from typing import Callable
 from urllib.parse import parse_qs, quote_plus, unquote, urlparse
+import webbrowser
 
 SITE_URLS: dict[str, str] = {
     "google": "https://www.google.com",
@@ -140,6 +145,77 @@ def build_search_url(query: str, site: str = "google") -> str:
     canon = SEARCH_SITE_ALIASES.get(str(site or "google").strip().lower(), str(site or "google").strip().lower())
     tpl = SEARCH_URL_TEMPLATES.get(canon, SEARCH_URL_TEMPLATES["google"])
     return tpl.format(q=quote_plus(str(query or "").strip()))
+
+
+def find_chrome_executable() -> str | None:
+    """Locate Google Chrome executable on Windows, macOS, or Linux cleanly."""
+    sys_name = platform.system()
+    if sys_name == "Windows":
+        found = shutil.which("chrome") or shutil.which("chrome.exe")
+        if found and os.path.exists(found):
+            return found
+        try:
+            import winreg
+            for root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                try:
+                    with winreg.OpenKey(root, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\chrome.exe") as k:
+                        val, _ = winreg.QueryValueEx(k, "")
+                        p = str(val or "").strip().strip('"')
+                        if p and os.path.exists(p):
+                            return p
+                except OSError:
+                    continue
+        except Exception:
+            pass
+        for cand in (
+            os.path.expandvars(r"%PROGRAMFILES%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%PROGRAMFILES(X86)%\Google\Chrome\Application\chrome.exe"),
+            os.path.expandvars(r"%LOCALAPPDATA%\Google\Chrome\Application\chrome.exe"),
+        ):
+            if cand and os.path.exists(cand):
+                return cand
+        return None
+
+    if sys_name == "Darwin":
+        app = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        return app if os.path.exists(app) else shutil.which("google-chrome")
+
+    for name in ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser"):
+        p = shutil.which(name)
+        if p:
+            return p
+    return None
+
+
+def open_url_in_chrome(url: str) -> bool:
+    """Open `url` in Google Chrome, falling back to system default only if Chrome is absent."""
+    target = str(url or "").strip()
+    if not target:
+        return False
+    sys_name = platform.system()
+    chrome_exe = find_chrome_executable()
+    try:
+        if chrome_exe:
+            if sys_name == "Darwin":
+                subprocess.Popen(["open", "-a", "Google Chrome", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen([chrome_exe, target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return True
+    except Exception:
+        pass
+
+    try:
+        if webbrowser.open(target, new=2):
+            return True
+    except Exception:
+        pass
+    if sys_name == "Windows":
+        try:
+            os.startfile(target)  # noqa: S606
+            return True
+        except Exception:
+            pass
+    return False
 
 
 def normalize_search_query(raw: str, default_engine: str = "google") -> tuple[str, str]:

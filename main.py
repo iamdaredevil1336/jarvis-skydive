@@ -1699,6 +1699,8 @@ class JarvisLive:
             f"Logical primary screen: {_w}x{_h} at ({_l}, {_t}).\n"
             "- If Skydive is OFF and the user asks to enable Skydive, guide them on screen, or perform desktop steps, call `skydive_control(action='set_mode', mode='auto')` first (or 'guide'/'background'/'act'/'dry_run' if specified).\n"
             "- For multi-step screen tasks (including opening websites, web searches, clicking links, scrolling, and surfing inside the user's real browser), prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`gemini-3.8-flash`), `Background` UIA (pointer-free on Windows), Drive mouse/keyboard, verification, and 2-failure stop-and-ask automatically (or `browser_control` when isolated Playwright automation is explicitly needed).\n"
+            "- Direct mouse actions (`computer_control` with `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, supporting `target_text`, `description`, `x`/`y`) are ALWAYS available even when Skydive HUD is OFF, and display JARVIS's glowing cursor automatically. Use `skydive_control(action='click'|'run_task', intent='act', ...)` when Skydive mode is active.\n"
+            "- Web & search rule: Google Chrome is the default browser for websites and search URLs; use `youtube_video(action='search'|'play')` for YouTube and `web_search` for web lookups.\n"
             "- Intent routing clarity: for 'search YouTube / yt for X' use `youtube_video(action='search', query=X)` (or `action='play'` to start watching); for web facts use `web_search(query=X)`; for desktop apps use `open_app` / `computer_control(action='close_app')`; for closing only the current browser tab ('close this tab' / 'close youtube tab') use `skydive_control(action='press', keys='ctrl+w')`.\n"
             "- `auto` mode routes explanatory/how-to questions to `guide` (Cyan highlights only), safe UIA actions to `background` (without moving cursor), pointer/navigation actions to `act` (`Drive`) when requested, and high-risk/preview steps to Amber `dry_run` or HUD CONFIRM.\n"
             "- Coordinates `x,y,w,h` use normalized [0..1000] (left->right `x`, top->bottom `y`).\n"
@@ -2549,7 +2551,7 @@ class JarvisLive:
         # news and its topic, and anything the user added to it. No options is
         # the briefing as it always was.
         options   = options or {}
-        want_news = options.get("news", True) is not False
+        want_news = bool(options.get("news", False))
         topic     = str(options.get("news_topic") or "").strip() or "top world news today"
         extra     = str(options.get("extra") or "").strip()
 

@@ -209,23 +209,96 @@ def _notify_cursor(x: int | None, y: int | None, label: str, duration_ms: int = 
         pass
 
 
-def _click(x=None, y=None, button: str = "left", clicks: int = 1) -> str:
+def _skydive_guard_begin() -> None:
+    try:
+        from actions.skydive_control import get_controller
+        get_controller().begin_ai_action(settle_s=0.7)
+    except Exception:
+        pass
+
+
+def _skydive_guard_end(pos: tuple[int, int] | None = None) -> None:
+    try:
+        from actions.skydive_control import get_controller
+        from core.skydive import get_cursor_pos
+        get_controller().end_ai_action(cursor_pos=pos if pos is not None else get_cursor_pos())
+    except Exception:
+        pass
+
+
+def _resolve_target_point(params: dict) -> tuple[int, int] | None:
+    """Resolve logical desktop `(x, y)` from explicit coords, `coord_space`, or `target_text`/`description`."""
+    x = params.get("x")
+    y = params.get("y")
+    cs = str(params.get("coord_space") or "").strip().lower()
+    if x is not None and y is not None:
+        fx, fy = float(x), float(y)
+        if cs == "normalized":
+            from core.skydive import normalized_to_logical
+            lx, ly, _, _ = normalized_to_logical(fx, fy, coord_space="normalized")
+            return lx, ly
+        return int(round(fx)), int(round(fy))
+
+    label = str(params.get("target_text") or params.get("description") or "").strip()
+    if not label:
+        return None
+    try:
+        from core import screenview
+        view = screenview.look(budget_s=1.0, allow_ocr=True)
+        if view is not None:
+            matches = view.find(text=label, limit=1)
+            if matches:
+                return matches[0].center
+    except Exception:
+        pass
+    return _screen_find(label)
+
+
+def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: str = "") -> str:
     if x is not None and y is not None:
         ix, iy = int(x), int(y)
-        _notify_cursor(ix, iy, f"{'double ' if clicks == 2 else ''}{button} click")
+        _notify_cursor(ix, iy, target_label or f"{'double ' if clicks == 2 else ''}{button} click")
+        _skydive_guard_begin()
         try:
             from core import screenact
             if screenact.available()[0]:
-                res = screenact.click(screenact.Point(ix, iy, origin="vision", label="click"), button=button, clicks=clicks)
+                res = screenact.click(
+                    screenact.Point(ix, iy, origin="vision", label=target_label or "click"),
+                    button=button,
+                    clicks=clicks,
+                )
                 if res.ok:
                     return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
-        except Exception:
-            pass
+                return outcome.failed("computer_control", res.error or "click failed", point=(ix, iy))
+        except Exception as exc:
+            return outcome.failed("computer_control", f"click error: {exc}", point=(ix, iy))
+        finally:
+            _skydive_guard_end((ix, iy))
         _require_pyautogui()
-        pyautogui.moveTo(ix, iy, duration=0.12)
+        pyautogui.moveTo(ix, iy, duration=0.10)
         pyautogui.click(ix, iy, button=button, clicks=clicks)
         return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
+
     _notify_cursor(None, None, f"{button} click")
+    _skydive_guard_begin()
+    try:
+        from core import screenact
+        from core.skydive import get_cursor_pos
+        cx, cy = get_cursor_pos()
+        if screenact.available()[0]:
+            res = screenact.click(
+                screenact.Point(cx, cy, origin="user", label="cursor-click"),
+                button=button,
+                clicks=clicks,
+                move_duration=0.0,
+            )
+            if res.ok:
+                return f"{'Double-c' if clicks == 2 else 'C'}licked at current position ({cx}, {cy}) [{button}]"
+            return outcome.failed("computer_control", res.error or "click failed", point=(cx, cy))
+    except Exception:
+        pass
+    finally:
+        _skydive_guard_end()
     _require_pyautogui()
     pyautogui.click(button=button, clicks=clicks)
     return f"Clicked at current position [{button}]"
@@ -635,17 +708,26 @@ def computer_control(
                 clear_first=params.get("clear_first", True),
             )
 
-        if action in ("click", "left_click"):
-            return _click(params.get("x"), params.get("y"), "left", 1)
-
-        if action == "double_click":
-            return _click(params.get("x"), params.get("y"), "left", 2)
-
-        if action == "right_click":
-            return _click(params.get("x"), params.get("y"), "right", 1)
+        if action in ("click", "left_click", "double_click", "right_click"):
+            pt = _resolve_target_point(params)
+            btn = "right" if action == "right_click" else str(params.get("button") or "left")
+            clks = 2 if action == "double_click" else 1
+            lbl = str(params.get("target_text") or params.get("description") or "").strip()
+            if (params.get("target_text") or params.get("description")) and pt is None:
+                return outcome.failed("computer_control", f"Element not found on screen: '{lbl}'")
+            return _click(
+                pt[0] if pt is not None else None,
+                pt[1] if pt is not None else None,
+                btn,
+                clks,
+                target_label=lbl,
+            )
 
         if action == "move":
-            return _move(int(params.get("x", 0)), int(params.get("y", 0)))
+            pt = _resolve_target_point(params)
+            if pt is None:
+                return outcome.failed("computer_control", "move requires x/y or target_text/description")
+            return _move(pt[0], pt[1])
 
         if action == "drag":
             return _drag(
@@ -733,8 +815,11 @@ def computer_control(
 TOOL = {
     "name": "computer_control",
     "description": (
-        "Direct computer control: type, click, hotkeys, scroll, move mouse, "
-        "screenshots, find elements on screen, and CLOSE an application. "
+        "Direct always-available computer control: click, double_click, right_click, "
+        "move, drag, scroll, type, hotkeys, screenshots, UI element lookup, and CLOSE "
+        "an application. Always works even when Skydive HUD is OFF, and visibly displays "
+        "JARVIS's cursor. For click/move you can pass x,y OR target_text/description "
+        "(resolved via Windows UI Automation + OCR + vision). "
         "Use action='close_app' with 'app_name' whenever the user asks to "
         "close, quit or exit a program - 'close Spotify', 'quit Chrome'. "
         "Always name the application in 'app_name'; there is no action that "
@@ -809,9 +894,17 @@ TOOL = {
                 "type": "STRING",
                 "description": "Window title for focus_window"
             },
+            "target_text": {
+                "type": "STRING",
+                "description": "Visible UI button/link/field text for click or move (resolved via UIA/OCR)."
+            },
+            "coord_space": {
+                "type": "STRING",
+                "description": "Optional: 'logical' (default pixels) or 'normalized' (0..1000)."
+            },
             "description": {
                 "type": "STRING",
-                "description": "Element description for screen_find/screen_click"
+                "description": "Element description for screen_find/screen_click/click"
             },
             "type": {
                 "type": "STRING",

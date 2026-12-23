@@ -466,15 +466,26 @@ def _save_flag(key: str, value) -> None:
 
 
 def get_brief_enabled() -> bool:
-    return load_api_keys().get("morning_brief_enabled", True)
+    return bool(load_api_keys().get("morning_brief_enabled", False))
 
 
 @_locked
 def save_brief_enabled(enabled: bool) -> None:
     ensure_config_dir()
     data = _read_for_write()
-    data["morning_brief_enabled"] = enabled
+    data["morning_brief_enabled"] = bool(enabled)
     _write_config(data)
+
+
+def get_preferred_browser() -> str:
+    val = str(load_api_keys().get("preferred_browser", "chrome") or "").strip().lower()
+    return val or "chrome"
+
+
+@_locked
+def save_preferred_browser(browser: str) -> None:
+    b = str(browser or "chrome").strip().lower() or "chrome"
+    _save_flag("preferred_browser", b)
 
 
 # ── Audio devices ────────────────────────────────────────────────────────────

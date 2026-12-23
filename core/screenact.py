@@ -426,7 +426,7 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
                     f"the window at that point belongs to {actual}, not "
                     f"{expect_process}; something may be covering it")
 
-        if _OS == "windows" and _click_windows(button=button, clicks=max(1, clicks)):
+        if _OS == "windows" and _click_windows(button=button, clicks=max(1, clicks), x=point.x, y=point.y):
             time.sleep(AFTER_CLICK_S)
         else:
             pyautogui.click(button=button, clicks=max(1, clicks),
@@ -906,11 +906,14 @@ def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
         steps = max(6, min(16, int(round(dur / 0.010)))) if dist >= 8.0 else 1
         step_sleep = (dur / steps) if steps > 1 else 0.0
         for idx in range(1, steps + 1):
-            t = idx / steps
-            # Ease-out quadratic for natural fast finish on the target
-            ease = 1.0 - (1.0 - t) * (1.0 - t)
-            px = int(round(sx + dx_px * ease))
-            py = int(round(sy + dy_px * ease))
+            if idx == steps:
+                px, py = int(x), int(y)
+            else:
+                t = idx / steps
+                # Ease-out quadratic for natural fast finish on the target
+                ease = 1.0 - (1.0 - t) * (1.0 - t)
+                px = int(round(sx + dx_px * ease))
+                py = int(round(sy + dy_px * ease))
             vc = _win_virtual_coords(px, py)
             if vc is None:
                 return False
@@ -923,8 +926,10 @@ def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
         return False
 
 
-def _click_windows(*, button: str = "left", clicks: int = 1) -> bool:
-    """Send tagged mouse click(s) via Win32 SendInput."""
+def _click_windows(*, button: str = "left", clicks: int = 1,
+                   x: int | None = None, y: int | None = None,
+                   hold_s: float = 0.025) -> bool:
+    """Send tagged mouse click(s) via Win32 SendInput with explicit press-hold-release."""
     try:
         btn_map = {
             "left": (0x0002, 0x0004),
@@ -932,15 +937,21 @@ def _click_windows(*, button: str = "left", clicks: int = 1) -> bool:
             "middle": (0x0020, 0x0040),
         }
         down_f, up_f = btn_map.get(str(button or "left").lower(), (0x0002, 0x0004))
+        vc = _win_virtual_coords(int(x), int(y)) if (x is not None and y is not None) else None
+        move_flags = (0x0001 | 0x8000 | 0x4000) if vc is not None else 0
+        dx, dy = vc if vc is not None else (0, 0)
+
         for i in range(max(1, int(clicks))):
-            err = _win_send_inputs(
-                [_win_make_mouse_input(flags=down_f), _win_make_mouse_input(flags=up_f)],
-                pause_s=0.0,
-            )
-            if err is not None:
+            # Separate DOWN and UP SendInput calls so Chrome/UWP/modern apps always
+            # register a genuine press-hold-release cycle instead of dropping 0ms clicks.
+            if _win_send_inputs([_win_make_mouse_input(dx=dx, dy=dy, flags=down_f | move_flags)], pause_s=0.0) is not None:
+                return False
+            if hold_s > 0:
+                time.sleep(hold_s)
+            if _win_send_inputs([_win_make_mouse_input(dx=dx, dy=dy, flags=up_f | move_flags)], pause_s=0.0) is not None:
                 return False
             if i + 1 < clicks:
-                time.sleep(0.05)
+                time.sleep(0.045)
         return True
     except Exception:
         return False

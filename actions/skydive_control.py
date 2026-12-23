@@ -522,7 +522,7 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
     if mode == "off":
         return outcome.failed(
             "skydive_control",
-            "Skydive mode is OFF. Call set_mode('auto'|'guide'|'act'|'dry_run') first.",
+            "Skydive mode is OFF. Call set_mode('auto'|'act') first, or use computer_control for direct always-available mouse actions.",
         )
 
     if action == "highlight":

@@ -44,7 +44,7 @@ def seed_defaults(engine, brief_enabled: bool) -> None:
     if engine.find_builtin("briefing") is None:
         engine.add(name="Opening briefing", kind="builtin", builtin="briefing",
                    trigger={"type": "startup"}, system=True, enabled=bool(brief_enabled),
-                   options={"news": True, "news_topic": "top world news today", "extra": ""})
+                   options={"news": False, "news_topic": "top world news today", "extra": ""})
     if engine.find_builtin("checkin") is None:
         engine.add(name="Check-in", kind="builtin", builtin="checkin",
                    trigger={"type": "idle", "minutes": 15, "cooldown": 20}, system=True, quiet=True,
@@ -68,7 +68,7 @@ def attach(host, log=print):
                 from memory.config_manager import get_brief_enabled
                 brief = get_brief_enabled()
             except Exception:
-                brief = True
+                brief = False
             seed_defaults(eng, brief)
             eng.start()
             _engine = eng

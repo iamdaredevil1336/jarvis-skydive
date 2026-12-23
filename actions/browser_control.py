@@ -378,6 +378,15 @@ def _resolve_browser(name: str) -> dict | None:
 
 def _detect_default_browser() -> str:
     try:
+        from core.search_pipeline import find_chrome_executable
+        from memory.config_manager import get_preferred_browser
+
+        pref = get_preferred_browser()
+        if pref == "chrome" and find_chrome_executable():
+            return "chrome"
+    except Exception:
+        pass
+    try:
         if _OS == "Windows":
             import winreg
             k = winreg.OpenKey(
@@ -517,8 +526,7 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
     name = None
     if browser_name:
         name = _ALIASES.get(browser_name.lower().strip(), browser_name.lower().strip())
-    elif not url:
-        # No URL → only a window will open; needs the default browser's exe
+    else:
         name = _detect_default_browser()
 
     # Specific browser → launch its own executable, exactly like the user would.

@@ -40,10 +40,10 @@ import shutil
 import subprocess
 import threading
 import time
-import webbrowser
 
 from core import appidentity, outcome
 from core.lazyimport import LazyModule, installed
+from core.search_pipeline import open_url_in_chrome
 from core.skydive_instant import normalize_web_target
 
 _PYAUTOGUI = installed("pyautogui")
@@ -369,13 +369,13 @@ def open_app(parameters=None, response=None, player=None,
     web_url = normalize_web_target(spoken)
     if web_url:
         try:
-            opened = webbrowser.open(web_url, new=2)
-            if not opened and _SYSTEM == "Windows":
-                os.startfile(web_url)  # noqa: S606
-            _log(player, f"JARVIS: Opening {web_url}…")
-            return outcome.done(
-                "open_app", app=spoken, url=web_url, browser=True, verified=True,
-            )
+            opened = open_url_in_chrome(web_url)
+            _log(player, f"JARVIS: Opening {web_url} in Chrome…")
+            if opened:
+                return outcome.done(
+                    "open_app", app=spoken, url=web_url, browser="chrome", verified=True,
+                )
+            return outcome.failed("open_app", f"could not open URL {web_url}", app=spoken)
         except Exception as exc:
             return outcome.failed("open_app", f"could not open URL {web_url}: {exc}", app=spoken)
 
