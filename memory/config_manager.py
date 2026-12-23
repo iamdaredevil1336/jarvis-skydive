@@ -236,6 +236,43 @@ def save_skydive_planner_model(model: str) -> None:
     _save_flag("skydive_planner_model", m)
 
 
+SKYDIVE_SPEEDS = ("deliberate", "balanced", "fast")
+
+SKYDIVE_SPEED_PROFILES: dict[str, dict[str, float | int]] = {
+    "deliberate": {
+        "cursor_fly_ms": 420,
+        "pre_action_delay_s": 0.35,
+        "drag_duration_s": 0.75,
+        "settle_s": 0.25,
+    },
+    "balanced": {
+        "cursor_fly_ms": 220,
+        "pre_action_delay_s": 0.10,
+        "drag_duration_s": 0.40,
+        "settle_s": 0.10,
+    },
+    "fast": {
+        "cursor_fly_ms": 90,
+        "pre_action_delay_s": 0.02,
+        "drag_duration_s": 0.18,
+        "settle_s": 0.04,
+    },
+}
+
+
+def get_skydive_speed() -> str:
+    """Action speed preset: 'deliberate', 'balanced' (default), or 'fast'."""
+    val = str(load_api_keys().get("skydive_speed", "balanced") or "balanced").strip().lower()
+    return val if val in SKYDIVE_SPEEDS else "balanced"
+
+
+def save_skydive_speed(speed: str) -> None:
+    s = str(speed or "balanced").strip().lower()
+    if s not in SKYDIVE_SPEEDS:
+        s = "balanced"
+    _save_flag("skydive_speed", s)
+
+
 HUD_STYLES = ("face", "core")
 
 

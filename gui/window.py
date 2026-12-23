@@ -119,6 +119,7 @@ class MainWindow(QMainWindow):
     _review_sig     = pyqtSignal(str, str, object, object)  # document review payload
     _skydive_state_sig = pyqtSignal(object)  # SkydiveController snapshot dict
     _skydive_annot_sig = pyqtSignal(object)  # Skydive overlay annotation payload
+    _skydive_cursor_sig = pyqtSignal(object)  # Separate AI cursor flight target
     _skydive_clear_sig = pyqtSignal()        # clear all Skydive annotations
 
     def __init__(self, face_path: str):
@@ -162,6 +163,7 @@ class MainWindow(QMainWindow):
         self.on_skydive_pause_toggle = None  # callable: (pause: bool) -> None
         self.on_skydive_panic        = None  # callable: () -> None
         self.on_skydive_channel_toggle = None  # callable: () -> str ("voice" | "text")
+        self.on_skydive_speed_cycle   = None  # callable: () -> str ("deliberate" | "balanced" | "fast")
         self.on_mute_changed         = None  # callable: (muted: bool) -> None
         self._skydive_overlay = None
         self._skydive_bar     = None
@@ -428,6 +430,7 @@ class MainWindow(QMainWindow):
         self._review_sig.connect(self._show_review)
         self._skydive_state_sig.connect(self._on_skydive_state)
         self._skydive_annot_sig.connect(self._on_skydive_annot)
+        self._skydive_cursor_sig.connect(self._on_skydive_cursor)
         self._skydive_clear_sig.connect(self._on_skydive_clear)
         self._cam_stop = threading.Event()
 
@@ -2591,9 +2594,18 @@ class MainWindow(QMainWindow):
                 bar.pause_toggled.connect(self._emit_skydive_pause)
                 bar.mic_mute_toggled.connect(lambda m: self._set_muted(m))
                 bar.channel_toggled.connect(self._toggle_input_channel)
+                bar.speed_cycle_requested.connect(self._cycle_skydive_speed)
                 bar.text_submitted.connect(self._submit_skydive_text)
                 bar.stop_requested.connect(self._emit_skydive_panic)
                 self._skydive_bar = bar
+
+    def _cycle_skydive_speed(self) -> None:
+        if self.on_skydive_speed_cycle:
+            try:
+                sp = self.on_skydive_speed_cycle()
+                self._log.append_log(f"SYS: Skydive action speed → {str(sp).upper()}.")
+            except Exception as e:
+                self._log.append_log(f"ERR: Skydive speed change failed — {e}")
 
     def _toggle_input_channel(self) -> str:
         ch = "text"
@@ -2695,6 +2707,10 @@ class MainWindow(QMainWindow):
     def _on_skydive_annot(self, payload: dict) -> None:
         self._ensure_skydive_ui()
         self._skydive_overlay.add_annotation(dict(payload or {}))
+
+    def _on_skydive_cursor(self, payload: dict) -> None:
+        self._ensure_skydive_ui()
+        self._skydive_overlay.move_ai_cursor(dict(payload or {}))
 
     def _on_skydive_clear(self) -> None:
         if self._skydive_overlay is not None:

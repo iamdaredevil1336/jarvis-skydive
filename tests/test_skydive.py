@@ -73,6 +73,14 @@ class SkydiveConfigTests(unittest.TestCase):
         config_manager.save_skydive_planner_model("")
         self.assertEqual(config_manager.get_skydive_planner_model(), config_manager.DEFAULT_SKYDIVE_PLANNER_MODEL)
 
+        self.assertEqual(config_manager.get_skydive_speed(), "balanced")
+        config_manager.save_skydive_speed("deliberate")
+        self.assertEqual(config_manager.get_skydive_speed(), "deliberate")
+        config_manager.save_skydive_speed("fast")
+        self.assertEqual(config_manager.get_skydive_speed(), "fast")
+        config_manager.save_skydive_speed("bogus")
+        self.assertEqual(config_manager.get_skydive_speed(), "balanced")
+
 
 class MemoryDatabaseTests(unittest.TestCase):
     def setUp(self):
@@ -800,6 +808,40 @@ class SkydiveCoreTests(unittest.TestCase):
         d4 = router.on_partial("stop", skydive_active=True, task_running=True)
         self.assertEqual(d4["kind"], "stop")
 
+    def test_ai_cursor_emission_and_speed_cycling(self):
+        from core.skydive_executor import SkydiveExecutor
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        cursors = []
+        ctrl.on_cursor_move = cursors.append
+        self.assertEqual(ctrl.speed, "balanced")
+        self.assertEqual(ctrl.cycle_speed(), "fast")
+        self.assertEqual(ctrl.cycle_speed(), "deliberate")
+        self.assertEqual(ctrl.cycle_speed(), "balanced")
+
+        class FakeDriver:
+            def click(self, target, button="left", clicks=1):
+                return screenact.Act(ok=True, action="click")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def type_text(self, text, target=None, clear_first=False): return screenact.Act(ok=True, action="type")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ex = SkydiveExecutor(ctrl, driver=FakeDriver())
+        try:
+            ctrl.set_speed("fast", persist=False)
+            res = ex.submit({"action": "click", "x": 500, "y": 500, "intent": "act"}).result(timeout=2)
+            self.assertTrue(res["ok"])
+            self.assertEqual(len(cursors), 1)
+            self.assertEqual(cursors[0]["duration_ms"], 90)
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
@@ -897,24 +939,29 @@ class SkydiveOverlayQtTests(unittest.TestCase):
             overlay.add_annotation(
                 {"aid": "a2", "kind": "ring", "x": 450, "y": 300, "label": "Here", "color": "green", "ttl_s": 5.0}
             )
+            overlay.move_ai_cursor({"x": 450, "y": 300, "label": "Click Here", "color": "green", "duration_ms": 120})
         self.assertEqual(overlay.annotation_count(), 2)
+        self.assertIsNotNone(overlay._ai_cursor)
         self.assertLessEqual(len(overlay._items[0]["label"]), 64)
         self.assertFalse(overlay._dirty_rect().isEmpty())
         pm = overlay.grab()
         self.assertFalse(pm.isNull())
         overlay.clear_annotations()
         self.assertEqual(overlay.annotation_count(), 0)
+        self.assertIsNone(overlay._ai_cursor)
         overlay.close()
 
         bar = SkydiveFloatingBar()
         requested = []
         mutes = []
         channels = []
+        speeds = []
         submitted = []
         stops = []
         bar.mode_requested.connect(requested.append)
         bar.mic_mute_toggled.connect(mutes.append)
         bar.channel_toggled.connect(lambda: channels.append(True))
+        bar.speed_cycle_requested.connect(lambda: speeds.append(True))
         bar.text_submitted.connect(submitted.append)
         bar.stop_requested.connect(lambda: stops.append(True))
         bar.set_state({
@@ -940,12 +987,15 @@ class SkydiveOverlayQtTests(unittest.TestCase):
 
         bar._btn_channel.click()
         self.assertEqual(channels, [True])
+        bar._btn_speed.click()
+        self.assertEqual(speeds, [True])
         bar._btn_mic.click()
         self.assertEqual(mutes, [True])
-        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "input_channel": "text", "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
+        bar.set_state({"mode": "auto", "effective_mode": "guide", "paused": True, "muted": True, "input_channel": "text", "speed": "fast", "screen_sharing": True, "stream_target": "Gemini Live", "caption": "Paused"})
         self.assertIn("SCREEN PRIVATE", bar._share_pill.text())
         self.assertEqual(bar._btn_mic.text(), "MIC MUTED")
         self.assertEqual(bar._btn_channel.text(), "TEXT")
+        self.assertEqual(bar._btn_speed.text(), "SPD:FAST")
         self.assertTrue(bar._quick_input.isVisible())
         bar._quick_input.setText("scroll down")
         bar._submit_quick_input()

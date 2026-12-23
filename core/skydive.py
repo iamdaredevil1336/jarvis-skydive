@@ -30,8 +30,12 @@ from PIL import Image
 
 from memory.config_manager import (
     SKYDIVE_MODES,
+    SKYDIVE_SPEEDS,
+    SKYDIVE_SPEED_PROFILES,
     get_skydive_mode,
+    get_skydive_speed,
     save_skydive_mode,
+    save_skydive_speed,
 )
 
 # Windows virtual-key codes released during emergency stop so an interrupted
@@ -277,6 +281,7 @@ class SkydiveState:
     transcript: str = ""
     muted: bool = False
     input_channel: str = "voice"  # "voice" | "text"
+    speed: str = "balanced"  # "deliberate" | "balanced" | "fast"
     active_task: str = ""
 
 
@@ -304,7 +309,8 @@ class SkydiveController:
                 mode = "off"
         self._lock = threading.RLock()
         eff = "guide" if mode == "auto" else mode
-        self._state = SkydiveState(mode=mode, effective_mode=eff)
+        init_speed = get_skydive_speed() if persist_fn is not None else "balanced"
+        self._state = SkydiveState(mode=mode, effective_mode=eff, speed=init_speed)
         self._persist_fn = persist_fn
         self._last_nonzero_mode = mode if mode != "off" else "auto"
 
@@ -318,6 +324,7 @@ class SkydiveController:
         self.on_state_change: Callable[[dict], None] | None = None
         self.on_annotate: Callable[[dict], None] | None = None
         self.on_clear_annotations: Callable[[], None] | None = None
+        self.on_cursor_move: Callable[[dict], None] | None = None
         self.on_panic: Callable[[str], None] | None = None
 
     def snapshot(self) -> dict:
@@ -335,6 +342,7 @@ class SkydiveController:
                 "transcript": self._state.transcript,
                 "muted": self._state.muted,
                 "input_channel": self._state.input_channel,
+                "speed": self._state.speed,
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
@@ -548,6 +556,65 @@ class SkydiveController:
         with self._lock:
             nxt = "text" if self._state.input_channel == "voice" else "voice"
         return self.set_input_channel(nxt)
+
+    @property
+    def speed(self) -> str:
+        with self._lock:
+            return self._state.speed
+
+    def speed_profile(self) -> dict[str, float | int]:
+        with self._lock:
+            s = self._state.speed
+        return dict(SKYDIVE_SPEED_PROFILES.get(s, SKYDIVE_SPEED_PROFILES["balanced"]))
+
+    def set_speed(self, speed: str, *, persist: bool = True) -> str:
+        s = str(speed or "balanced").strip().lower()
+        if s not in SKYDIVE_SPEEDS:
+            s = "balanced"
+        with self._lock:
+            if self._state.speed == s:
+                return s
+            self._state.speed = s
+            snap = self.snapshot()
+        if persist and self._persist_fn is not None:
+            try:
+                save_skydive_speed(s)
+            except Exception:
+                pass
+        self._emit_state(snap)
+        return s
+
+    def cycle_speed(self) -> str:
+        with self._lock:
+            cur = self._state.speed
+        idx = SKYDIVE_SPEEDS.index(cur) if cur in SKYDIVE_SPEEDS else 1
+        return self.set_speed(SKYDIVE_SPEEDS[(idx + 1) % len(SKYDIVE_SPEEDS)])
+
+    def emit_ai_cursor(
+        self,
+        x: int,
+        y: int,
+        *,
+        label: str = "",
+        color: str = "green",
+        duration_ms: int | None = None,
+    ) -> None:
+        """Notify the overlay to fly the separate AI cursor to logical desktop `(x, y)`."""
+        prof = self.speed_profile()
+        dur = int(prof["cursor_fly_ms"] if duration_ms is None else duration_ms)
+        cb = self.on_cursor_move
+        if cb is not None:
+            try:
+                cb({
+                    "x": int(x),
+                    "y": int(y),
+                    "label": str(label or "")[:40],
+                    "color": str(color or "green"),
+                    "duration_ms": max(40, dur),
+                    "ttl_s": 4.0,
+                })
+            except Exception:
+                pass
 
     def pause(self, reason: str = "human_override") -> dict:
         with self._lock:

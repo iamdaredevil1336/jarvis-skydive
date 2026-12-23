@@ -260,6 +260,10 @@ class SkydiveExecutor:
             prefix = "DRY-RUN: " if eff_mode == "dry_run" else ""
             lbl = f"{prefix}{cmd.get('label') or cmd.get('target') or action.upper()}".strip()
             lx, ly, lw, lh = self._resolve_geometry(cmd)
+            cx = lx + (lw // 2 if lw > 0 else 0)
+            cy = ly + (lh // 2 if lh > 0 else 0)
+            if hasattr(self.controller, "emit_ai_cursor"):
+                self.controller.emit_ai_cursor(cx, cy, label=lbl, color=color)
             self._send_overlay({"kind": "ring" if (lw <= 0 or lh <= 0) else "box", "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": cmd.get("step")})
             return {"ok": True, "action": action, "mode": eff_mode, "simulated": eff_mode == "dry_run", "guided_only": eff_mode == "guide"}
 
@@ -278,9 +282,26 @@ class SkydiveExecutor:
         if verdict.decision == "deny":
             return {"ok": False, "action": action, "target_origin": target_origin, "safety_decision": "deny", "error": verdict.reason}
 
+        speed_prof = self.controller.speed_profile() if hasattr(self.controller, "speed_profile") else {"cursor_fly_ms": 220, "pre_action_delay_s": 0.10, "drag_duration_s": 0.40}
+
         def _perform() -> str:
             if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
                 return outcome.failed("skydive_executor", "Cancelled or paused before input.")
+            if pt is not None and hasattr(self.controller, "emit_ai_cursor"):
+                self.controller.emit_ai_cursor(
+                    int(pt.x),
+                    int(pt.y),
+                    label=str(cmd.get("label") or cmd.get("target_text") or action),
+                    color="green",
+                    duration_ms=int(speed_prof["cursor_fly_ms"]),
+                )
+            delay_s = float(speed_prof.get("pre_action_delay_s", 0.0) or 0.0)
+            if pt is not None and delay_s > 0.01:
+                deadline = time.monotonic() + min(1.0, delay_s)
+                while time.monotonic() < deadline:
+                    if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
+                        return outcome.failed("skydive_executor", "Cancelled during pre-action flight.")
+                    time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             self.controller.begin_ai_action(settle_s=0.6)
             end_pos: tuple[int, int] | None = None
             try:

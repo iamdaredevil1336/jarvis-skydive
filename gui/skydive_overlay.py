@@ -20,8 +20,8 @@ import sys
 import time
 import uuid
 
-from PyQt6.QtCore import QPoint, QRect, QRectF, Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QColor, QFont, QPainter, QPen
+from PyQt6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QPainter, QPen, QPolygonF
 from PyQt6.QtWidgets import (
     QApplication,
     QHBoxLayout,
@@ -81,10 +81,11 @@ class SkydiveAnnotationOverlay(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._items: list[dict] = []
+        self._ai_cursor: dict | None = None
         self._desktop_rect: tuple[int, int, int, int] = virtual_logical_rect()
         self._prev_dirty: QRect = QRect()
         self._tick = QTimer(self)
-        self._tick.setInterval(140)
+        self._tick.setInterval(20)
         self._tick.timeout.connect(self._on_tick)
 
     def showEvent(self, event):
@@ -124,10 +125,57 @@ class SkydiveAnnotationOverlay(QWidget):
 
     def clear_annotations(self) -> None:
         self._items.clear()
+        self._ai_cursor = None
         self._prev_dirty = QRect()
         self._tick.stop()
         if self.isVisible():
             self.hide()
+
+    def move_ai_cursor(self, payload: dict) -> None:
+        """Animate the separate AI cursor flying smoothly toward `(x, y)`."""
+        now = time.monotonic()
+        tx = float(payload.get("x", 0))
+        ty = float(payload.get("y", 0))
+        dur_s = max(0.04, float(payload.get("duration_ms", 220)) / 1000.0)
+        ttl_s = max(0.5, float(payload.get("ttl_s", 4.0)))
+        if self._ai_cursor is not None:
+            sx, sy = self._current_cursor_pos(now)
+        else:
+            dl, dt, dw, dh = self._desktop_rect
+            sx, sy = float(dl + dw // 2), float(dt + 24)
+        self._ai_cursor = {
+            "from_x": sx,
+            "from_y": sy,
+            "x": sx,
+            "y": sy,
+            "to_x": tx,
+            "to_y": ty,
+            "start": now,
+            "dur_s": dur_s,
+            "expires": now + dur_s + ttl_s,
+            "label": str(payload.get("label") or "").strip()[:36],
+            "color": str(payload.get("color") or "green"),
+        }
+        self._sync_geometry()
+        if not self.isVisible():
+            self.show()
+            apply_exclude_from_capture(self)
+        if not self._tick.isActive():
+            self._tick.start()
+        self._update_dirty()
+
+    def _current_cursor_pos(self, now: float | None = None) -> tuple[float, float]:
+        cur = self._ai_cursor
+        if cur is None:
+            return 0.0, 0.0
+        ref = time.monotonic() if now is None else now
+        t = min(1.0, max(0.0, (ref - cur["start"]) / max(0.01, cur["dur_s"])))
+        eased = 1.0 - (1.0 - t) ** 3  # smooth ease-out cubic flight
+        cx = cur["from_x"] + (cur["to_x"] - cur["from_x"]) * eased
+        cy = cur["from_y"] + (cur["to_y"] - cur["from_y"]) * eased
+        cur["x"] = cx
+        cur["y"] = cy
+        return cx, cy
 
     def _to_widget_rect(self, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
         """Map desktop logical coords (including negative multi-monitor origins) into widget Qt space."""
@@ -144,8 +192,8 @@ class SkydiveAnnotationOverlay(QWidget):
         )
 
     def _dirty_rect(self) -> QRect:
-        """Tight widget-space rect covering all active boxes, rings, and badges."""
-        if not self._items:
+        """Tight widget-space rect covering all active boxes, rings, badges, and AI cursor."""
+        if not self._items and self._ai_cursor is None:
             return QRect()
         union = QRect()
         for it in self._items:
@@ -156,6 +204,11 @@ class SkydiveAnnotationOverlay(QWidget):
             # Generous padding for ring radius + callout badge pill.
             r = QRect(lx - 60, ly - 56, w + 420, h + 112)
             union = r if union.isNull() else union.united(r)
+        if self._ai_cursor is not None:
+            cx, cy = self._current_cursor_pos()
+            fx, fy, _, _ = self._to_widget_rect(cx, cy, 0, 0)
+            rc = QRect(int(fx) - 48, int(fy) - 48, 320, 110)
+            union = rc if union.isNull() else union.united(rc)
         return union.intersected(self.rect())
 
     def _update_dirty(self) -> None:
@@ -187,7 +240,9 @@ class SkydiveAnnotationOverlay(QWidget):
     def _on_tick(self) -> None:
         now = time.monotonic()
         self._items = [it for it in self._items if it["expires"] > now]
-        if not self._items:
+        if self._ai_cursor is not None and self._ai_cursor["expires"] <= now:
+            self._ai_cursor = None
+        if not self._items and self._ai_cursor is None:
             self._prev_dirty = QRect()
             self._tick.stop()
             self.hide()
@@ -195,7 +250,7 @@ class SkydiveAnnotationOverlay(QWidget):
         self._update_dirty()
 
     def paintEvent(self, event):
-        if not self._items:
+        if not self._items and self._ai_cursor is None:
             return
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -257,6 +312,41 @@ class SkydiveAnnotationOverlay(QWidget):
                 p.setPen(QColor(C.WHITE))
                 p.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge_text)
 
+        if self._ai_cursor is not None:
+            cur = self._ai_cursor
+            cx, cy = self._current_cursor_pos(now)
+            px_pos, py_pos, _, _ = self._to_widget_rect(cx, cy, 0, 0)
+            ccol = _palette_for_color(cur["color"])
+            pulse = 0.78 + 0.22 * abs((now * 3.0) % 2.0 - 1.0)
+            p.setPen(QPen(with_alpha(ccol, 0.9 * pulse), 2.0))
+            p.setBrush(with_alpha(ccol, 0.14))
+            p.drawEllipse(QPoint(int(px_pos), int(py_pos)), 16, 16)
+
+            arrow = QPolygonF([
+                QPointF(px_pos, py_pos),
+                QPointF(px_pos + 6.0, py_pos + 21.0),
+                QPointF(px_pos + 11.0, py_pos + 14.0),
+                QPointF(px_pos + 19.0, py_pos + 14.0),
+            ])
+            p.setPen(QPen(QColor(C.WHITE), 1.6))
+            p.setBrush(ccol)
+            p.drawPolygon(arrow)
+
+            tag = f"AI · {cur['label']}" if cur.get("label") else "AI"
+            f = px_font(10, QFont.Weight.Bold)
+            p.setFont(f)
+            fm = p.fontMetrics()
+            tw = fm.horizontalAdvance(tag) + 12
+            th = fm.height() + 6
+            tx = max(6, min(self.width() - tw - 6, int(px_pos + 20)))
+            ty = max(6, min(self.height() - th - 6, int(py_pos + 18)))
+            tag_rect = QRectF(tx, ty, tw, th)
+            p.setPen(QPen(ccol, 1.3))
+            p.setBrush(qcol(C.PANEL, 236))
+            p.drawPolygon(chamfer(tag_rect, 5.0))
+            p.setPen(QColor(C.WHITE))
+            p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
+
         p.end()
 
 
@@ -267,6 +357,7 @@ class SkydiveFloatingBar(QWidget):
     pause_toggled = pyqtSignal(bool)
     mic_mute_toggled = pyqtSignal(bool)
     channel_toggled = pyqtSignal()
+    speed_cycle_requested = pyqtSignal()
     text_submitted = pyqtSignal(str)
     stop_requested = pyqtSignal()
 
@@ -286,6 +377,7 @@ class SkydiveFloatingBar(QWidget):
         self._paused = False
         self._muted = False
         self._input_channel = "voice"
+        self._speed = "balanced"
         self._screen_sharing = False
         self._stream_target = ""
         self._drag_offset: QPoint | None = None
@@ -322,6 +414,8 @@ class SkydiveFloatingBar(QWidget):
         self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
         self._btn_channel = self._mk_btn("VOICE", lambda: self.channel_toggled.emit())
         self._btn_channel.setToolTip("Switch Voice / Text mode in same session  [Ctrl+D]")
+        self._btn_speed = self._mk_btn("SPD:BAL", lambda: self.speed_cycle_requested.emit())
+        self._btn_speed.setToolTip("Cycle action speed: Deliberate → Balanced → Fast")
         self._btn_mic = self._mk_btn("MIC ON", self._emit_mic_toggle)
         self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
         self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
@@ -332,6 +426,7 @@ class SkydiveFloatingBar(QWidget):
             self._btn_act,
             self._btn_dry,
             self._btn_channel,
+            self._btn_speed,
             self._btn_mic,
             self._btn_pause,
             self._btn_stop,
@@ -423,6 +518,9 @@ class SkydiveFloatingBar(QWidget):
         if "input_channel" in state:
             ch = str(state.get("input_channel") or "voice").strip().lower()
             self._input_channel = "text" if ch == "text" else "voice"
+        if "speed" in state:
+            sp = str(state.get("speed") or "balanced").strip().lower()
+            self._speed = sp if sp in ("deliberate", "balanced", "fast") else "balanced"
         self._screen_sharing = bool(state.get("screen_sharing", False)) and not self._paused and self._mode != "off"
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
@@ -500,6 +598,12 @@ class SkydiveFloatingBar(QWidget):
             f"QPushButton:hover {{ color: {C.WHITE}; }}"
         )
         self._quick_input.setVisible(is_text and self._mode != "off")
+        sp_tag = {"deliberate": "SPD:DELIB", "balanced": "SPD:BAL", "fast": "SPD:FAST"}.get(self._speed, "SPD:BAL")
+        self._btn_speed.setText(sp_tag)
+        self._btn_speed.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.TEXT_MED}; border: 1px solid {C.BORDER_B}; padding: 0 7px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
         self._btn_mic.setText("MIC MUTED" if self._muted else "MIC ON")
         mic_col = C.RED if self._muted else C.GREEN
         self._btn_mic.setStyleSheet(

@@ -425,6 +425,14 @@ class JarvisUI:
     def on_skydive_channel_toggle(self, cb):
         self._win.on_skydive_channel_toggle = cb
 
+    @property
+    def on_skydive_speed_cycle(self):
+        return self._win.on_skydive_speed_cycle
+
+    @on_skydive_speed_cycle.setter
+    def on_skydive_speed_cycle(self, cb):
+        self._win.on_skydive_speed_cycle = cb
+
     def set_skydive_state(self, state: dict) -> None:
         """Thread-safe: update floating Skydive bar and drawer badge."""
         self._win._skydive_state_sig.emit(dict(state or {}))
@@ -432,6 +440,10 @@ class JarvisUI:
     def show_skydive_annotation(self, payload: dict) -> None:
         """Thread-safe: render a click-through HUD box/ring annotation on screen."""
         self._win._skydive_annot_sig.emit(dict(payload or {}))
+
+    def show_skydive_cursor(self, payload: dict) -> None:
+        """Thread-safe: animate separate AI cursor flying to target."""
+        self._win._skydive_cursor_sig.emit(dict(payload or {}))
 
     def clear_skydive_annotations(self) -> None:
         """Thread-safe: clear all Skydive screen annotations."""
