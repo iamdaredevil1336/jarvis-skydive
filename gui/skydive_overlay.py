@@ -654,11 +654,19 @@ class SkydiveFloatingBar(QWidget):
         self._stream_target = str(state.get("stream_target") or "") if self._screen_sharing else ""
         caption = str(state.get("caption") or "").strip()
         self._caption.setText(caption if caption else "Ctrl+Shift+Space · 2×Esc Panic")
+        dry_steps = list(state.get("dry_run_steps") or [])
         step = str(state.get("current_step") or "").strip()
-        if not step and caption:
-            step = caption
-        step_disp = (step[:45] + "...") if len(step) > 48 else step
-        self._step_lbl.setText(f"STEP: {step_disp}" if step_disp else "STEP: Idle")
+        if dry_steps and self._effective_mode == "dry_run":
+            plan_txt = f"PLAN ({len(dry_steps)}): " + " → ".join(f"#{i + 1} {s}" for i, s in enumerate(dry_steps))
+            step_disp = (plan_txt[:45] + "...") if len(plan_txt) > 48 else plan_txt
+            self._step_lbl.setText(step_disp)
+            self._step_lbl.setToolTip("\n".join(f"#{i + 1}: {s}" for i, s in enumerate(dry_steps)))
+        else:
+            if not step and caption:
+                step = caption
+            step_disp = (step[:45] + "...") if len(step) > 48 else step
+            self._step_lbl.setText(f"STEP: {step_disp}" if step_disp else "STEP: Idle")
+            self._step_lbl.setToolTip("")
         transcript = " ".join(str(state.get("transcript") or "").split())
         if transcript:
             t_disp = ("..." + transcript[-58:]) if len(transcript) > 61 else transcript

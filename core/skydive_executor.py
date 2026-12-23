@@ -240,6 +240,8 @@ class SkydiveExecutor:
                 self.on_clear()
             elif self.controller.on_clear_annotations:
                 self.controller.on_clear_annotations()
+            if hasattr(self.controller, "clear_dry_run_plan"):
+                self.controller.clear_dry_run_plan()
             return {"ok": True, "action": "clear_highlights"}
 
         if action in _OVERLAY_VERBS:
@@ -254,19 +256,34 @@ class SkydiveExecutor:
             confirm_required=bool(cmd.get("confirm_required", False)),
         )
 
-        # In guide or dry_run, convert pointer/input commands to overlay guidance/preview.
+        # In guide or dry_run, convert pointer/input commands to overlay guidance/preview (zero OS input).
         if eff_mode in ("guide", "dry_run"):
             default_col = getattr(self.controller, "guide_color", "cyan")
             color = "amber" if eff_mode == "dry_run" else str(cmd.get("color") or default_col or "cyan")
             prefix = "DRY-RUN: " if eff_mode == "dry_run" else ""
-            lbl = f"{prefix}{cmd.get('label') or cmd.get('target') or action.upper()}".strip()
-            lx, ly, lw, lh = self._resolve_geometry(cmd)
-            cx = lx + (lw // 2 if lw > 0 else 0)
-            cy = ly + (lh // 2 if lh > 0 else 0)
-            if hasattr(self.controller, "emit_ai_cursor"):
-                self.controller.emit_ai_cursor(cx, cy, label=lbl, color=color)
-            self._send_overlay({"kind": "ring" if (lw <= 0 or lh <= 0) else "box", "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": cmd.get("step")})
-            return {"ok": True, "action": action, "mode": eff_mode, "simulated": eff_mode == "dry_run", "guided_only": eff_mode == "guide"}
+            detail = cmd.get("label") or cmd.get("target") or cmd.get("target_text") or cmd.get("keys") or cmd.get("text") or action.upper()
+            lbl = f"{prefix}{detail}".strip()
+            step_num = cmd.get("step")
+            if eff_mode == "dry_run" and hasattr(self.controller, "append_dry_run_step"):
+                auto_idx = self.controller.append_dry_run_step(f"{action.upper()} {detail}".strip())
+                if step_num is None:
+                    step_num = auto_idx
+            if action == "drag" and cmd.get("end_x") is not None and cmd.get("end_y") is not None:
+                cs = str(cmd.get("coord_space") or "normalized")
+                lx, ly, _, _ = self._resolve_geometry(cmd)
+                ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), coord_space=cs)
+                if hasattr(self.controller, "emit_ai_cursor"):
+                    self.controller.emit_ai_cursor(ex, ey, label=lbl, color=color)
+                self._send_overlay({"kind": "arrow", "x": lx, "y": ly, "x2": ex, "y2": ey, "w": 0, "h": 0, "label": lbl, "color": color, "step": step_num})
+            else:
+                lx, ly, lw, lh = self._resolve_geometry(cmd)
+                cx = lx + (lw // 2 if lw > 0 else 0)
+                cy = ly + (lh // 2 if lh > 0 else 0)
+                if hasattr(self.controller, "emit_ai_cursor"):
+                    self.controller.emit_ai_cursor(cx, cy, label=lbl, color=color)
+                kind = "note" if action in ("type", "press", "open", "focus_app", "scroll") else ("ring" if (lw <= 0 or lh <= 0) else "box")
+                self._send_overlay({"kind": kind, "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": step_num})
+            return {"ok": True, "action": action, "mode": eff_mode, "step": step_num, "simulated": eff_mode == "dry_run", "guided_only": eff_mode == "guide"}
 
         allowed, reason = self.controller.can_act(intent=str(cmd.get("intent") or "act"))
         if not allowed:
@@ -427,19 +444,27 @@ class SkydiveExecutor:
     def _emit_overlay_cmd(self, cmd: dict) -> dict[str, Any]:
         action = cmd["action"]
         cs = str(cmd.get("coord_space") or "normalized")
-        default_col = getattr(self.controller, "guide_color", "cyan")
+        is_dry = getattr(self.controller, "effective_mode", "") == "dry_run" or getattr(self.controller, "mode", "") == "dry_run"
+        default_col = "amber" if is_dry else getattr(self.controller, "guide_color", "cyan")
         color = str(cmd.get("color") or default_col or "cyan")
+        raw_lbl = str(cmd.get("label") or cmd.get("text") or "").strip()
+        lbl = f"DRY-RUN: {raw_lbl}" if (is_dry and not raw_lbl.startswith("DRY-RUN:")) else raw_lbl
+        step_num = cmd.get("step")
+        if is_dry and hasattr(self.controller, "append_dry_run_step"):
+            auto_idx = self.controller.append_dry_run_step(f"{action.upper()} {raw_lbl}".strip())
+            if step_num is None:
+                step_num = auto_idx
         if action == "arrow":
             x1, y1, _, _ = normalized_to_logical(float(cmd["x1"]), float(cmd["y1"]), coord_space=cs)
             x2, y2, _, _ = normalized_to_logical(float(cmd["x2"]), float(cmd["y2"]), coord_space=cs)
-            payload = {"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "w": 0, "h": 0, "label": str(cmd.get("label") or ""), "color": color, "step": cmd.get("step"), "aid": cmd.get("aid")}
+            payload = {"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "w": 0, "h": 0, "label": lbl, "color": color, "step": step_num, "aid": cmd.get("aid")}
         elif action == "circle":
             r = float(cmd.get("r") or 28.0)
             lx, ly, lw, lh = normalized_to_logical(float(cmd.get("x", 500)), float(cmd.get("y", 500)), r * 2, r * 2, coord_space=cs)
-            payload = {"kind": "ring", "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or ""), "color": color, "step": cmd.get("step"), "aid": cmd.get("aid")}
+            payload = {"kind": "ring", "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": step_num, "aid": cmd.get("aid")}
         else:
             lx, ly, lw, lh = self._resolve_geometry(cmd)
             kind = "ring" if action == "point" else ("note" if action == "note" else "box")
-            payload = {"kind": kind, "x": lx, "y": ly, "w": lw, "h": lh, "label": str(cmd.get("label") or cmd.get("text") or ""), "color": color, "step": cmd.get("step"), "aid": cmd.get("aid")}
+            payload = {"kind": kind, "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": step_num, "aid": cmd.get("aid")}
         self._send_overlay(payload)
-        return {"ok": True, "action": action, "payload": payload}
+        return {"ok": True, "action": action, "simulated": is_dry, "payload": payload}

@@ -283,6 +283,7 @@ class SkydiveState:
     input_channel: str = "voice"  # "voice" | "text"
     speed: str = "balanced"  # "deliberate" | "balanced" | "fast"
     guide_color: str = "cyan"
+    dry_run_steps: list[str] = field(default_factory=list)
     active_task: str = ""
 
 
@@ -345,6 +346,7 @@ class SkydiveController:
                 "input_channel": self._state.input_channel,
                 "speed": self._state.speed,
                 "guide_color": self._state.guide_color,
+                "dry_run_steps": list(self._state.dry_run_steps),
                 "active_task": self._state.active_task,
                 "active": self._state.mode != "off",
             }
@@ -462,8 +464,11 @@ class SkydiveController:
                 self._human_watch_until = 0.0
                 self._state.caption = ""
                 self._state.current_step = ""
+                self._state.dry_run_steps = []
                 self._state.screen_sharing = False
                 self._state.stream_target = ""
+            elif m != "dry_run" and self._state.effective_mode != "dry_run":
+                self._state.dry_run_steps = []
             snap = self.snapshot()
         if persist and self._persist_fn is not None:
             try:
@@ -616,6 +621,23 @@ class SkydiveController:
             cur = self._state.guide_color
         idx = self.GUIDE_COLORS.index(cur) if cur in self.GUIDE_COLORS else 0
         return self.set_guide_color(self.GUIDE_COLORS[(idx + 1) % len(self.GUIDE_COLORS)])
+
+    def append_dry_run_step(self, step_text: str) -> int:
+        clean = str(step_text or "").strip()[:100]
+        with self._lock:
+            self._state.dry_run_steps = (self._state.dry_run_steps + [clean])[-12:]
+            idx = len(self._state.dry_run_steps)
+            snap = self.snapshot()
+        self._emit_state(snap)
+        return idx
+
+    def clear_dry_run_plan(self) -> None:
+        with self._lock:
+            if not self._state.dry_run_steps:
+                return
+            self._state.dry_run_steps = []
+            snap = self.snapshot()
+        self._emit_state(snap)
 
     def emit_ai_cursor(
         self,

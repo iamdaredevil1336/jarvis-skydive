@@ -842,6 +842,44 @@ class SkydiveCoreTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_dry_run_plan_preview_sends_zero_os_input(self):
+        from core.skydive_executor import SkydiveExecutor
+
+        class FailIfCalledDriver:
+            def click(self, *a, **kw): raise AssertionError("click must never run in dry_run")
+            def double_click(self, *a, **kw): raise AssertionError("double_click must never run in dry_run")
+            def right_click(self, *a, **kw): raise AssertionError("right_click must never run in dry_run")
+            def move(self, *a, **kw): raise AssertionError("move must never run in dry_run")
+            def drag(self, *a, **kw): raise AssertionError("drag must never run in dry_run")
+            def scroll(self, *a, **kw): raise AssertionError("scroll must never run in dry_run")
+            def type_text(self, *a, **kw): raise AssertionError("type must never run in dry_run")
+            def press(self, *a, **kw): raise AssertionError("press must never run in dry_run")
+            def focus_app(self, *a, **kw): raise AssertionError("focus_app must never run in dry_run")
+            def open_target(self, *a, **kw): raise AssertionError("open must never run in dry_run")
+
+        ctrl = SkydiveController(initial_mode="dry_run", persist_fn=None)
+        annots = []
+        ctrl.on_annotate = annots.append
+        ex = SkydiveExecutor(ctrl, driver=FailIfCalledDriver())
+        try:
+            cmds = [
+                {"action": "open", "target": "Notepad"},
+                {"action": "click", "x": 300, "y": 400, "label": "Editor"},
+                {"action": "type", "text": "hello"},
+                {"action": "drag", "x": 100, "y": 100, "end_x": 500, "end_y": 500, "label": "Select"},
+                {"action": "press", "keys": "ctrl+s"},
+            ]
+            for c in cmds:
+                r = ex.submit(c).result(timeout=2)
+                self.assertTrue(r["ok"])
+                self.assertTrue(r["simulated"])
+            self.assertEqual(len(annots), 5)
+            self.assertTrue(all(a["color"] == "amber" for a in annots))
+            self.assertTrue(all(a["label"].startswith("DRY-RUN:") for a in annots))
+            self.assertEqual(len(ctrl.snapshot()["dry_run_steps"]), 5)
+        finally:
+            ex.shutdown()
+
     def test_watcher_start_stop(self):
         polled = []
         watcher = SkydiveWatcher(
