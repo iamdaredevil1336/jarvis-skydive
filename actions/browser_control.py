@@ -1525,6 +1525,12 @@ def browser_control(
 
     if action == "close_all":
         result = _registry.close_all()
+        try:
+            from core.app_adapters import _CHROME
+            if _CHROME.close_desktop().get("ok"):
+                result = outcome.done("browser_control", action="close_all", browser="chrome", verified=True)
+        except Exception:
+            pass
         _log(player, result)
         return result
 
@@ -1543,8 +1549,35 @@ def browser_control(
         return result
 
     if action == "close":
-        target = browser or _registry._active_browser
-        result = _registry.close_one(target) if target else "No browser specified."
+        target = browser or _registry._active_browser or "chrome"
+        if _registry.has(target):
+            result = _registry.close_one(target)
+        else:
+            result = ""
+        if target in ("chrome", None):
+            try:
+                from core.app_adapters import _CHROME
+                dres = _CHROME.close_desktop()
+                if dres.get("ok"):
+                    result = outcome.done(
+                        "browser_control",
+                        action="close",
+                        browser="chrome",
+                        backend="chrome_desktop",
+                        closed_windows=dres.get("closed_windows", 1),
+                        verified=True,
+                    )
+                elif not result:
+                    result = outcome.failed(
+                        "browser_control",
+                        str(dres.get("error") or "Google Chrome is not open or could not be closed."),
+                        browser="chrome",
+                    )
+            except Exception as e:
+                if not result:
+                    result = outcome.failed("browser_control", f"Failed to close Chrome: {e}")
+        elif not result:
+            result = _registry.close_one(target)
         _log(player, result)
         return result
 

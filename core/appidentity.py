@@ -260,46 +260,16 @@ _OWN_EXES: Optional[set[str]] = None
 
 
 def own_exes(chain: Optional[set[int]] = None) -> set[str]:
-    """The executable files this assistant is running from, lowercased.
+    """The executable files belonging to the assistant itself, lowercased.
 
-    Cached for the life of the process, because it cannot change: our own
-    binaries do not move while we are running out of them. That matters —
-    reading `.exe` for every process on the machine is most of the cost of
-    working out what is ours, and it should be paid once rather than on every
-    request to close something.
+    Uses `self_exes()` (process + ancestors + `sys.executable`), NOT child
+    applications launched via `open_app` / `browser_control`, so opening Chrome
+    never permanently marks `chrome.exe` un-closable.
     """
     global _OWN_EXES
     if _OWN_EXES is not None:
         return _OWN_EXES
-    if not _PSUTIL:
-        _OWN_EXES = set()
-        return _OWN_EXES
-
-    # sys.executable goes in unconditionally, before anything is scanned.
-    #
-    # Everything else here depends on reading the process table, and a read can
-    # fail: AccessDenied on a process, a parent that exits mid-walk, a chain
-    # that comes back short. Every one of those failure modes silently SHRINKS
-    # the protected set, and the thing it can shrink away is the interpreter
-    # running this code.
-    #
-    # This one line cannot fail and cannot be raced. It was added after a
-    # regression run in which `close_app("python")` answered `status=done` —
-    # the guard held on every attempt to reproduce it, which is exactly why it
-    # needed a floor that does not depend on reproducing anything.
-    found: set[str] = set()
-    if sys.executable:
-        found.add(os.path.normcase(sys.executable))
-    for pid in (chain or _chain_pids()):
-        try:
-            exe = psutil.Process(pid).exe()
-            if exe:
-                found.add(os.path.normcase(exe))
-        except Exception:
-            # A permission error, or a process that exited between the two
-            # calls. Either way it is one fewer path to compare against.
-            continue
-    _OWN_EXES = found
+    _OWN_EXES = set(self_exes())
     return _OWN_EXES
 
 
@@ -449,11 +419,12 @@ def own_pids() -> set[int]:
     so the guard degrades to "never close literally myself" rather than to
     "close anything".
     """
-    pids = _chain_pids()
+    pids = _ancestor_pids()
     if not _PSUTIL:
         return pids
 
-    # The siblings, found by executable — see own_exes().
+    # Protect every sibling running the assistant's own executable (python,
+    # pythonw, packaged binary) without shielding launched GUI apps like Chrome.
     our_exes = own_exes(pids)
     if our_exes:
         try:

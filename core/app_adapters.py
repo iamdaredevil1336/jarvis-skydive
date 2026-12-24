@@ -705,6 +705,51 @@ class ChromeAdapter:
                 return res
         return {"ok": False, "error": err or f"Could not switch to tab {target!r}."}
 
+    def close_desktop(self, *, timeout_s: float = 5.0) -> dict[str, Any]:
+        """Politely close all open Normal Chrome windows via WM_CLOSE and verify they closed."""
+        wins = _find_chrome_windows()
+        if not wins:
+            return {"ok": False, "already_closed": True, "error": "Google Chrome is not open."}
+
+        closed_req = 0
+        if platform.system() == "Windows":
+            try:
+                import ctypes
+
+                user32 = ctypes.WinDLL("user32", use_last_error=False)
+                WM_CLOSE = 0x0010
+                for hwnd, _title, _rect in wins:
+                    if user32.PostMessageW(int(hwnd), WM_CLOSE, 0, 0):
+                        closed_req += 1
+            except Exception as exc:
+                return {"ok": False, "error": f"Failed to send close message to Chrome: {exc}"}
+        else:
+            from actions import computer_control
+            r = computer_control._close_app("chrome")
+            ok = "status=done" in str(r)
+            return {"ok": ok, "backend": "chrome_desktop", "detail": str(r), "error": "" if ok else str(r)}
+
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        while time.monotonic() < deadline:
+            rem = _find_chrome_windows()
+            if not rem:
+                return {
+                    "ok": True,
+                    "verified": True,
+                    "backend": "chrome_desktop",
+                    "closed_windows": closed_req or len(wins),
+                }
+            time.sleep(0.18)
+
+        rem = _find_chrome_windows()
+        return {
+            "ok": False,
+            "verified": False,
+            "backend": "chrome_desktop",
+            "remaining_windows": len(rem),
+            "error": "Chrome window remained open (it may be showing a close confirmation or unsaved form).",
+        }
+
 
 class YouTubeAdapter:
     """Semantic YouTube DOM automation over Normal Chrome CDP."""

@@ -928,14 +928,26 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
         print(f"[ComputerControl] close_app: '{app_name}' -> {target_name} "
               f"(also matched: {', '.join(n for n, _ in ranked[1:5])})")
 
+    # Prefer closing windowed processes first so multi-process apps (Chrome/Edge/VS Code)
+    # shut down all child renderers/workers cleanly via WM_CLOSE instead of sequentially
+    # waiting 6s per background GPU/crashpad helper process.
+    windowed = [m for m in group if getattr(m, "titles", None)]
+    targets = windowed if windowed else group
+
     closed, still_open, reason = 0, 0, ""
-    for match in group:
+    for match in targets:
         gone, detail = appidentity.request_close(match, spoken=app_name)
         if gone:
             closed += 1
         else:
             still_open += 1
             reason = reason or detail
+
+    if windowed and closed and not still_open:
+        return outcome.done(
+            "close_app", app=app_name, closed=target_name,
+            processes=closed, verified=True,
+        )
 
     if closed and not still_open:
         return outcome.done(

@@ -3017,6 +3017,28 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertTrue(res_type_guard.ok)
             self.assertNotIn("ctrl+a", pressed_keys)
 
+        # 5) Closing Chrome (multi-process windowed close, no self-exe poisoning, browser_control close)
+        from actions import computer_control
+        from core import appidentity
+
+        appidentity._OWN_EXES = None
+        exes_now = appidentity.own_exes()
+        self.assertNotIn("chrome.exe", {Path(e).name.lower() for e in exes_now})
+
+        win_m = appidentity.Match(pid=99991, name="chrome.exe", score=150, is_self=False, titles=["YouTube - Google Chrome"])
+        helper_m = appidentity.Match(pid=99992, name="chrome.exe", score=100, is_self=False, titles=[])
+        asked_pids = []
+        with mock.patch.object(appidentity, "running", return_value=[win_m, helper_m]), \
+             mock.patch.object(appidentity, "request_close", side_effect=lambda m, **kw: (asked_pids.append(m.pid) or True, "")):
+            res_cc_close = computer_control.computer_control({"action": "close_app", "app_name": "chrome"})
+        self.assertIn("status=done", res_cc_close)
+        self.assertEqual(asked_pids, [99991])
+
+        with mock.patch.object(app_adapters._CHROME, "close_desktop", return_value={"ok": True, "closed_windows": 1}):
+            res_bc_close = browser_control.browser_control({"action": "close", "browser": "chrome"})
+        self.assertIn("status=done", res_bc_close)
+        self.assertIn("closed_windows=1", res_bc_close)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
