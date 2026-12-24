@@ -104,6 +104,9 @@ AFTER_KEY_S = 0.02
 CLIPBOARD_S = 0.07     # the clipboard is asynchronous on every platform
 ASCII_INTERVAL = 0.012
 SKYDIVE_INPUT_TAG = 0x4D4C5638  # 'MLV8' — marks synthetic AI inputs so low-level hooks ignore them
+# When True, click/scroll/type restore the user's personal hardware pointer immediately
+# after AI actuation while Skydive's glowing green AI cursor stays at the target.
+PRESERVE_PERSONAL_CURSOR = True
 
 
 # ---------------------------------------------------------------------------
@@ -551,10 +554,100 @@ def _win_gui_focus_hwnd(fg_hwnd: int) -> int:
     return 0
 
 
+def _restore_cursor_pos(orig: tuple[int, int] | None) -> None:
+    """Restore personal hardware cursor cleanly after an AI click/scroll without tripping hooks."""
+    if _OS != "windows" or orig is None:
+        return
+    try:
+        cur = _win_cursor_pos()
+        if ((cur[0] - orig[0]) ** 2 + (cur[1] - orig[1]) ** 2) ** 0.5 > 3.0:
+            _move_windows(int(orig[0]), int(orig[1]), duration=0.0)
+    except Exception:
+        pass
+
+
+def _focused_is_editable(target: Optional[Target] = None) -> bool | None:
+    """Return True if focus is inside an editable input, False if definitely not (e.g. webpage body), None if unknown."""
+    if _OS != "windows":
+        return None
+    try:
+        import ctypes
+        import psutil
+        from ctypes import wintypes
+
+        fg_hwnd, _ = _win_fg_state()
+        fg_pid = 0
+        proc_name = ""
+        if fg_hwnd:
+            u32 = ctypes.WinDLL("user32", use_last_error=False)
+            pid_v = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(pid_v))
+            fg_pid = int(pid_v.value or 0)
+            if fg_pid:
+                try:
+                    proc_name = str(psutil.Process(fg_pid).name() or "").lower()
+                except Exception:
+                    proc_name = ""
+            gui_hwnd = _win_gui_focus_hwnd(fg_hwnd)
+            if gui_hwnd:
+                cls_buf = ctypes.create_unicode_buffer(64)
+                u32.GetClassNameW(gui_hwnd, cls_buf, 64)
+                cls_low = (cls_buf.value or "").lower()
+                if any(k in cls_low for k in ("edit", "richedit", "scintilla")):
+                    return True
+
+        try:
+            import comtypes
+            from comtypes.gen import UIAutomationClient as _UIA
+
+            try:
+                comtypes.CoInitialize()
+            except Exception:
+                pass
+            uia = comtypes.client.CreateObject(
+                "{ff48dba4-60ef-4201-aa87-54103eef594e}",
+                interface=_UIA.IUIAutomation,
+            )
+            focused = uia.GetFocusedElement()
+            if focused is not None:
+                ct = int(getattr(focused, "CurrentControlType", 0) or 0)
+                # 50004=Edit, 50003=ComboBox
+                if ct in (50004, 50003):
+                    return True
+                is_browser = any(b in proc_name for b in ("chrome", "msedge", "brave", "opera", "firefox"))
+                # 50030=Document: editable in Notepad/Word, NOT editable in browsers unless writable ValuePattern
+                if ct == 50030 and not is_browser:
+                    return True
+                try:
+                    vp_raw = focused.GetCurrentPattern(10002)  # UIA_ValuePatternId
+                    if vp_raw:
+                        vp = vp_raw.QueryInterface(_UIA.IUIAutomationValuePattern)
+                        if not bool(getattr(vp, "CurrentIsReadOnly", 0)):
+                            return True
+                except Exception:
+                    pass
+                # Non-editable UIA control focused (e.g., Chrome RootWebArea Document, Button, Link, Text)
+                if ct in (50000, 50001, 50005, 50006, 50007, 50008, 50010, 50014, 50017, 50020, 50021, 50025, 50026, 50030, 50032, 50033):
+                    return False
+        except Exception:
+            pass
+    except Exception:
+        pass
+    if target is not None:
+        role = str(getattr(target, "role", "") or "").lower()
+        origin_s = str(getattr(target, "origin", "") or "").lower()
+        if role in ("textbox", "combobox", "searchbox") or any(r in origin_s for r in ("textbox", "combobox", "searchbox")):
+            return True
+        if role in ("button", "link", "menuitem", "tab", "checkbox", "radio", "slider", "text"):
+            return False
+    return None
+
+
 def click(target: Target, *, button: str = "left", clicks: int = 1,
           expect_process: str = "", move_duration: Optional[float] = None,
           verify: bool = True, max_retries: int = 2,
-          focus_on_retry: bool = True) -> Act:
+          focus_on_retry: bool = True,
+          restore_cursor: Optional[bool] = None) -> Act:
     """Click a control accurately and verify the click landed/registered.
 
     `expect_process` is the executable the caller believes owns this control.
@@ -581,13 +674,18 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
     assert point is not None
 
     warnings: list[str] = _aim_warnings(target)
+    should_restore = PRESERVE_PERSONAL_CURSOR if restore_cursor is None else bool(restore_cursor)
+    orig_cursor: tuple[int, int] | None = (
+        _win_cursor_pos() if (_OS == "windows" and should_restore) else None
+    )
     total_tries = max(1, 1 + int(max_retries if (verify and _OS == "windows") else 0))
     actual_pt: tuple[int, int] | None = None
     verified: Optional[bool] = None
     verify_detail = ""
     attempts = 0
 
-    for attempt_idx in range(total_tries):
+    try:
+      for attempt_idx in range(total_tries):
         attempts = attempt_idx + 1
         try:
             _move_to(point, duration=move_duration if attempt_idx == 0 else 0.04)
@@ -689,6 +787,9 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
             return _fail(action, f"the click could not be delivered: {e}",
                          target=point.label, origin=point.origin,
                          point=(point.x, point.y), attempts=attempts)
+    finally:
+        if orig_cursor is not None:
+            _restore_cursor_pos(orig_cursor)
 
     return Act(ok=True, action=action, target=point.label, origin=point.origin,
                point=(point.x, point.y), actual_point=actual_pt or (point.x, point.y),
@@ -806,7 +907,8 @@ def _wheel(direction: str, notches: int) -> None:
 
 def scroll(direction: str = "down", amount: int = 3, *,
            target: Optional[Target] = None,
-           move_duration: Optional[float] = None) -> Act:
+           move_duration: Optional[float] = None,
+           restore_cursor: Optional[bool] = None) -> Act:
     """Scroll, optionally with the cursor parked over a particular container.
 
     Where the cursor is matters: a page with a scrollable sidebar scrolls
@@ -817,29 +919,37 @@ def scroll(direction: str = "down", amount: int = 3, *,
     if not ok:
         return _fail("scroll", why)
 
+    should_restore = PRESERVE_PERSONAL_CURSOR if restore_cursor is None else bool(restore_cursor)
+    orig_cursor: tuple[int, int] | None = (
+        _win_cursor_pos() if (_OS == "windows" and should_restore and target is not None) else None
+    )
     label, origin = "", ""
-    if target is not None:
-        point, refusal = _resolve(target, "scroll")
-        if refusal is not None:
-            return refusal
-        assert point is not None
-        label, origin = point.label, point.origin
-        try:
-            _move_to(point, duration=move_duration)
-        except Exception as e:
-            return _fail("scroll", f"the cursor could not be moved: {e}")
-        if _lands_on_self(point.x, point.y):
-            return _fail("scroll", SELF_POINT, target=label, origin=origin)
-
-    clicks = max(1, min(50, int(amount or 3)))
     try:
-        _wheel(str(direction or "down"), clicks)
-        time.sleep(AFTER_KEY_S)
-    except Exception as e:
-        return _fail("scroll", f"the scroll could not be delivered: {e}")
+        if target is not None:
+            point, refusal = _resolve(target, "scroll")
+            if refusal is not None:
+                return refusal
+            assert point is not None
+            label, origin = point.label, point.origin
+            try:
+                _move_to(point, duration=move_duration)
+            except Exception as e:
+                return _fail("scroll", f"the cursor could not be moved: {e}")
+            if _lands_on_self(point.x, point.y):
+                return _fail("scroll", SELF_POINT, target=label, origin=origin)
 
-    return Act(ok=True, action="scroll", target=label, origin=origin,
-               detail=f"{direction} x{clicks}")
+        clicks = max(1, min(50, int(amount or 3)))
+        try:
+            _wheel(str(direction or "down"), clicks)
+            time.sleep(AFTER_KEY_S)
+        except Exception as e:
+            return _fail("scroll", f"the scroll could not be delivered: {e}")
+
+        return Act(ok=True, action="scroll", target=label, origin=origin,
+                   detail=f"{direction} x{clicks}")
+    finally:
+        if orig_cursor is not None:
+            _restore_cursor_pos(orig_cursor)
 
 
 # ---------------------------------------------------------------------------
@@ -944,7 +1054,8 @@ def _is_ascii(text: str) -> bool:
 
 
 def type_text(text: str, *, target: Optional[Target] = None,
-              clear_first: bool = False) -> Act:
+              clear_first: bool = False,
+              restore_cursor: Optional[bool] = None) -> Act:
     """Type into the focused field, or into `target` after clicking it.
 
     TEXT IS SENT AS CHARACTERS, NOT AS KEYS
@@ -989,7 +1100,7 @@ def type_text(text: str, *, target: Optional[Target] = None,
             return refusal
         assert point is not None
         label, origin = point.label, point.origin
-        clicked = click(target)
+        clicked = click(target, restore_cursor=restore_cursor)
         if not clicked.ok:
             return _fail("type", f"the field could not be focused: {clicked.error}",
                          target=label, origin=origin)
@@ -1003,9 +1114,13 @@ def type_text(text: str, *, target: Optional[Target] = None,
                             "named and select-all would have hit whatever has "
                             "the keyboard")
         else:
-            cleared = press("ctrl+a")
-            if cleared.ok:
-                press("delete")
+            editable = _focused_is_editable(target)
+            if editable is False:
+                warnings.append("skipped select-all because the focused element is not an editable input field")
+            else:
+                cleared = press("ctrl+a")
+                if cleared.ok:
+                    press("delete")
 
     try:
         how, error = _deliver_text(text)

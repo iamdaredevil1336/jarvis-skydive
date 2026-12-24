@@ -300,6 +300,9 @@ def run_10_real_click_tests() -> int:
     action_logger.set_log_dir(log_dir)
 
     skydive_control.bind_runtime(SkydiveController(initial_mode="act", persist_fn=None))
+    # Stage a verifies raw hardware pointer arrival after clicks; dual-cursor restore is disabled for this test harness.
+    old_preserve = getattr(screenact, "PRESERVE_PERSONAL_CURSOR", True)
+    screenact.PRESERVE_PERSONAL_CURSOR = False
 
     port = _free_port()
     tmp_py = Path(tempfile.gettempdir()) / f"jarvis_stage_a_target_{port}.py"
@@ -515,6 +518,7 @@ def run_10_real_click_tests() -> int:
             except Exception:
                 pass
         action_logger.set_log_dir(None)
+        screenact.PRESERVE_PERSONAL_CURSOR = old_preserve
 
     passed_n = sum(1 for _, ok, _ in results if ok)
     print(f"\nSUMMARY: {passed_n}/{len(results)} real desktop click tests passed.")

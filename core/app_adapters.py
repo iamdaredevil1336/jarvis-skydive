@@ -298,7 +298,7 @@ class ChromeAdapter:
             time.sleep(0.06)
             r_enter = screenact.press("enter")
         finally:
-            _ctrl_end(ctrl, (bar_x, bar_y))
+            _ctrl_end(ctrl)
 
         if not getattr(r_type, "ok", False):
             return {"ok": False, "error": getattr(r_type, "error", "") or "Could not type URL into Chrome address bar."}
@@ -464,7 +464,7 @@ class ChromeAdapter:
                 target=screenact.Point(cx, cy, origin="chrome_desktop", label="Chrome viewport"),
             )
         finally:
-            _ctrl_end(ctrl, (cx, cy))
+            _ctrl_end(ctrl)
         return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "detail": getattr(r, "detail", "")}
 
     def smart_click_desktop(
@@ -503,7 +503,7 @@ class ChromeAdapter:
         try:
             r = screenact.click(chosen, button=button, clicks=clicks, verify=True, expect_process="chrome.exe")
         finally:
-            _ctrl_end(ctrl, (cx, cy))
+            _ctrl_end(ctrl)
 
         post_title = _chrome_title(hwnd)
         try:
@@ -552,6 +552,7 @@ class ChromeAdapter:
         foc = self.focus_or_launch(launch_if_closed=False)
         if not foc.get("ok"):
             return foc
+        hwnd = int(foc.get("hwnd") or 0)
         rect = foc.get("rect")
         title_l = str(foc.get("title") or "").lower()
         desc_l = desc.lower()
@@ -559,15 +560,19 @@ class ChromeAdapter:
         if any(k in desc_l for k in ("address", "url bar", "omnibox", "location bar")):
             return self.open_url_desktop(txt) if submit else self._type_in_omnibox(txt, rect)
 
-        view = screenview.look(budget_s=1.8, allow_ocr=True, fuse_ocr=True)
-        queries = [q for q in (desc, "Search", "Type", "Input") if q]
+        # Prefer real UIA input roles (textbox / combobox / searchbox) so we never click
+        # a non-editable "Search" magnifying-glass button or static OCR text before typing.
         chosen = None
-        for q in queries:
-            hits = view.find(q, interactable_only=True, limit=8) or view.find(q, interactable_only=False, limit=8)
-            in_win = [e for e in hits if _rect_contains(rect, *_el_center(e), top_pad=0)]
-            if in_win:
-                chosen = in_win[0]
-                break
+        try:
+            uia_view = screenview.look(budget_s=1.2, allow_ocr=False)
+            for q in [q for q in (desc, "Search", "Type", "Input") if q]:
+                hits = uia_view.find(q, roles=("textbox", "combobox", "searchbox"), limit=8)
+                in_win = [e for e in hits if _rect_contains(rect, *_el_center(e), top_pad=0)]
+                if in_win:
+                    chosen = in_win[0]
+                    break
+        except Exception:
+            chosen = None
 
         ctrl = _ctrl_begin(settle_s=0.8)
         target_pt: tuple[int, int] | None = None
@@ -577,21 +582,42 @@ class ChromeAdapter:
                 target_pt = (cx, cy)
                 _notify_ai_cursor(cx, cy, label=f"Type: {desc[:20]}", duration_ms=160)
                 r = screenact.type_text(txt, target=chosen, clear_first=clear_first)
-            elif ("youtube" in title_l or "github" in title_l) and "search" in desc_l:
-                # Native '/' shortcut reliably focuses YouTube & GitHub search inputs.
+            elif ("youtube" in title_l or "github" in title_l or "google.com" in title_l) and "search" in desc_l:
+                # Native '/' shortcut reliably focuses YouTube / GitHub / Google search boxes
+                # without accidentally selecting the entire webpage.
+                screenact.press("esc")
+                time.sleep(0.05)
                 screenact.press("/")
-                time.sleep(0.18)
-                if clear_first:
+                time.sleep(0.20)
+                editable = screenact._focused_is_editable() if hasattr(screenact, "_focused_is_editable") else True
+                if editable is False:
+                    return {"ok": False, "error": f"Focused element on {title_l[:32]} is not editable; refused typing to avoid selecting page."}
+                if clear_first and editable is True:
                     screenact.press("ctrl+a")
+                    screenact.press("delete")
+                if rect and (rect[2] - rect[0]) > 200:
+                    _notify_ai_cursor(rect[0] + (rect[2] - rect[0]) // 2, rect[1] + 125, label=f"Search: {txt[:18]}", duration_ms=140)
                 r = screenact.type_text(txt)
             else:
-                return {"ok": False, "error": f"Could not find input field {desc!r} in Chrome."}
+                view = screenview.look(budget_s=1.8, allow_ocr=True, fuse_ocr=True)
+                for q in [q for q in (desc, "Search", "Type", "Input") if q]:
+                    hits = view.find(q, roles=("textbox", "combobox", "searchbox"), limit=8) or view.find(q, interactable_only=True, limit=8)
+                    in_win = [e for e in hits if _rect_contains(rect, *_el_center(e), top_pad=0)]
+                    if in_win:
+                        chosen = in_win[0]
+                        break
+                if chosen is None:
+                    return {"ok": False, "error": f"Could not find editable input field {desc!r} in Chrome."}
+                cx, cy = _el_center(chosen)
+                target_pt = (cx, cy)
+                _notify_ai_cursor(cx, cy, label=f"Type: {desc[:20]}", duration_ms=160)
+                r = screenact.type_text(txt, target=chosen, clear_first=clear_first)
 
             if getattr(r, "ok", False) and submit:
                 time.sleep(0.06)
                 screenact.press("enter")
         finally:
-            _ctrl_end(ctrl, target_pt)
+            _ctrl_end(ctrl)
 
         return {
             "ok": bool(getattr(r, "ok", False)),
@@ -1058,7 +1084,7 @@ class YouTubeAdapter:
             try:
                 res = screenact.click(best_el, button="left", clicks=1, verify=True, expect_process="chrome.exe")
             finally:
-                _ctrl_end(ctrl, (cx, cy))
+                _ctrl_end(ctrl)
             clicked_pt = getattr(res, "actual_point", None) or (cx, cy)
             trace.append(f"click#{attempt}:{clicked_label[:40]}@{clicked_pt}")
 

@@ -678,10 +678,12 @@ class JarvisLive:
         self._skydive_task_active = False
         self._desktop_task_active = False
         self._desktop_task_depth = 0
+        self._stream_video_until = 0.0
+        self._last_error_spoken_at = 0.0
         self._last_synced_skydive_key: tuple | None = None
         self._skydive_executor = SkydiveExecutor(
             self._skydive,
-            on_say=lambda txt: self.ui.write_log(f"JARVIS: {txt}"),
+            on_say=lambda txt: (self.ui.write_log(f"JARVIS: {txt}"), self._speak_failure_text(txt)),
         )
         self._skydive_history = ScreenHistory()
         from memory.config_manager import get_full_mic_access, get_skydive_barge_in, get_skydive_custom_instructions, get_skydive_stream_fps
@@ -699,7 +701,7 @@ class JarvisLive:
             capture_fn=_sv.capture,
             own_rects_fn=_sv.own_window_rects,
             look_fn=lambda: _sv.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True),
-            on_ask_user=lambda q: self.ui.write_log(f"JARVIS: {q}"),
+            on_ask_user=lambda q: (self.ui.write_log(f"JARVIS: {q}"), self._speak_failure_text(q)),
             on_timing_log=self.ui.write_log,
             custom_instructions_fn=get_skydive_custom_instructions,
         )
@@ -1553,6 +1555,10 @@ class JarvisLive:
             return
         mode = str((snap or {}).get("mode") or "off").upper()
         paused = bool((snap or {}).get("paused", False))
+        # Burst a brief preview window only when user actively switches into GUIDE or DRY_RUN,
+        # never continuously while idle (which avoids Gemini Live video+audio session timeouts).
+        if mode in ("GUIDE", "DRY_RUN") and not paused:
+            self._stream_video_until = max(float(getattr(self, "_stream_video_until", 0.0) or 0.0), time.monotonic() + 8.0)
 
         async def _push():
             if self.session is None:
@@ -1565,8 +1571,7 @@ class JarvisLive:
                     "parts": [{
                         "text": (
                             f"[SYSTEM SKYDIVE STATE UPDATE] mode={mode}, paused={paused}, "
-                            f"logical_screen={_w}x{_h} at ({_l},{_t}). "
-                            + ("Live screen frames are streaming now." if mode != "OFF" and not paused else "")
+                            f"logical_screen={_w}x{_h} at ({_l},{_t})."
                         )
                     }],
                 }
@@ -1577,12 +1582,6 @@ class JarvisLive:
                             await self.session.send_client_content(turns=payload, turn_complete=False)
                 elif self.session is not None:
                     await self.session.send_client_content(turns=payload, turn_complete=False)
-                if mode != "OFF" and not paused:
-                    jpeg, _rect, _mad, _ch = await asyncio.to_thread(
-                        self._skydive_streamer.capture_if_changed
-                    )
-                    if jpeg is not None and self.session is not None:
-                        await self._send_video_frame(jpeg)
             except Exception as e:
                 print(f"[Skydive] session sync warning: {e}")
 
@@ -1643,10 +1642,47 @@ class JarvisLive:
             self._loop
         )
 
+    def _speak_failure_text(self, message: str):
+        """Speak concise error/failure feedback out loud via Live session or Windows SAPI fallback."""
+        clean = " ".join(str(message or "").split()).strip()[:160]
+        if not clean:
+            return
+        now = time.monotonic()
+        if (now - float(getattr(self, "_last_error_spoken_at", 0.0) or 0.0)) < 2.2:
+            return
+        self._last_error_spoken_at = now
+        if self._loop and self.session is not None:
+            self.speak(clean)
+            return
+        # Live WebSocket is temporarily offline/reconnecting -> speak locally via Windows TTS
+        def _local_tts():
+            try:
+                from providers.tts_system import SystemTTS
+                tts = SystemTTS()
+                pcm_iter = tts.speak(clean)
+                try:
+                    import sounddevice as sd
+                    import numpy as np
+                    import asyncio as _aio
+
+                    async def _drain():
+                        chunks = [c async for c in pcm_iter]
+                        if chunks:
+                            arr = np.frombuffer(b"".join(chunks), dtype=np.int16)
+                            sd.play(arr, samplerate=getattr(tts, "rate", 22050), blocking=True)
+
+                    _aio.run(_drain())
+                    return
+                except Exception:
+                    pass
+            except Exception:
+                pass
+        threading.Thread(target=_local_tts, name="jarvis-fail-tts", daemon=True).start()
+
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
         self.ui.write_log(f"ERR: {tool_name} — {short}")
-        self.speak(f"Sir, {tool_name} encountered an error. {short}")
+        self._speak_failure_text(f"{tool_name.replace('_', ' ')} failed: {short}")
 
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
@@ -2042,6 +2078,11 @@ class JarvisLive:
                         self._desktop_task_active = self._desktop_task_depth > 0
                         self._skydive.set_task_active(self._desktop_task_active)
                 result = r or "Done."
+                if isinstance(result, str) and result.startswith("status=failed "):
+                    import re as _re_fail
+                    m_reason = _re_fail.search(r'reason="([^"]+)"|reason=([^\s]+)', result)
+                    fail_why = (m_reason.group(1) or m_reason.group(2)) if m_reason else "Action could not be completed."
+                    self.speak_error(name, fail_why)
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
                         and not r.startswith("No results")
@@ -2061,6 +2102,11 @@ class JarvisLive:
                         lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
                     )
                     result = r or "Done."
+                if isinstance(result, str) and result.startswith("status=failed "):
+                    import re as _re_fail
+                    m_reason = _re_fail.search(r'reason="([^"]+)"|reason=([^\s]+)', result)
+                    fail_why = (m_reason.group(1) or m_reason.group(2)) if m_reason else "Action could not be completed."
+                    self.speak_error(name, fail_why)
                 else:
                     result = f"Unknown tool: {name}"
 
@@ -2113,12 +2159,17 @@ class JarvisLive:
                 await self.session.send_realtime_input(audio=blob)
 
     async def _stream_skydive_screen(self):
-        """Change-gated continuous screen video stream for Skydive and active desktop tasks."""
+        """Change-gated screen video stream ONLY during active tasks or short explicit bursts.
+
+        Keeping Gemini Live audio-only while idle prevents the ~2-minute multimodal
+        video+audio WebSocket timeout and eliminates constant disconnects.
+        """
         err_streak = 0
         while True:
             fps = getattr(self, "_skydive_stream_fps", 1.0)
             task_live = bool(getattr(self, "_desktop_task_active", False) or getattr(self, "_skydive_task_active", False))
-            active_now = self._skydive.is_active() or task_live
+            burst_live = time.monotonic() < float(getattr(self, "_stream_video_until", 0.0) or 0.0)
+            active_now = (self._skydive.is_active() and (task_live or burst_live))
             # Allow slightly fresher cadence (up to 1.5 fps) while actively executing actions
             eff_fps = max(float(fps or 1.0), 1.5) if task_live else float(fps or 1.0)
             interval = 1.0 / max(0.2, min(2.0, eff_fps))

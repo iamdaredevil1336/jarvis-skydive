@@ -416,7 +416,8 @@ class SkydiveExecutor:
                 else:
                     return outcome.failed("skydive_executor", f"Unsupported action {action}")
             finally:
-                self.controller.end_ai_action(cursor_pos=end_pos if end_pos is not None else get_cursor_pos())
+                use_cur = get_cursor_pos() if getattr(screenact, "PRESERVE_PERSONAL_CURSOR", False) else (end_pos if end_pos is not None else get_cursor_pos())
+                self.controller.end_ai_action(cursor_pos=use_cur)
                 if hasattr(self.controller, "set_telemetry"):
                     self.controller.set_telemetry(mouse_activity="idle")
 

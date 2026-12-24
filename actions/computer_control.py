@@ -247,14 +247,15 @@ def _ensure_keyboard_target(params: dict | None = None) -> tuple[Any, str | None
         _focus_window(want_title)
 
     if has_point_arg:
-        pt = _resolve_target_point(p)
+        pt, el = _resolve_target(p, prefer_roles=("textbox", "combobox", "searchbox"))
         if pt is None:
             lbl = str(p.get("target_text") or p.get("description") or "").strip()
             return None, f"Element not found on screen: '{lbl}'"
         from core import screenact
         lbl = str(p.get("target_text") or p.get("description") or "field").strip()
         _notify_cursor(pt[0], pt[1], lbl or "type")
-        return screenact.Point(pt[0], pt[1], origin="vision", label=lbl), None
+        orig = f"uia:{getattr(el, 'role', '')}" if (el is not None and getattr(el, "role", "")) else "vision"
+        return screenact.Point(pt[0], pt[1], origin=orig, label=lbl), None
 
     try:
         from core import screenact
@@ -379,8 +380,11 @@ def _skydive_guard_begin() -> None:
 
 def _skydive_guard_end(pos: tuple[int, int] | None = None) -> None:
     try:
+        from core import screenact
         from actions.skydive_control import get_controller
         from core.skydive import get_cursor_pos
+        if getattr(screenact, "PRESERVE_PERSONAL_CURSOR", False):
+            pos = get_cursor_pos()
         get_controller().end_ai_action(cursor_pos=pos if pos is not None else get_cursor_pos())
     except Exception:
         pass
@@ -408,7 +412,7 @@ def _convert_coords(
     return int(round(fx)), int(round(fy))
 
 
-def _resolve_target(params: dict) -> tuple[tuple[int, int] | None, Any]:
+def _resolve_target(params: dict, *, prefer_roles: tuple[str, ...] = ()) -> tuple[tuple[int, int] | None, Any]:
     """Resolve logical desktop `(x, y)` and optional UIA/OCR `Element` from params."""
     x = params.get("x")
     y = params.get("y")
@@ -433,6 +437,10 @@ def _resolve_target(params: dict) -> tuple[tuple[int, int] | None, Any]:
         from core import screenview
         view = screenview.look(budget_s=1.0, allow_ocr=False)
         if view is not None:
+            if prefer_roles:
+                matches_pref = view.find(text=label, roles=prefer_roles, limit=1)
+                if matches_pref:
+                    return matches_pref[0].center, matches_pref[0]
             matches = view.find(text=label, limit=1)
             if matches:
                 return matches[0].center, matches[0]
@@ -441,6 +449,10 @@ def _resolve_target(params: dict) -> tuple[tuple[int, int] | None, Any]:
         except TypeError:
             view2 = screenview.look(budget_s=1.2, allow_ocr=True)
         if view2 is not None:
+            if prefer_roles:
+                matches_pref2 = view2.find(text=label, roles=prefer_roles, limit=1)
+                if matches_pref2:
+                    return matches_pref2[0].center, matches_pref2[0]
             matches2 = view2.find(text=label, limit=1)
             if matches2:
                 return matches2[0].center, matches2[0]
@@ -746,6 +758,17 @@ def _screenshot(save_path: str | None = None) -> str:
 
 
 def _clear_field() -> str:
+    try:
+        from core import screenact
+
+        editable = screenact._focused_is_editable(None) if hasattr(screenact, "_focused_is_editable") else None
+        if editable is False:
+            return outcome.failed(
+                "computer_control",
+                "Focused element is not an editable input field; skipped select-all to avoid highlighting the page.",
+            )
+    except Exception:
+        pass
     r1 = _hotkey("ctrl", "a")
     if "status=failed" in str(r1):
         return r1

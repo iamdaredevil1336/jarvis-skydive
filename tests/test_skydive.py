@@ -1314,6 +1314,22 @@ class SkydiveOverlayQtTests(unittest.TestCase):
             "paused": False,
             "muted": False,
             "input_channel": "voice",
+            "voice_mode": "command",
+            "screen_sharing": True,
+            "stream_target": "Gemini Live",
+            "current_step": "Click Next Page",
+            "transcript": "help me open display settings",
+            "caption": "Auto guide",
+        })
+        # Command + Voice stays hidden (zero screen clutter; only Dictation/Text/Paused shows pill)
+        self.assertFalse(bar.isVisible())
+        bar.set_state({
+            "mode": "auto",
+            "effective_mode": "guide",
+            "paused": False,
+            "muted": False,
+            "input_channel": "voice",
+            "voice_mode": "dictation",
             "screen_sharing": True,
             "stream_target": "Gemini Live",
             "current_step": "Click Next Page",
@@ -2975,6 +2991,31 @@ class SkydiveActionToolTests(unittest.TestCase):
                     self.assertGreaterEqual(m_log.call_count, 2)
                 finally:
                     app_adapters.action_logger.set_log_dir(None)
+
+        # 4) Dual Cursor + Ctrl+A Edit Guard + Compact Dictation HUD Pill
+        with mock.patch.object(screenact, "_OS", "windows"), \
+             mock.patch.object(screenact, "PRESERVE_PERSONAL_CURSOR", True), \
+             mock.patch.object(screenact, "_win_cursor_pos", side_effect=[(120, 220), (480, 340), (480, 340)]), \
+             mock.patch.object(screenact, "_move_windows", return_value=True), \
+             mock.patch.object(screenact, "_click_windows", return_value=True), \
+             mock.patch.object(screenact, "_win_fg_state", return_value=(1, "YouTube")), \
+             mock.patch.object(screenact, "_win_gui_focus_hwnd", return_value=1), \
+             mock.patch.object(screenact, "_win_root_hwnd_at", return_value=1), \
+             mock.patch.object(screenact, "_capture_patch_luma", return_value=None), \
+             mock.patch.object(screenact, "_restore_cursor_pos") as m_restore:
+            res_dual = screenact.click(screenact.Point(480, 340, origin="vision", label="btn"), verify=False)
+            self.assertTrue(res_dual.ok)
+            m_restore.assert_called_once_with((120, 220))
+
+        pressed_keys = []
+        with mock.patch.object(screenact, "click", return_value=screenact.Act(ok=True, action="click", point=(480, 120))), \
+             mock.patch.object(screenact, "_self_has_keyboard", return_value=False), \
+             mock.patch.object(screenact, "_focused_is_editable", return_value=False), \
+             mock.patch.object(screenact, "press", side_effect=lambda k: (pressed_keys.append(k), screenact.Act(ok=True, action="press"))[1]), \
+             mock.patch.object(screenact, "_deliver_text", return_value=("unicode input", "")):
+            res_type_guard = screenact.type_text("lofi beats", target=screenact.Point(480, 120, origin="ocr", label="Search"), clear_first=True)
+            self.assertTrue(res_type_guard.ok)
+            self.assertNotIn("ctrl+a", pressed_keys)
 
 
 if __name__ == "__main__":
