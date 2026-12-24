@@ -2638,6 +2638,119 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertIn("play_pause", youtube_video._ACTION_MAP)
         self.assertIn("list_tabs", browser_control._ACTIONS)
 
+    def test_stage_e_dictation_mode_and_live_voice_control(self):
+        import asyncio
+        from core import action_loader, voice_modes
+        from core.skydive_early import PartialSpeechRouter
+        from providers.engine_pipeline import Msg, PipelineEngine
+
+        typed_chunks = []
+        pressed_keys = []
+        vad_changes = []
+        mode_events = []
+
+        vm = voice_modes.VoiceModeController(
+            on_change=mode_events.append,
+            on_vad_change=vad_changes.append,
+            type_fn=lambda t: (typed_chunks.append(t), {"ok": True})[1],
+            press_fn=lambda k: (pressed_keys.append(k), {"ok": True})[1],
+        )
+
+        # 1) Command vs Dictation separation
+        r_cmd = vm.handle_utterance("Write a Java program to check whether a number is prime")
+        self.assertFalse(r_cmd["consumed"])
+        self.assertEqual(r_cmd["kind"], "command")
+        self.assertEqual(typed_chunks, [])
+
+        # Enter Dictation Mode
+        r_on = vm.handle_utterance("start dictation")
+        self.assertTrue(r_on["consumed"])
+        self.assertEqual(vm.mode, "dictation")
+        self.assertEqual(vad_changes[-1], 1500)
+
+        # Continuous multi-utterance dictation with punctuation, newlines, and prose containing command words
+        r1 = vm.handle_utterance("hello everyone comma today we test dictation period")
+        self.assertEqual(r1["typed"], "Hello everyone, today we test dictation.")
+        r2 = vm.handle_utterance("scroll down through the code new line next line open quote yes close quote")
+        self.assertIn("\n", r2["typed"])
+        self.assertIn('"yes"', r2["typed"].lower())
+        self.assertTrue(r2["typed"].startswith(" Scroll down"))
+
+        # Edit, pause, resume, exit commands in Dictation Mode
+        r_bs = vm.handle_utterance("delete last word")
+        self.assertEqual(r_bs["op"], "delete_word")
+        self.assertEqual(pressed_keys[-1], "ctrl+backspace")
+
+        vm.handle_utterance("pause dictation")
+        r_paused = vm.handle_utterance("should not be typed")
+        self.assertEqual(r_paused["kind"], "ignored_paused")
+        vm.handle_utterance("resume dictation")
+        r_off = vm.handle_utterance("stop dictation")
+        self.assertEqual(r_off["mode"], "command")
+        self.assertEqual(vad_changes[-1], 1100)
+
+        # 2) Live mid-task voice control (`stop`, `pause`, `no, the other one`, `scroll more`)
+        router = PartialSpeechRouter()
+        self.assertEqual(router.on_partial("scroll more", skydive_active=True, task_running=True)["kind"], "correct")
+        self.assertEqual(router.on_partial("pause", skydive_active=True, task_running=True)["kind"], "pause")
+        self.assertEqual(router.on_partial("stop", skydive_active=True, task_running=True)["kind"], "stop")
+        router.reset()
+        self.assertEqual(
+            router.on_partial("scroll down", skydive_active=True, task_running=True, voice_mode="dictation")["kind"],
+            "none",
+        )
+
+        # 3) dictation_control discovered by action_loader
+        reg = action_loader.discover_actions(ROOT / "actions")
+        self.assertTrue(reg.has("dictation_control"))
+        voice_modes.bind_voice_mode(vm)
+        self.assertIn("dictation", reg.run("dictation_control", {"action": "start"}))
+        self.assertEqual(vm.mode, "dictation")
+        self.assertIn("command", reg.run("dictation_control", {"action": "command"}))
+
+        # 4) PipelineEngine VAD silence default >= 1000ms, speech interceptor skips LLM, and interrupt emits turn_end
+        class FakeSTT:
+            async def transcribe(self, pcm, rate=16000, **kw):
+                return "hello dictation"
+
+        llm_calls = []
+        class SlowLLM:
+            caps = {"tools": False}
+            async def chat(self, msgs, tools=None):
+                llm_calls.append(msgs)
+                await asyncio.sleep(0.5)
+                yield {"text": "First chunk. "}
+                await asyncio.sleep(1.0)
+                yield {"text": "Second chunk."}
+
+        async def _check_pipeline():
+            eng = PipelineEngine(SlowLLM(), stt=FakeSTT())
+            self.assertGreaterEqual(eng._vad_silence_ms, 1000)
+            eng.on_speech_text = lambda t: True  # consume without calling LLM
+            eng._mic = [b"\x01\x00" * 4000]
+            heard = await eng.flush_microphone(16000)
+            self.assertEqual(heard, "hello dictation")
+            self.assertEqual(llm_calls, [])
+
+            # Now test interrupt emits Msg.turn_end cleanly
+            eng.on_speech_text = None
+            await eng.send_client_content(turns={"role": "user", "parts": [{"text": "Explain Java"}]})
+            await asyncio.sleep(0.05)
+            eng.interrupt()
+            seen_turn_end = False
+            for _ in range(10):
+                try:
+                    m = await asyncio.wait_for(eng.receive().__anext__(), timeout=0.6)
+                    if getattr(getattr(m, "server_content", None), "turn_complete", False):
+                        seen_turn_end = True
+                        break
+                except asyncio.TimeoutError:
+                    break
+            self.assertTrue(seen_turn_end)
+            await eng.close()
+
+        asyncio.run(_check_pipeline())
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

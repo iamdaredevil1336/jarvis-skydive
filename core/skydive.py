@@ -373,6 +373,7 @@ class SkydiveState:
     transcript: str = ""
     muted: bool = False
     input_channel: str = "voice"  # "voice" | "text"
+    voice_mode: str = "command"  # "command" | "dictation"
     speed: str = "balanced"  # "deliberate" | "balanced" | "fast"
     guide_color: str = "cyan"
     dry_run_steps: list[str] = field(default_factory=list)
@@ -437,6 +438,7 @@ class SkydiveController:
                 "transcript": self._state.transcript,
                 "muted": self._state.muted,
                 "input_channel": self._state.input_channel,
+                "voice_mode": self._state.voice_mode,
                 "speed": self._state.speed,
                 "guide_color": self._state.guide_color,
                 "dry_run_steps": list(self._state.dry_run_steps),
@@ -646,6 +648,16 @@ class SkydiveController:
             self._state.muted = val
             snap = self.snapshot()
         self._emit_state(snap)
+
+    def set_voice_mode(self, voice_mode: str) -> str:
+        clean = "dictation" if str(voice_mode or "").strip().lower() == "dictation" else "command"
+        with self._lock:
+            if self._state.voice_mode == clean:
+                return clean
+            self._state.voice_mode = clean
+            snap = self.snapshot()
+        self._emit_state(snap)
+        return clean
 
     @property
     def input_channel(self) -> str:

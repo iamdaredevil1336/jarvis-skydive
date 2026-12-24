@@ -135,18 +135,18 @@ class WhisperSTT:
             return self._model
 
     def _transcribe_blocking(self, samples) -> str:
-        segments, info = self._model.transcribe(
-            samples,
-            language=self.language or None,     # None = detect it
-            beam_size=1,          # greedy: a voice command is short and beam
-                                  # search costs multiples of the time for an
-                                  # accuracy gain that does not show up here
-            vad_filter=True,      # drops the silence a push-to-talk release
-                                  # leaves at both ends, which Whisper otherwise
-                                  # fills with an invented sentence
-            condition_on_previous_text=False,   # stops one bad transcript from
-                                                # steering every one after it
-        )
+        kwargs = {
+            "language": self.language or None,
+            "beam_size": 1,
+            "vad_filter": True,
+            "vad_parameters": {"min_silence_duration_ms": 450},
+            "condition_on_previous_text": False,
+        }
+        try:
+            segments, info = self._model.transcribe(samples, **kwargs)
+        except TypeError:
+            kwargs.pop("vad_parameters", None)
+            segments, info = self._model.transcribe(samples, **kwargs)
         # The work happens HERE — `segments` is a generator.
         text = " ".join(s.text.strip() for s in segments).strip()
         self._accept_language(

@@ -660,10 +660,21 @@ class JarvisLive:
         from core.skydive_early import PartialSpeechRouter
         from core.skydive_executor import SkydiveExecutor
         from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
+        from core.voice_modes import VoiceModeController, bind_voice_mode
 
         self._skydive = SkydiveController()
         self._skydive_streamer = ScreenStreamer(follow_active_monitor=True)
         self._speech_router = PartialSpeechRouter()
+        self._voice_modes = bind_voice_mode(
+            VoiceModeController(
+                on_change=lambda snap: self._on_voice_mode_changed(snap),
+                on_vad_change=lambda ms: (
+                    self._engine.set_vad_silence_ms(ms)
+                    if getattr(self, "_engine", None) is not None and hasattr(self._engine, "set_vad_silence_ms")
+                    else None
+                ),
+            )
+        )
         self._skydive_task_active = False
         self._desktop_task_active = False
         self._desktop_task_depth = 0
@@ -1476,6 +1487,33 @@ class JarvisLive:
         except Exception:
             pass
 
+    def _on_voice_mode_changed(self, snap: dict) -> None:
+        v_mode = str((snap or {}).get("voice_mode") or "command")
+        self._skydive.set_voice_mode(v_mode)
+        self.ui.write_log(f"SYS: Voice mode → {v_mode.upper()}.")
+
+    def _handle_pipeline_speech_text(self, text: str) -> bool:
+        """Route Pipeline STT output through live mid-task control & Dictation Mode."""
+        task_running = self._skydive_runner.is_running or bool(getattr(self, "_skydive_task_active", False))
+        route = self._speech_router.on_partial(
+            text,
+            skydive_active=self._skydive.is_active(),
+            task_running=task_running,
+            voice_mode=self._voice_modes.mode,
+        )
+        kind = route.get("kind")
+        if kind == "stop":
+            self._skydive.emergency_stop("voice_stop")
+            return True
+        if kind == "pause":
+            self._skydive.pause("voice_pause")
+            return True
+        if kind == "correct":
+            self._skydive_runner.correct_mid_task(route.get("feedback", text))
+            return True
+        res = self._voice_modes.handle_utterance(text)
+        return bool(res.get("consumed", False))
+
     def _on_skydive_mode_change(self, mode: str) -> None:
         actual = self._skydive.set_mode(mode, by_user=True)
         self.ui.write_log(f"SYS: Skydive mode → {actual.upper()}.")
@@ -2279,8 +2317,8 @@ class JarvisLive:
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
-                        elif self._skydive.input_channel == "text":
-                            pass  # text channel replies stay on screen without playing speaker audio
+                        elif self._skydive.input_channel == "text" or self._voice_modes.mode == "dictation":
+                            pass  # text channel or active dictation keeps speakers quiet
                         else:
                             if self._turn_done_event and self._turn_done_event.is_set():
                                 self._turn_done_event.clear()
@@ -2322,9 +2360,12 @@ class JarvisLive:
                                     partial_in,
                                     skydive_active=self._skydive.is_active(),
                                     task_running=(self._skydive_runner.is_running or bool(getattr(self, "_skydive_task_active", False))),
+                                    voice_mode=self._voice_modes.mode,
                                 )
                                 if route.get("kind") == "stop":
                                     self._skydive.emergency_stop("voice_stop")
+                                elif route.get("kind") == "pause":
+                                    self._skydive.pause("voice_pause")
                                 elif route.get("kind") == "correct":
                                     self._skydive_runner.correct_mid_task(route.get("feedback", partial_in))
                                 elif route.get("kind") == "early":
@@ -2347,10 +2388,13 @@ class JarvisLive:
                             full_in = " ".join(in_buf).strip()
                             if full_in:
                                 self._speech_router.on_final(full_in)
+                                vm_res = self._voice_modes.handle_utterance(full_in)
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
                                 self._session_log.append(f"User: {full_in}")
                                 self._skydive.set_transcript(full_in)
+                                if vm_res.get("consumed") and vm_res.get("kind") == "dictate":
+                                    out_buf = []
                                 if self._dashboard:
                                     asyncio.create_task(self._dashboard.broadcast({
                                         "type": "log", "speaker": "user",
@@ -3013,6 +3057,9 @@ class JarvisLive:
         # engine finds it in the audio. With push-to-talk the key release is the
         # signal and the detector stays out of the way.
         engine.auto_turn = not self._ptt_enabled
+        engine.on_speech_text = self._handle_pipeline_speech_text
+        if self._voice_modes.mode == "dictation":
+            engine.set_vad_silence_ms(1500)
         self._engine = engine
         try:
             yield engine

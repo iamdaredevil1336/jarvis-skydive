@@ -56,10 +56,17 @@ _STOP_RE = re.compile(
     re.I,
 )
 
+_PAUSE_RE = re.compile(
+    r"^(?:pause|hold\s+on|wait\s+a\s+second|wait\s+a\s+minute|hang\s+on)[.!?\s]*$",
+    re.I,
+)
+
 _CORRECTION_RE = re.compile(
     r"\b(?:no,?\s+the\s+other|not\s+that|wrong\s+(?:one|button|tab|window|field)|"
     r"no\s+wait|actually\s+(?:click|open|pick|choose|select|use)|"
-    r"instead\s+(?:click|open|pick|choose)|cancel\s+that|never\s*mind)\b",
+    r"instead\s+(?:click|open|pick|choose)|cancel\s+that|never\s*mind|"
+    r"scroll\s+(?:more|further|down\s+more|up\s+more|back)|"
+    r"keep\s+scrolling|go\s+back|try\s+again|skip\s+that)\b",
     re.I,
 )
 
@@ -83,12 +90,14 @@ def is_reversible_action(cmd: dict[str, Any]) -> bool:
 
 
 def classify_interruption(text: str) -> str | None:
-    """Return ``'stop'``, ``'correct'``, or ``None`` for partial speech."""
+    """Return ``'stop'``, ``'pause'``, ``'correct'``, or ``None`` for partial speech."""
     clean = " ".join(str(text or "").split()).strip()
     if not clean:
         return None
     if _STOP_RE.match(clean):
         return "stop"
+    if _PAUSE_RE.match(clean):
+        return "pause"
     if _CORRECTION_RE.search(clean):
         return "correct"
     return None
@@ -117,6 +126,7 @@ class PartialSpeechRouter:
         *,
         skydive_active: bool,
         task_running: bool,
+        voice_mode: str = "command",
     ) -> dict[str, Any]:
         """Inspect streaming speech transcription before `turn_complete`."""
         clean = " ".join(str(partial_text or "").split()).strip()
@@ -129,6 +139,16 @@ class PartialSpeechRouter:
                 if not self._stop_sent:
                     self._stop_sent = True
                     return {"kind": "stop", "text": clean}
+                return {"kind": "none"}
+
+            if voice_mode == "dictation":
+                # Suppress early navigation/scroll triggers while dictating ordinary prose.
+                return {"kind": "none"}
+
+            if intr == "pause" and (skydive_active or task_running):
+                if clean != self._correction_sent_for:
+                    self._correction_sent_for = clean
+                    return {"kind": "pause", "text": clean}
                 return {"kind": "none"}
 
             if intr == "correct" and task_running:

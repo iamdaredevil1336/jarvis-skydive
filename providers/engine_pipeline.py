@@ -77,9 +77,9 @@ _DEFAULT_HISTORY_CHARS = 24_000
 # never triggers in a noisy room and never stops in a silent one — so the noise
 # floor is measured continuously from the quietest recent frames and speech is
 # whatever stands well above it.
-_VAD_SILENCE_MS = 700      # quiet for this long after speech = the turn ended
+_VAD_SILENCE_MS = 1100     # quiet for this long after speech = the turn ended (natural pauses tolerated)
 _VAD_MIN_SPEECH_MS = 250   # shorter than this is a cough, a click, a door
-_VAD_MAX_TURN_S = 30.0     # a runaway stream is flushed rather than kept for ever
+_VAD_MAX_TURN_S = 45.0     # a runaway stream is flushed rather than kept for ever
 _VAD_FLOOR_MARGIN = 3.5    # speech is this many times the measured noise floor
 _VAD_ABSOLUTE_MIN = 0.006  # ...and never below this, so a silent room's own
                            # floor of near-zero cannot make hiss into speech
@@ -163,6 +163,8 @@ class PipelineEngine:
         # on, so push-to-talk keeps behaving exactly as it does today.
         self.auto_turn = False
         self._on_turn_end = None          # set by main.py: what to do on a flush
+        self.on_speech_text = None        # optional interceptor: returns True if consumed (e.g. Dictation Mode)
+        self._vad_silence_ms = _VAD_SILENCE_MS
         self._vad_floor = _VAD_ABSOLUTE_MIN
         self._vad_speech_ms = 0.0
         self._vad_quiet_ms = 0.0
@@ -300,9 +302,12 @@ class PipelineEngine:
 
         self._vad_quiet_ms += ms
         max_bytes = int(_a.MIC_RATE * _VAD_MAX_TURN_S) * _a.SAMPLE_WIDTH
-        if self._vad_quiet_ms >= _VAD_SILENCE_MS or self._mic_bytes >= max_bytes:
+        if self._vad_quiet_ms >= self._vad_silence_ms or self._mic_bytes >= max_bytes:
             self._reset_vad()
             await self.flush_microphone()
+
+    def set_vad_silence_ms(self, silence_ms: int) -> None:
+        self._vad_silence_ms = max(450, min(5000, int(silence_ms)))
 
     def _reset_vad(self) -> None:
         self._vad_speech_ms = 0.0
@@ -406,10 +411,10 @@ class PipelineEngine:
     def interrupt(self) -> None:
         """Stop the current generation. Called when the user talks over it.
 
-        The generation is cancelled but the history is left as it is: whatever
-        was already said was heard, and deleting it would make the assistant
-        deny having said something the user is replying to.
+        The generation is cancelled cleanly and pending followups cleared; `_generate()`
+        emits `Msg.turn_end()` on cancellation so the UI never remains stuck interrupted.
         """
+        self._followup = False
         if self._gen and not self._gen.done():
             self._gen.cancel()
 
@@ -581,6 +586,10 @@ class PipelineEngine:
                 self._gen = asyncio.create_task(self._generate())
 
         except asyncio.CancelledError:
+            try:
+                await self._emit(Msg.turn_end())
+            except Exception:
+                pass
             raise
         except Exception as e:
             # A failed generation must still end the turn. Without this the UI
@@ -616,6 +625,10 @@ class PipelineEngine:
                     total += len(pcm)
                     await self._emit(Msg.audio(pcm))
         except asyncio.CancelledError:
+            try:
+                await self._emit(Msg.turn_end())
+            except Exception:
+                pass
             raise
         except Exception as e:
             # Speech failing is NOT the model failing, and saying so was wrong
@@ -777,12 +790,16 @@ class PipelineEngine:
             # the activity log as "You:". Emitted here rather than in
             # `send_client_content`, which is also how the app injects system
             # alerts and screenshots — see the comment there.
-            #
-            # It also clears main.py's stall watchdog immediately, so a local
-            # model taking its time never looks like a dead connection.
             await self._emit(Msg.heard(text))
-            await self.send_client_content(
-                turns={"role": "user", "parts": [{"text": text}]})
+            consumed = False
+            if self.on_speech_text is not None:
+                try:
+                    consumed = bool(self.on_speech_text(text))
+                except Exception:
+                    consumed = False
+            if not consumed:
+                await self.send_client_content(
+                    turns={"role": "user", "parts": [{"text": text}]})
         return text
 
 
