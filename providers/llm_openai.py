@@ -260,7 +260,18 @@ def parts_to_openai(parts: list) -> Any:
             out.append({"type": "text", "text": p})
             continue
         if not isinstance(p, dict):
-            # An SDK Part object.
+            # An SDK Part object or PIL.Image.
+            if type(p).__name__ == "Image" or (hasattr(p, "save") and hasattr(p, "size")):
+                try:
+                    import base64 as _b64, io as _io
+                    buf = _io.BytesIO()
+                    p.convert("RGB").save(buf, format="JPEG", quality=82)
+                    b64 = _b64.b64encode(buf.getvalue()).decode("ascii")
+                    out.append({"type": "image_url",
+                                "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
+                except Exception:
+                    pass
+                continue
             blob = getattr(p, "inline_data", None)
             if blob is not None:
                 data = getattr(blob, "data", None)

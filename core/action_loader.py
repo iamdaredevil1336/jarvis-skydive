@@ -179,12 +179,11 @@ def _call_handler(fn: Callable, parameters: dict, ctx: dict) -> str:
     return fn(parameters=parameters, **kwargs)
 
 
-def _validate(module, filename: str) -> ActionRecord:
-    """Returns an ActionRecord; .valid=False + .error set on any problem. Never raises."""
-    tool = getattr(module, "TOOL", None)
+def _validate_tool(tool: Any, filename: str) -> ActionRecord:
+    """Validate one `TOOL` dict -> ActionRecord; .valid=False on any error. Never raises."""
     if not isinstance(tool, dict):
         return ActionRecord(name=Path(filename).stem, file=filename,
-                            error="No module-level TOOL dict (not a discoverable action).")
+                            error="TOOL entry is not a dict.")
 
     name = tool.get("name")
     if not isinstance(name, str) or not _NAME_RE.match(name):
@@ -212,6 +211,15 @@ def _validate(module, filename: str) -> ActionRecord:
                         scheduling=_opt_upper(tool.get("scheduling"), _SCHEDULING),
                         tier=_opt_tier(tool.get("tier")),
                         brief=_opt_text(tool.get("brief")))
+
+
+def _validate(module, filename: str) -> ActionRecord:
+    """Returns an ActionRecord; .valid=False + .error set on any problem. Never raises."""
+    tool = getattr(module, "TOOL", None)
+    if not isinstance(tool, dict):
+        return ActionRecord(name=Path(filename).stem, file=filename,
+                            error="No module-level TOOL dict (not a discoverable action).")
+    return _validate_tool(tool, filename)
 
 
 def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
@@ -249,18 +257,32 @@ def discover_actions(actions_dir: Path, reserved_names: set[str] | None = None,
                     sys.modules.pop(module_name, None)
                     raise
 
-            if getattr(module, "TOOL", None) is None:
+            single_tool = getattr(module, "TOOL", None)
+            multi_tools = getattr(module, "TOOLS", None)
+            if single_tool is None and not isinstance(multi_tools, (list, tuple)):
                 continue   # not an action file — a helper/capture-only module
 
-            rec = _validate(module, path.name)
+            recs = (
+                [_validate_tool(t, path.name) for t in multi_tools]
+                if isinstance(multi_tools, (list, tuple))
+                else [_validate(module, path.name)]
+            )
+            for rec in recs:
+                if rec.valid and rec.name in reserved:
+                    rec = ActionRecord(name=rec.name, file=path.name,
+                                       error=f"Name '{rec.name}' collides with a reserved core tool — rejected.")
+                elif rec.valid and rec.name in valid:
+                    other = valid[rec.name].file
+                    rec = ActionRecord(name=rec.name, file=path.name,
+                                       error=f"Name '{rec.name}' already used by action '{other}' — rejected.")
 
-            if rec.valid and rec.name in reserved:
-                rec = ActionRecord(name=rec.name, file=path.name,
-                                   error=f"Name '{rec.name}' collides with a reserved core tool — rejected.")
-            elif rec.valid and rec.name in valid:
-                other = valid[rec.name].file
-                rec = ActionRecord(name=rec.name, file=path.name,
-                                   error=f"Name '{rec.name}' already used by action '{other}' — rejected.")
+                all_records.append(rec)
+                if rec.valid:
+                    valid[rec.name] = rec
+                    logger(f"Action loaded: {rec.name} ({path.name})")
+                else:
+                    logger(f"Action rejected: {path.name} — {rec.error}")
+            continue
 
         except Exception as e:
             rec = ActionRecord(name=path.stem, file=path.name,

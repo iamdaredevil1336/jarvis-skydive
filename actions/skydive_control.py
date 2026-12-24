@@ -116,7 +116,10 @@ def _resolve_target(params: dict, *, allow_focus: bool = False) -> tuple[screenv
     if eid is not None or target_text:
         if want_app and allow_focus:
             screenact.focus_app(want_app)
-        view = screenview.look(budget_s=1.2, allow_ocr=True)
+        try:
+            view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+        except TypeError:
+            view = screenview.look(budget_s=1.2, allow_ocr=True)
         el = None
         if eid is not None:
             try:
@@ -129,9 +132,10 @@ def _resolve_target(params: dict, *, allow_focus: bool = False) -> tuple[screenv
                 el = matches[0]
         if el is not None:
             cx, cy = el.center
+            origin = "ocr" if getattr(el, "role", "") == "text" and "ocr" in str(getattr(view, "source", "")) else "uia"
             return (
                 el,
-                screenact.Point(cx, cy, origin="uia", label=el.name or target_text),
+                screenact.Point(cx, cy, origin=origin, label=el.name or target_text),
                 el.rect,
             )
 

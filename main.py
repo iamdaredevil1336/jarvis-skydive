@@ -662,9 +662,11 @@ class JarvisLive:
         from core.skydive_planner import ScreenHistory, SkydiveTaskRunner, VisionPlanner
 
         self._skydive = SkydiveController()
-        self._skydive_streamer = ScreenStreamer()
+        self._skydive_streamer = ScreenStreamer(follow_active_monitor=True)
         self._speech_router = PartialSpeechRouter()
         self._skydive_task_active = False
+        self._desktop_task_active = False
+        self._desktop_task_depth = 0
         self._last_synced_skydive_key: tuple | None = None
         self._skydive_executor = SkydiveExecutor(
             self._skydive,
@@ -675,12 +677,17 @@ class JarvisLive:
         self._skydive_barge_in = get_skydive_barge_in()
         self._skydive_stream_fps = get_skydive_stream_fps()
         self._full_mic_access = get_full_mic_access()
+        from core import screenview as _sv
+        _sv.warm_ocr()
         self._skydive_planner = VisionPlanner(self._skydive, self._skydive_executor)
         self._skydive_runner = SkydiveTaskRunner(
             self._skydive,
             self._skydive_executor,
             self._skydive_planner,
             self._skydive_history,
+            capture_fn=_sv.capture,
+            own_rects_fn=_sv.own_window_rects,
+            look_fn=lambda: _sv.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True),
             on_ask_user=lambda q: self.ui.write_log(f"JARVIS: {q}"),
             on_timing_log=self.ui.write_log,
             custom_instructions_fn=get_skydive_custom_instructions,
@@ -1699,7 +1706,7 @@ class JarvisLive:
             f"Logical primary screen: {_w}x{_h} at ({_l}, {_t}).\n"
             "- If Skydive is OFF and the user asks to enable Skydive, guide them on screen, or perform desktop steps, call `skydive_control(action='set_mode', mode='auto')` first (or 'guide'/'background'/'act'/'dry_run' if specified).\n"
             "- For multi-step screen tasks (including opening websites, web searches, clicking links, scrolling, and surfing inside the user's real browser), prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`gemini-3.8-flash`), `Background` UIA (pointer-free on Windows), Drive mouse/keyboard, verification, and 2-failure stop-and-ask automatically (or `browser_control` when isolated Playwright automation is explicitly needed).\n"
-            "- Direct mouse & keyboard actions (`computer_control` with `click`, `double_click`, `right_click`, `move`, `drag`, `scroll`, `type`, `smart_type`, `press`, `hotkey`, supporting `target_text`, `description`, `x`/`y`, `app_name`) are ALWAYS available even when Skydive HUD is OFF: typing uses Unicode SendInput (preserving formatting, newlines, and symbols) and mouse actions display JARVIS's glowing cursor automatically. Use `skydive_control(action='click'|'type'|'press'|'run_task', intent='act', ...)` when Skydive mode is active.\n"
+            "- Fast atomic desktop tools (`move`, `click`, `double_click`, `drag`, `scroll`, `type_text`, `press_key`, `read_screen`) plus `computer_control` are ALWAYS available even when Skydive HUD is OFF: they resolve UIA + OCR targets cleanly, type exact Unicode SendInput, display JARVIS's glowing cursor, and log every action with an annotated click screenshot. Use `skydive_control(action='click'|'type'|'press'|'run_task', intent='act', ...)` when Skydive mode is active.\n"
             "- Web & search rule: Google Chrome is the default browser for websites and search URLs; use `youtube_video(action='search'|'play')` for YouTube and `web_search` for web lookups.\n"
             "- Intent routing clarity: for 'search YouTube / yt for X' use `youtube_video(action='search', query=X)` (or `action='play'` to start watching); for web facts use `web_search(query=X)`; for desktop apps use `open_app` / `computer_control(action='close_app')`; for closing only the current browser tab ('close this tab' / 'close youtube tab') use `skydive_control(action='press', keys='ctrl+w')`.\n"
             "- `auto` mode routes explanatory/how-to questions to `guide` (Cyan highlights only), safe UIA actions to `background` (without moving cursor), pointer/navigation actions to `act` (`Drive`) when requested, and high-risk/preview steps to Amber `dry_run` or HUD CONFIRM.\n"
@@ -1973,7 +1980,22 @@ class JarvisLive:
                     args["mode"] = "improve"
                 _ctx = {"player": self.ui, "speak": self.speak,
                         "response": None, "session_memory": None}
-                r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
+                _screen_task_tools = {
+                    "skydive_control", "computer_control", "browser_control",
+                    "open_app", "youtube_video", "move", "click",
+                    "double_click", "drag", "scroll", "type_text",
+                    "press_key", "read_screen",
+                }
+                _tracked_task = name in _screen_task_tools
+                if _tracked_task:
+                    self._desktop_task_depth += 1
+                    self._desktop_task_active = True
+                try:
+                    r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
+                finally:
+                    if _tracked_task:
+                        self._desktop_task_depth = max(0, self._desktop_task_depth - 1)
+                        self._desktop_task_active = self._desktop_task_depth > 0
                 result = r or "Done."
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
@@ -2046,12 +2068,16 @@ class JarvisLive:
                 await self.session.send_realtime_input(audio=blob)
 
     async def _stream_skydive_screen(self):
-        """Change-gated continuous screen video stream for Skydive (Gemini Live)."""
+        """Change-gated continuous screen video stream for Skydive and active desktop tasks."""
         err_streak = 0
         while True:
             fps = getattr(self, "_skydive_stream_fps", 1.0)
-            interval = 1.0 / max(0.2, fps)
-            if not self._skydive.is_active():
+            task_live = bool(getattr(self, "_desktop_task_active", False) or getattr(self, "_skydive_task_active", False))
+            active_now = self._skydive.is_active() or task_live
+            # Allow slightly fresher cadence (up to 1.5 fps) while actively executing actions
+            eff_fps = max(float(fps or 1.0), 1.5) if task_live else float(fps or 1.0)
+            interval = 1.0 / max(0.2, min(2.0, eff_fps))
+            if not active_now:
                 self._skydive.set_stream_status(False)
                 self._skydive_streamer.reset()
                 err_streak = 0

@@ -437,6 +437,16 @@ def _to_live_parts(contents) -> list:
         if isinstance(item, str):
             parts.append({"text": item})
             continue
+        if type(item).__name__ == "Image" or (hasattr(item, "save") and hasattr(item, "size")):
+            try:
+                import io as _io
+                buf = _io.BytesIO()
+                item.convert("RGB").save(buf, format="JPEG", quality=82)
+                b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+                parts.append({"inline_data": {"mime_type": "image/jpeg", "data": b64}})
+            except Exception:
+                pass
+            continue
         blob = getattr(item, "inline_data", None)
         if blob is not None:
             data = getattr(blob, "data", None)

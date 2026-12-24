@@ -179,8 +179,38 @@ class ScreenHistory:
                 return None
 
         cap_t0 = time.monotonic()
-        cap_fn = capture_fn or screenview.capture
-        img, monitor, px = cap_fn()
+        view = None
+        app = ""
+        title = ""
+        source = "screen"
+        elements: list[Any] = []
+        ocr_lines: list[dict[str, Any]] = []
+        if look_fn is not None:
+            try:
+                view = look_fn()
+            except Exception:
+                view = None
+        if view is not None:
+            source = str(getattr(view, "source", "screen") or "screen")
+            app = str(getattr(view, "app", "") or "")
+            title = str(getattr(view, "title", "") or "")
+            elements = list(getattr(view, "elements", []) or [])
+            for el in elements:
+                ename = str(getattr(el, "name", "") or "").strip()
+                if ename and (getattr(el, "role", "") == "text" or getattr(el, "interactable", False)):
+                    ocr_lines.append({
+                        "eid": getattr(el, "eid", None),
+                        "role": getattr(el, "role", "text"),
+                        "text": ename[:120],
+                        "rect": list(getattr(el, "rect", (0, 0, 0, 0))),
+                    })
+                    if len(ocr_lines) >= 80:
+                        break
+
+        if capture_fn is not None:
+            img, monitor, px = capture_fn()
+        else:
+            img, monitor, px = screenview.capture(screenview.monitor_rect(view) if view is not None else None)
         rects = own_rects_fn() if own_rects_fn is not None else screenview.own_window_rects()
         masked_img, painted = mask_own_windows(img, monitor, px_per_logical=px, own_rects=rects)
 
@@ -201,17 +231,6 @@ class ScreenHistory:
             return None
 
         jpg = _encode_jpeg(masked_img, max_dim=self._max_dim, quality=self._quality)
-        app = ""
-        title = ""
-        source = "screen"
-        elements: list[Any] = []
-        if look_fn is not None:
-            view = look_fn()
-            if view is not None:
-                source = str(getattr(view, "source", "screen") or "screen")
-                app = str(getattr(view, "app", "") or "")
-                title = str(getattr(view, "title", "") or "")
-                elements = list(getattr(view, "elements", []) or [])
 
         frame = ScreenFrame(
             jpeg_bytes=jpg,
@@ -226,6 +245,7 @@ class ScreenHistory:
             app=app,
             title=title,
             elements=elements,
+            ocr_lines=ocr_lines,
             masked_rects=painted,
             capture_ms=round((time.monotonic() - cap_t0) * 1000.0, 2),
         )
@@ -297,7 +317,10 @@ def _default_gemini_stream(
     from core import gemini
 
     if model.startswith("prov:"):
-        reply = gemini.text([prompt], tier=model, timeout_ms=20_000)
+        prov_contents: list[Any] = [prompt]
+        if frame.jpeg_bytes:
+            prov_contents.append({"inline_data": {"mime_type": "image/jpeg", "data": frame.jpeg_bytes}})
+        reply = gemini.text(prov_contents, tier=model, timeout_ms=20_000)
         if reply and not cancel_event.is_set():
             yield reply
         return

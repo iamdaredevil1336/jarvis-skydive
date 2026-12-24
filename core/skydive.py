@@ -923,6 +923,7 @@ class ScreenStreamer:
         diff_threshold: float = 2.4,
         heartbeat_s: float = 12.0,
         monitor_index: int = 1,
+        follow_active_monitor: bool = False,
     ):
         self.max_width = int(max_width)
         self.max_height = int(max_height)
@@ -930,6 +931,7 @@ class ScreenStreamer:
         self.diff_threshold = float(diff_threshold)
         self.heartbeat_s = float(heartbeat_s)
         self.monitor_index = int(monitor_index)
+        self.follow_active_monitor = bool(follow_active_monitor)
         self._prev_thumb: np.ndarray | None = None
         self._last_sent_ts: float = 0.0
         self._tls = threading.local()
@@ -996,20 +998,41 @@ class ScreenStreamer:
         self._last_sent_ts = t
         return self._encode_rgb_image(img), mad, changed
 
+    def _pick_capture_monitor(self, sct) -> tuple[dict, tuple[int, int, int, int]]:
+        idx = self.monitor_index if 0 <= self.monitor_index < len(sct.monitors) else 1
+        mon = sct.monitors[idx]
+        rect = primary_logical_rect()
+        if self.follow_active_monitor and len(sct.monitors) > 2:
+            try:
+                from core import screenview
+                act_rect = active_monitor_logical_rect()
+                cx = act_rect[0] + act_rect[2] // 2
+                cy = act_rect[1] + act_rect[3] // 2
+                scale = screenview.scale_factor() or 1.0
+                for cand in sct.monitors[1:]:
+                    cl = int(round(cand["left"] * scale))
+                    ct = int(round(cand["top"] * scale))
+                    cw = int(round(cand["width"] * scale))
+                    ch = int(round(cand["height"] * scale))
+                    if cl <= cx < cl + cw and ct <= cy < ct + ch:
+                        mon = cand
+                        rect = (cl, ct, cw, ch)
+                        break
+            except Exception:
+                pass
+        return mon, rect
+
     def capture_if_changed(self) -> tuple[bytes | None, tuple[int, int, int, int], float, bool]:
         """Capture the Windows screen via reusable mss and fast NumPy diff gating."""
-        rect = primary_logical_rect()
         try:
             sct = self._get_sct()
-            idx = self.monitor_index if 0 <= self.monitor_index < len(sct.monitors) else 1
-            mon = sct.monitors[idx]
+            mon, rect = self._pick_capture_monitor(sct)
             shot = sct.grab(mon)
         except Exception:
             # Display lock / resolution change / stale GDI handle -> recreate mss once.
             self._reset_sct()
             sct = self._get_sct()
-            idx = self.monitor_index if 0 <= self.monitor_index < len(sct.monitors) else 1
-            mon = sct.monitors[idx]
+            mon, rect = self._pick_capture_monitor(sct)
             shot = sct.grab(mon)
 
         w, h = shot.size

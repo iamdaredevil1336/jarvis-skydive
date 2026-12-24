@@ -112,9 +112,10 @@ _HAS_PYAUTOGUI = installed("pyautogui")
 # OCR is the last-resort backend. Two packages are accepted because the ONNX
 # build installs everywhere without a compiler and the full PaddleOCR does not,
 # and a user who already has one should not be asked for the other.
+_HAS_WINRT_OCR = _OS == "windows"
 _HAS_RAPIDOCR = installed("rapidocr_onnxruntime")
 _HAS_PADDLEOCR = installed("paddleocr")
-_HAS_OCR = _HAS_RAPIDOCR or _HAS_PADDLEOCR
+_HAS_OCR = _HAS_WINRT_OCR or _HAS_RAPIDOCR or _HAS_PADDLEOCR
 
 
 def _mss():
@@ -211,6 +212,7 @@ _UIA_ROLES = {
     "scrollbar": ROLE_SCROLLBAR,
     "progressbar": ROLE_PROGRESS,
     "window": ROLE_WINDOW, "titlebar": ROLE_WINDOW,
+    "dialog": ROLE_DIALOG,
 }
 
 # macOS AX roles, minus the "AX" prefix, lowercased.
@@ -1168,11 +1170,16 @@ def _element_from_uia(info: Any, eid: int, depth: int, scale: float) -> Optional
     # of a secret field, not into a log, not into a digest, and above all not
     # into a payload bound for a model.
     protected = False
+    focused = False
     try:
         raw = getattr(info, "element", None)
         protected = bool(getattr(raw, "CurrentIsPassword", False))
+        focused = bool(getattr(raw, "CurrentHasKeyboardFocus", False))
+        if role in (ROLE_WINDOW, ROLE_GROUP) and bool(getattr(raw, "CurrentIsDialog", False)):
+            role = ROLE_DIALOG
     except Exception:
         protected = False
+        focused = False
 
     value = "" if protected else _uia_value(info, role, name)
 
@@ -1191,7 +1198,7 @@ def _element_from_uia(info: Any, eid: int, depth: int, scale: float) -> Optional
         eid=eid, role=role, name=name, value=value,
         left=int(round(left * scale)), top=int(round(top * scale)),
         width=int(round(width * scale)), height=int(round(height * scale)),
-        enabled=enabled, focused=False,
+        enabled=enabled, focused=focused,
         scrollable=role in (ROLE_LIST, ROLE_TABLE, ROLE_TREE, ROLE_GROUP),
         depth=depth, protected=protected,
     )
@@ -1439,13 +1446,185 @@ _ocr_engine: Any = None
 _ocr_lock = threading.Lock()
 
 
+_WINRT_OCR_PS = r"""
+$ErrorActionPreference = 'Stop'
+[Console]::InputEncoding = [System.Text.Encoding]::UTF8
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+    $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and
+    $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+})[0]
+Function Await($WinRtTask, $ResultType) {
+    $asTask = $asTaskGeneric.MakeGenericMethod($ResultType)
+    $netTask = $asTask.Invoke($null, @($WinRtTask))
+    $netTask.Wait(-1) | Out-Null
+    $netTask.Result
+}
+[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime] | Out-Null
+[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
+[Windows.Graphics.Imaging.BitmapDecoder,Windows.Foundation,ContentType=WindowsRuntime] | Out-Null
+$eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()
+if ($null -eq $eng) { Write-Output '{"ready":false}'; [Console]::Out.Flush(); exit 0 }
+Write-Output '{"ready":true}'
+[Console]::Out.Flush()
+while ($null -ne ($line = [Console]::In.ReadLine())) {
+    $p = $line.Trim()
+    if (-not $p) { continue }
+    if ($p -eq '__EXIT__') { break }
+    try {
+        $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])
+        $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+        $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
+        $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+        $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
+        $bmp.Dispose()
+        $stream.Dispose()
+        $items = @()
+        foreach ($ln in $res.Lines) {
+            $x1 = 999999; $y1 = 999999; $x2 = 0; $y2 = 0
+            foreach ($w in $ln.Words) {
+                $r = $w.BoundingRect
+                if ($r.X -lt $x1) { $x1 = [int][Math]::Floor($r.X) }
+                if ($r.Y -lt $y1) { $y1 = [int][Math]::Floor($r.Y) }
+                if (($r.X + $r.Width) -gt $x2) { $x2 = [int][Math]::Ceiling($r.X + $r.Width) }
+                if (($r.Y + $r.Height) -gt $y2) { $y2 = [int][Math]::Ceiling($r.Y + $r.Height) }
+            }
+            if ($x2 -gt $x1 -and $y2 -gt $y1) {
+                $items += @{ t = $ln.Text; r = @($x1, $y1, $x2, $y2) }
+            }
+        }
+        @{ ok = $true; items = $items } | ConvertTo-Json -Compress -Depth 4
+        [Console]::Out.Flush()
+    } catch {
+        @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
+        [Console]::Out.Flush()
+    }
+}
+"""
+
+
+class _WinrtOcrEngine:
+    """Persistent sub-second Windows.Media.Ocr worker over stdio (~200-250ms/frame)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: Any = None
+        self._available = False
+        self._ensure_proc()
+
+    def _ensure_proc(self) -> bool:
+        import atexit
+        import subprocess
+        if self._proc is not None and self._proc.poll() is None:
+            return self._available
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            proc = subprocess.Popen(
+                ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", "-"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+                creationflags=flags,
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(_WINRT_OCR_PS + "\n")
+            proc.stdin.flush()
+            ready_line = proc.stdout.readline().strip()
+            info = json.loads(ready_line) if ready_line else {}
+            if info.get("ready"):
+                self._proc = proc
+                self._available = True
+                atexit.register(self.close)
+                return True
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        except Exception:
+            pass
+        self._proc = None
+        self._available = False
+        return False
+
+    def close(self) -> None:
+        proc, self._proc = self._proc, None
+        self._available = False
+        if proc is None:
+            return
+        try:
+            if proc.poll() is None and proc.stdin is not None:
+                proc.stdin.write("__EXIT__\n")
+                proc.stdin.flush()
+                proc.wait(timeout=1.0)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+
+    def __call__(self, img_or_arr: Any) -> tuple[list[Any], list[float]]:
+        import tempfile
+        from PIL import Image
+
+        t0 = time.monotonic()
+        pil_img = img_or_arr if isinstance(img_or_arr, Image.Image) else Image.fromarray(img_or_arr)
+        tmp_path = ""
+        try:
+            with tempfile.NamedTemporaryFile(prefix="jarvis_ocr_", suffix=".bmp", delete=False) as tf:
+                tmp_path = tf.name
+            pil_img.save(tmp_path, format="BMP")
+            with self._lock:
+                if not self._ensure_proc() or self._proc is None:
+                    raise RuntimeError("WinRT OCR worker unavailable")
+                assert self._proc.stdin is not None and self._proc.stdout is not None
+                self._proc.stdin.write(tmp_path + "\n")
+                self._proc.stdin.flush()
+                line = self._proc.stdout.readline().strip()
+                if not line:
+                    self.close()
+                    raise RuntimeError("WinRT OCR worker exited unexpectedly")
+                payload = json.loads(line)
+        finally:
+            if tmp_path:
+                try:
+                    os.unlink(tmp_path)
+                except Exception:
+                    pass
+
+        if not payload.get("ok"):
+            raise RuntimeError(str(payload.get("error") or "WinRT OCR failure"))
+
+        rows: list[Any] = []
+        for item in payload.get("items") or []:
+            text = str(item.get("t") or "").strip()
+            rect = item.get("r") or []
+            if not text or len(rect) != 4:
+                continue
+            x1, y1, x2, y2 = rect
+            box = [[x1, y1], [x2, y1], [x2, y2], [x1, y2]]
+            rows.append([box, text, 0.95])
+        return rows, [time.monotonic() - t0]
+
+
 def _ocr_reader() -> Optional[Callable[[Any], Any]]:
-    """The OCR engine, built once. Loading it costs real time and memory, so it
-    is never built until something has actually failed over to it."""
+    """The OCR engine, built once (WinRT OcrEngine fast path on Windows, RapidOCR/PaddleOCR fallback)."""
     global _ocr_engine
     with _ocr_lock:
         if _ocr_engine is not None:
             return _ocr_engine
+        if _HAS_WINRT_OCR and _HAS_PIL:
+            try:
+                eng = _WinrtOcrEngine()
+                if eng._available:
+                    _ocr_engine = eng
+                    return _ocr_engine
+            except Exception:
+                pass
         try:
             if _HAS_RAPIDOCR:
                 from rapidocr_onnxruntime import RapidOCR
@@ -1460,13 +1639,45 @@ def _ocr_reader() -> Optional[Callable[[Any], Any]]:
         return _ocr_engine
 
 
+_ocr_cache_lock = threading.Lock()
+_ocr_cache: tuple[tuple[int, int, int, int], float, list[Element]] | None = None
+
+
+def warm_ocr() -> None:
+    """Pre-load the OCR ONNX reader lazily off the UI/action hot path."""
+    if not _HAS_OCR:
+        return
+    def _w():
+        try:
+            _ocr_reader()
+        except Exception:
+            pass
+    threading.Thread(target=_w, name="screenview-ocr-warm", daemon=True).start()
+
+
 def _scan_ocr(monitor: dict, deadline: float) -> list[Element]:
+    global _ocr_cache
+    mon_key = (
+        int(monitor.get("left", 0)),
+        int(monitor.get("top", 0)),
+        int(monitor.get("width", 0)),
+        int(monitor.get("height", 0)),
+    )
+    now_m = time.monotonic()
+    with _ocr_cache_lock:
+        if _ocr_cache is not None and _ocr_cache[0] == mon_key and (now_m - _ocr_cache[1]) <= 0.35:
+            return list(_ocr_cache[2])
+
+    was_cold = _ocr_engine is None
     engine = _ocr_reader()
     if engine is None:
         raise RuntimeError(
             "no OCR engine is installed; install rapidocr-onnxruntime to read "
             "surfaces that expose no accessibility information"
         )
+    if was_cold:
+        # First ONNX runtime model load must not starve the actual inference step.
+        deadline = max(deadline, time.monotonic() + 2.5)
     if not (_HAS_MSS and _HAS_PIL):
         raise RuntimeError("screen capture needs mss and pillow")
 
@@ -1477,13 +1688,78 @@ def _scan_ocr(monitor: dict, deadline: float) -> list[Element]:
     if time.monotonic() > deadline:
         raise TimeoutError("OCR exceeded its budget before it started")
 
-    result = engine(np.array(image))
-    # RapidOCR returns (results, elapsed); PaddleOCR returns a nested list. The
-    # shapes differ, the useful part does not: a box and a string.
+    if isinstance(engine, _WinrtOcrEngine):
+        try:
+            result = engine(image)
+        except Exception:
+            # Restart once on transient worker hiccup before falling back.
+            try:
+                engine.close()
+                result = engine(image)
+            except Exception:
+                result = None
+                if _HAS_RAPIDOCR:
+                    from rapidocr_onnxruntime import RapidOCR
+                    arr_ds = image
+                    ds = 1.0
+                    if image.width > 1280:
+                        ds = 1280.0 / float(image.width)
+                        arr_ds = image.resize((1280, max(1, int(image.height * ds))))
+                    try:
+                        res = RapidOCR()(np.array(arr_ds), use_det=True, use_cls=False, use_rec=True)
+                    except TypeError:
+                        res = RapidOCR()(np.array(arr_ds))
+                    if ds < 1.0 and isinstance(res, tuple) and res[0]:
+                        scaled_rows = []
+                        inv = 1.0 / ds
+                        for row in res[0]:
+                            scaled_rows.append([[[p[0] * inv, p[1] * inv] for p in row[0]], row[1], row[2]])
+                        result = (scaled_rows, res[1])
+                    else:
+                        result = res
+    else:
+        arr_ds = image
+        ds = 1.0
+        # RapidOCR CPU recognition scales steeply past 1280px; keep full-res only for smaller screens.
+        if _HAS_RAPIDOCR and image.width > 1280 and not isinstance(engine, _WinrtOcrEngine):
+            ds = 1280.0 / float(image.width)
+            arr_ds = image.resize((1280, max(1, int(image.height * ds))))
+        try:
+            result = engine(np.array(arr_ds), use_det=True, use_cls=False, use_rec=True)
+        except TypeError:
+            result = engine(np.array(arr_ds))
+        if ds < 1.0 and isinstance(result, tuple) and result[0]:
+            inv = 1.0 / ds
+            scaled_rows = []
+            for row in result[0]:
+                try:
+                    scaled_rows.append([[[p[0] * inv, p[1] * inv] for p in row[0]], row[1], row[2] if len(row) > 2 else 0.9])
+                except Exception:
+                    continue
+            result = (scaled_rows, result[1] if len(result) > 1 else [])
+    # RapidOCR/WinRT returns (results, elapsed) where results is [[box, text, conf], ...]
+    # (3 nested list levels down to [x, y]); PaddleOCR returns [[[box, (text, conf)], ...]]
+    # (4 nested list levels down to [x, y]). Check level 4 so 3-level outputs are preserved.
     rows = result[0] if isinstance(result, tuple) else result
-    if rows and isinstance(rows[0], list) and rows and not isinstance(rows[0][0], (list, tuple)):
-        rows = rows
+    if (
+        isinstance(rows, list)
+        and len(rows) > 0
+        and isinstance(rows[0], list)
+        and len(rows[0]) > 0
+        and isinstance(rows[0][0], (list, tuple))
+        and len(rows[0][0]) > 0
+        and isinstance(rows[0][0][0], (list, tuple))
+        and len(rows[0][0][0]) > 0
+        and isinstance(rows[0][0][0][0], (list, tuple))
+    ):
+        # Unwrap single outer page list (PaddleOCR nested output)
+        flat: list[Any] = []
+        for page in rows:
+            if isinstance(page, list):
+                flat.extend(page)
+        rows = flat
 
+    scale_to_logical = _physical_to_logical()
     out: list[Element] = []
     for row in rows or []:
         try:
@@ -1499,22 +1775,73 @@ def _scan_ocr(monitor: dict, deadline: float) -> list[Element]:
             width, height = int(max(xs) - left), int(max(ys) - top)
             if width < MIN_SIZE_PX or height < MIN_SIZE_PX:
                 continue
-            # Image pixels to the space the mouse is driven in. `px` is measured
-            # from this very capture: 2.0 on a Retina panel, 1.0 almost
-            # everywhere else.
+            # Convert screenshot image pixels -> monitor space -> logical mouse space.
             out.append(Element(
                 eid=len(out), role=ROLE_TEXT, name=text, value="",
-                left=int(round(monitor["left"] + left / px)),
-                top=int(round(monitor["top"] + top / px)),
-                width=int(round(width / px)),
-                height=int(round(height / px)),
+                left=int(round((monitor["left"] + left / px) * scale_to_logical)),
+                top=int(round((monitor["top"] + top / px) * scale_to_logical)),
+                width=max(1, int(round((width / px) * scale_to_logical))),
+                height=max(1, int(round((height / px) * scale_to_logical))),
                 enabled=True, focused=False, scrollable=False, depth=0,
             ))
         except Exception:
             continue
         if len(out) >= MAX_ELEMENTS:
             break
+    with _ocr_cache_lock:
+        _ocr_cache = (mon_key, time.monotonic(), list(out))
     return out
+
+
+def _rect_iou(r1: tuple[int, int, int, int], r2: tuple[int, int, int, int]) -> float:
+    x1, y1, w1, h1 = r1
+    x2, y2, w2, h2 = r2
+    ax1, ay1, ax2, ay2 = x1, y1, x1 + max(0, w1), y1 + max(0, h1)
+    bx1, by1, bx2, by2 = x2, y2, x2 + max(0, w2), y2 + max(0, h2)
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    inter = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    if inter <= 0:
+        return 0.0
+    union = max(1, (w1 * h1) + (w2 * h2) - inter)
+    return inter / float(union)
+
+
+def _merge_uia_and_ocr(uia_els: list[Element], ocr_els: list[Element], *, max_elements: int = MAX_ELEMENTS) -> list[Element]:
+    """Fuse accessibility tree controls with non-overlapping OCR text blocks."""
+    merged: list[Element] = []
+    seen_rects: list[tuple[tuple[int, int, int, int], str]] = []
+    for el in uia_els:
+        merged.append(el)
+        seen_rects.append((el.rect, fold(el.name or el.value or "")))
+    for oel in ocr_els:
+        if len(merged) >= max_elements:
+            break
+        o_name = fold(oel.name)
+        dup = False
+        for u_rect, u_text in seen_rects:
+            iou = _rect_iou(oel.rect, u_rect)
+            if iou >= 0.45 and u_text and (o_name in u_text or u_text in o_name):
+                dup = True
+                break
+        if dup:
+            continue
+        merged.append(Element(
+            eid=len(merged),
+            role=oel.role,
+            name=oel.name,
+            value=oel.value,
+            left=oel.left,
+            top=oel.top,
+            width=oel.width,
+            height=oel.height,
+            enabled=oel.enabled,
+            focused=oel.focused,
+            scrollable=oel.scrollable,
+            depth=oel.depth,
+            protected=oel.protected,
+        ))
+    return merged
 
 
 # ---------------------------------------------------------------------------
@@ -2070,16 +2397,18 @@ def missing_packages() -> list[str]:
         out.append("mss")
     if not _HAS_PIL:
         out.append("pillow")
+    if not _HAS_OCR:
+        out.append("rapidocr-onnxruntime")
     return out
 
 
-def look(*, budget_s: float = SCAN_BUDGET_S, allow_ocr: bool = True) -> View:
+def look(*, budget_s: float = SCAN_BUDGET_S, allow_ocr: bool = True, fuse_ocr: bool = False) -> View:
     """Read the screen. Never raises.
 
-    The accessibility tree is tried first on every platform. If it is absent,
-    forbidden, empty or too slow, and `allow_ocr` is set and an engine exists,
-    OCR fills in with a view that is marked degraded. Failing that, a View
-    comes back with degraded=True and a reason a model can read aloud.
+    The accessibility tree is tried first on every platform. On browsers or
+    hybrid canvases (or when ``fuse_ocr=True``), OCR text blocks are fused onto
+    the UIA tree (``source="uia+ocr"``). If accessibility is absent, thin, or
+    slow and ``allow_ocr`` is enabled, OCR provides text-level perception.
     """
     started = time.monotonic()
     deadline = started + max(0.2, budget_s)
@@ -2164,6 +2493,23 @@ def look(*, budget_s: float = SCAN_BUDGET_S, allow_ocr: bool = True) -> View:
                     view.app, elements,
                     view.window_rect if view.window_rect[2] else bounds)
                 if not thin:
+                    want_hybrid_ocr = (
+                        allow_ocr
+                        and _HAS_OCR
+                        and (
+                            fuse_ocr
+                            or _looks_like_browser(view.app)
+                            or sum(1 for el in elements if el.name and el.depth >= 2) < 8
+                        )
+                    )
+                    if want_hybrid_ocr:
+                        try:
+                            ocr_els = _scan_ocr(monitor_rect(view), started + max(0.3, budget_s) * 2.2)
+                            if ocr_els:
+                                elements = _merge_uia_and_ocr(elements, ocr_els)
+                                view.source = f"{view.source}+ocr"
+                        except Exception:
+                            pass
                     view.elements = elements
                     view.degraded = False
                     view.digest = _digest_elements(view.app, view.title, elements)

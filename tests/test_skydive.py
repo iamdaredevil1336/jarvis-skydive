@@ -2224,6 +2224,116 @@ class SkydiveActionToolTests(unittest.TestCase):
         finally:
             confirm.bind(None, None)
 
+    def test_stage_b_uia_ocr_fusion_perception_and_fast_tools(self):
+        import json as _json
+        from PIL import Image, ImageDraw
+        from core import action_loader, gemini, perception
+        from core.skydive_planner import ScreenHistory, VisionPlanner
+        from providers import llm_openai
+
+        # 1) Hybrid UIA + OCR fusion ('uia+ocr') combines UIA toolbar + OCR canvas elements
+        uia_btn = screenview.Element(
+            eid=0, role="button", name="Back", value="", left=20, top=40, width=40, height=30, depth=2
+        )
+        uia_toolbar_txt = screenview.Element(
+            eid=1, role="button", name="Refresh", value="", left=70, top=40, width=40, height=30, depth=2
+        )
+        uia_url = screenview.Element(
+            eid=2, role="edit", name="Address", value="youtube.com", left=130, top=40, width=500, height=30, depth=2
+        )
+        ocr_card = screenview.Element(
+            eid=0, role="text", name="LoFi Beats Mix", value="", left=300, top=380, width=220, height=28, depth=0
+        )
+        ocr_dup = screenview.Element(
+            eid=1, role="text", name="Refresh", value="", left=70, top=40, width=40, height=30, depth=0
+        )
+        with mock.patch.object(screenview, "_foreground", return_value=("chrome.exe", "YouTube", 99999, 123)), \
+             mock.patch.object(screenview, "_foreground_rect", return_value=(0, 0, 1280, 800)), \
+             mock.patch.object(screenview, "all_windows", return_value=[("chrome.exe", "YouTube")]), \
+             mock.patch.object(screenview, "_is_own_window", return_value=False), \
+             mock.patch.object(screenview, "_is_slow", return_value=False), \
+             mock.patch.object(screenview, "_HAS_PYWINAUTO", True), \
+             mock.patch.object(screenview, "_HAS_OCR", True), \
+             mock.patch.object(screenview, "_scan_windows", return_value=[uia_btn, uia_toolbar_txt, uia_url]), \
+             mock.patch.object(screenview, "_scan_ocr", return_value=[ocr_dup, ocr_card]):
+            v_hybrid = screenview.look(budget_s=1.0, allow_ocr=True)
+        self.assertEqual(v_hybrid.source, "uia+ocr")
+        self.assertFalse(v_hybrid.degraded)
+        self.assertEqual(len(v_hybrid.elements), 4)
+        self.assertTrue(any(e.name == "LoFi Beats Mix" for e in v_hybrid.elements))
+
+        # 2) Perception module extracts ocr_lines, popups, loading, errors, and frame delta
+        im1 = Image.new("RGB", (640, 400), (15, 22, 35))
+        draw = ImageDraw.Draw(im1)
+        draw.rectangle([100, 100, 260, 150], outline=(240, 240, 240), fill=(50, 70, 95), width=2)
+        dlg_el = screenview.Element(
+            eid=0, role="dialog", name="Confirm Action", value="", left=200, top=120, width=240, height=120
+        )
+        prog_el = screenview.Element(
+            eid=1, role="progressbar", name="Loading page", value="45%", left=10, top=60, width=300, height=10
+        )
+        err_el = screenview.Element(
+            eid=2, role="text", name="Connection failed — try again", value="", left=40, top=220, width=280, height=24
+        )
+        mock_v = screenview.View(
+            source="uia+ocr", degraded=False, app="chrome.exe", title="YouTube",
+            elements=[dlg_el, prog_el, err_el, ocr_card],
+        )
+        with mock.patch.object(screenview, "look", return_value=mock_v), \
+             mock.patch.object(screenview, "capture", return_value=(im1, {"left": 0, "top": 0, "width": 640, "height": 400}, 1.0)):
+            p1 = perception.perceive(allow_cv=True)
+            rs = perception.read_screen_text()
+        self.assertEqual(p1.active_dialog, "Confirm Action")
+        self.assertTrue(p1.loading)
+        self.assertTrue(any("failed" in e.lower() for e in p1.errors))
+        self.assertGreaterEqual(len(p1.ocr_lines), 1)
+        self.assertGreaterEqual(len(p1.visual_boxes), 1)
+        self.assertIn("LoFi Beats Mix", rs["lines"])
+
+        # 3) action_loader discovers all 8 fast atomic tools alongside computer_control
+        reg = action_loader.discover_actions(ROOT / "actions")
+        for tname in ("move", "click", "double_click", "drag", "scroll", "type_text", "press_key", "read_screen"):
+            self.assertTrue(reg.has(tname), f"Missing fast tool: {tname}")
+        with mock.patch.object(screenview, "look", return_value=mock_v):
+            rs_out = reg.run("read_screen", {"allow_ocr": True})
+        self.assertIn("status=done", rs_out)
+        self.assertIn("LoFi Beats Mix", rs_out)
+
+        # 4) VisionPlanner prov: passes image bytes and ScreenHistory populates ocr_lines;
+        #    parts_to_openai & _to_live_parts accept raw PIL.Image objects cleanly
+        oai_msgs = llm_openai.parts_to_openai(["Look:", im1])
+        self.assertIsInstance(oai_msgs, list)
+        self.assertEqual(oai_msgs[1]["type"], "image_url")
+        live_parts = gemini._to_live_parts(["Look:", im1])
+        self.assertIn("inline_data", live_parts[1])
+
+        sh = ScreenHistory()
+        fr = sh.capture_frame(
+            capture_fn=lambda: (im1, {"left": 0, "top": 0, "width": 640, "height": 400}, 1.0),
+            own_rects_fn=lambda: [],
+            look_fn=lambda: mock_v,
+            force=True,
+        )
+        self.assertIsNotNone(fr)
+        self.assertGreaterEqual(len(fr.ocr_lines), 1)
+
+        seen_contents = []
+        with mock.patch("core.gemini.text", side_effect=lambda contents, **kw: (seen_contents.append(contents), "DONE done")[1]):
+            vp = VisionPlanner(SkydiveController(initial_mode="act", persist_fn=None), executor=None, model_fn=lambda: "prov:ollama")
+            from core.skydive_planner import _default_gemini_stream
+            import threading
+            chunks = list(_default_gemini_stream("prov:ollama", "find button", fr, threading.Event()))
+        self.assertEqual(chunks, ["DONE done"])
+        self.assertEqual(len(seen_contents[0]), 2)
+        self.assertIn("inline_data", seen_contents[0][1])
+
+        # 5) main.py wires look_fn, capture_fn, follow_active_monitor, and task streaming
+        main_src = (ROOT / "main.py").read_text(encoding="utf-8")
+        self.assertIn("look_fn=lambda: _sv.look(", main_src)
+        self.assertIn("capture_fn=_sv.capture", main_src)
+        self.assertIn("ScreenStreamer(follow_active_monitor=True)", main_src)
+        self.assertIn("_desktop_task_active", main_src)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

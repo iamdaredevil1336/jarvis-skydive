@@ -431,11 +431,19 @@ def _resolve_target(params: dict) -> tuple[tuple[int, int] | None, Any]:
         return None, None
     try:
         from core import screenview
-        view = screenview.look(budget_s=1.0, allow_ocr=True)
+        view = screenview.look(budget_s=1.0, allow_ocr=False)
         if view is not None:
             matches = view.find(text=label, limit=1)
             if matches:
                 return matches[0].center, matches[0]
+        try:
+            view2 = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+        except TypeError:
+            view2 = screenview.look(budget_s=1.2, allow_ocr=True)
+        if view2 is not None:
+            matches2 = view2.find(text=label, limit=1)
+            if matches2:
+                return matches2[0].center, matches2[0]
     except Exception:
         pass
     return _screen_find(label), None
