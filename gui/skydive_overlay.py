@@ -212,16 +212,20 @@ class SkydiveAnnotationOverlay(QWidget):
     def dismiss_button(self, aid: str) -> QPushButton | None:
         return self._close_btns.get(aid)
 
-    def clear_annotations(self) -> None:
+    def clear_annotations(self, *, keep_cursor: bool = False) -> None:
         self._items.clear()
         for btn in list(self._close_btns.values()):
             btn.close()
         self._close_btns.clear()
-        self._ai_cursor = None
+        if not keep_cursor:
+            self._ai_cursor = None
         self._prev_dirty = QRect()
-        self._tick.stop()
-        if self.isVisible():
-            self.hide()
+        if not keep_cursor or self._ai_cursor is None:
+            self._tick.stop()
+            if self.isVisible():
+                self.hide()
+        else:
+            self._update_dirty()
 
     def move_ai_cursor(self, payload: dict) -> None:
         """Animate the separate AI cursor flying smoothly toward `(x, y)`."""
@@ -229,7 +233,8 @@ class SkydiveAnnotationOverlay(QWidget):
         tx = float(payload.get("x", 0))
         ty = float(payload.get("y", 0))
         dur_s = max(0.04, float(payload.get("duration_ms", 220)) / 1000.0)
-        ttl_s = max(0.5, float(payload.get("ttl_s", 4.0)))
+        ttl_s = max(0.5, float(payload.get("ttl_s", 4.0) or 4.0))
+        persistent = bool(payload.get("persistent", False))
         if self._ai_cursor is not None:
             sx, sy = self._current_cursor_pos(now)
         else:
@@ -249,7 +254,8 @@ class SkydiveAnnotationOverlay(QWidget):
             "to_y": ty,
             "start": now,
             "dur_s": dur_s,
-            "expires": now + dur_s + ttl_s,
+            "expires": float("inf") if persistent else (now + dur_s + ttl_s),
+            "persistent": persistent,
             "label": str(payload.get("label") or "").strip()[:36],
             "color": str(payload.get("color") or "green"),
         }
@@ -367,7 +373,7 @@ class SkydiveAnnotationOverlay(QWidget):
         self._items = kept
         cursor_flying = False
         if self._ai_cursor is not None:
-            if self._ai_cursor["expires"] <= now:
+            if not self._ai_cursor.get("persistent", False) and self._ai_cursor["expires"] <= now:
                 self._ai_cursor = None
             else:
                 cursor_flying = now < (self._ai_cursor["start"] + self._ai_cursor["dur_s"] + 0.05)
@@ -469,19 +475,19 @@ class SkydiveAnnotationOverlay(QWidget):
             cur = self._ai_cursor
             cx, cy = self._current_cursor_pos(now)
             px_pos, py_pos, _, _ = self._to_widget_rect(cx, cy, 0, 0)
-            ccol = _palette_for_color(cur["color"])
+            ccol = QColor(C.GREEN) if cur.get("persistent") else _palette_for_color(cur["color"])
             pulse = 0.78 + 0.22 * abs((now * 3.0) % 2.0 - 1.0)
-            p.setPen(QPen(with_alpha(ccol, 0.9 * pulse), 2.0))
-            p.setBrush(with_alpha(ccol, 0.14))
-            p.drawEllipse(QPoint(int(px_pos), int(py_pos)), 16, 16)
+            p.setPen(QPen(with_alpha(ccol, 0.92 * pulse), 2.2))
+            p.setBrush(with_alpha(ccol, 0.16))
+            p.drawEllipse(QPoint(int(px_pos), int(py_pos)), 17, 17)
 
             arrow = QPolygonF([
                 QPointF(px_pos, py_pos),
-                QPointF(px_pos + 6.0, py_pos + 21.0),
-                QPointF(px_pos + 11.0, py_pos + 14.0),
-                QPointF(px_pos + 19.0, py_pos + 14.0),
+                QPointF(px_pos + 6.5, py_pos + 22.0),
+                QPointF(px_pos + 11.5, py_pos + 14.5),
+                QPointF(px_pos + 20.0, py_pos + 14.5),
             ])
-            p.setPen(QPen(QColor(C.WHITE), 1.6))
+            p.setPen(QPen(QColor(C.WHITE), 1.8))
             p.setBrush(ccol)
             p.drawPolygon(arrow)
 
@@ -494,8 +500,8 @@ class SkydiveAnnotationOverlay(QWidget):
             tx = max(6, min(self.width() - tw - 6, int(px_pos + 20)))
             ty = max(6, min(self.height() - th - 6, int(py_pos + 18)))
             tag_rect = QRectF(tx, ty, tw, th)
-            p.setPen(QPen(ccol, 1.3))
-            p.setBrush(qcol(C.PANEL, 236))
+            p.setPen(QPen(ccol, 1.4))
+            p.setBrush(qcol(C.PANEL, 238))
             p.drawPolygon(chamfer(tag_rect, 5.0))
             p.setPen(QColor(C.WHITE))
             p.drawText(tag_rect, Qt.AlignmentFlag.AlignCenter, tag)
@@ -594,22 +600,22 @@ class SkydiveFloatingBar(QWidget):
         self._btn_mic = self._mk_btn("MIC ON", self._emit_mic_toggle)
         self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
         self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
+        self._details_open = False
+        self._btn_more = self._mk_btn("⋯", self._toggle_details)
+        self._btn_more.setToolTip("Show extra Skydive tools, telemetry, and screen preview")
 
+        # Keep primary floating bar clean & minimal: Mode badge, live pill, DRIVE/AUTO/GUIDE,
+        # VOICE/CMD, MIC, PAUSE, STOP, and compact `⋯` expander.
         for b in (
+            self._btn_act,
             self._btn_auto,
             self._btn_guide,
-            self._btn_bg,
-            self._btn_act,
-            self._btn_dry,
             self._btn_channel,
             self._btn_vmode,
-            self._btn_speed,
-            self._btn_color,
-            self._btn_clear,
             self._btn_mic,
-            self._btn_preview,
             self._btn_pause,
             self._btn_stop,
+            self._btn_more,
         ):
             row.addWidget(b)
         col_lay.addLayout(row)
@@ -621,22 +627,42 @@ class SkydiveFloatingBar(QWidget):
         self._step_lbl = QLabel("STEP: Idle")
         self._step_lbl.setFont(px_font(10, QFont.Weight.DemiBold))
         self._step_lbl.setStyleSheet(f"color: {C.PRI};")
-        self._step_lbl.setMaximumWidth(260)
+        self._step_lbl.setMaximumWidth(240)
         row2.addWidget(self._step_lbl)
 
-        self._transcript_lbl = QLabel("Ready · voice or Ctrl+D text")
+        self._transcript_lbl = QLabel("Ready · say or type any Chrome/desktop command")
         self._transcript_lbl.setFont(px_font(10))
         self._transcript_lbl.setStyleSheet(f"color: {C.TEXT_MED};")
         self._transcript_lbl.setMaximumWidth(320)
         row2.addWidget(self._transcript_lbl, 1)
 
-        self._caption = QLabel("Ctrl+Shift+Space · 2×Esc Panic")
-        self._caption.setFont(px_font(10))
+        self._caption = QLabel("2×Esc Stop")
+        self._caption.setFont(px_font(9))
         self._caption.setStyleSheet(f"color: {C.TEXT_DIM};")
-        self._caption.setMaximumWidth(220)
+        self._caption.setMaximumWidth(180)
         row2.addWidget(self._caption)
 
         col_lay.addLayout(row2)
+
+        self._details_box = QWidget()
+        det_lay = QVBoxLayout(self._details_box)
+        det_lay.setContentsMargins(0, 2, 0, 0)
+        det_lay.setSpacing(4)
+
+        det_btns = QHBoxLayout()
+        det_btns.setContentsMargins(0, 0, 0, 0)
+        det_btns.setSpacing(6)
+        for b in (
+            self._btn_bg,
+            self._btn_dry,
+            self._btn_speed,
+            self._btn_color,
+            self._btn_clear,
+            self._btn_preview,
+        ):
+            det_btns.addWidget(b)
+        det_btns.addStretch(1)
+        det_lay.addLayout(det_btns)
 
         row3 = QHBoxLayout()
         row3.setContentsMargins(0, 0, 0, 0)
@@ -645,13 +671,16 @@ class SkydiveFloatingBar(QWidget):
         self._telemetry_lbl.setFont(px_font(9, QFont.Weight.DemiBold))
         self._telemetry_lbl.setStyleSheet(f"color: {C.TEXT_DIM};")
         row3.addWidget(self._telemetry_lbl, 1)
-        col_lay.addLayout(row3)
+        det_lay.addLayout(row3)
 
         self._preview_lbl = QLabel()
         self._preview_lbl.setFixedSize(160, 90)
         self._preview_lbl.setStyleSheet(f"background: {C.BG}; border: 1px solid {C.BORDER_B};")
         self._preview_lbl.hide()
-        col_lay.addWidget(self._preview_lbl)
+        det_lay.addWidget(self._preview_lbl)
+
+        self._details_box.hide()
+        col_lay.addWidget(self._details_box)
 
         self._quick_input = QLineEdit()
         self._quick_input.setPlaceholderText("Type command for Skydive (Ctrl+D for voice)…")
@@ -925,8 +954,21 @@ class SkydiveFloatingBar(QWidget):
             f"QPushButton:hover {{ background: {C.RED}; color: {C.BG}; }}"
         )
 
+        self._btn_more.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {C.PRI if self._details_open else C.TEXT_DIM}; border: 1px solid {C.BORDER_B}; padding: 0 7px; }}"
+        )
+
+    def _toggle_details(self) -> None:
+        self._details_open = not self._details_open
+        self._details_box.setVisible(self._details_open and self._mode != "off")
+        self._apply_visual_state()
+        self.adjustSize()
+
     def _toggle_preview(self) -> None:
         self._preview_enabled = not self._preview_enabled
+        if self._preview_enabled and not self._details_open:
+            self._details_open = True
+            self._details_box.setVisible(self._mode != "off")
         self._preview_lbl.setVisible(self._preview_enabled and self._mode != "off")
         self._apply_visual_state()
         self.adjustSize()

@@ -226,15 +226,15 @@ SKYDIVE_MODES = ("off", "auto", "guide", "background", "act", "dry_run")
 
 
 def get_skydive_mode() -> str:
-    """Skydive real-time desktop overlay & computer-use mode."""
-    mode = str(load_api_keys().get("skydive_mode", "off") or "off").strip().lower()
-    return mode if mode in SKYDIVE_MODES else "off"
+    """Skydive real-time desktop overlay & computer-use mode (defaults to Drive `act`)."""
+    mode = str(load_api_keys().get("skydive_mode", "act") or "act").strip().lower()
+    return mode if mode in SKYDIVE_MODES else "act"
 
 
 def save_skydive_mode(mode: str) -> None:
-    m = str(mode or "off").strip().lower()
+    m = str(mode or "act").strip().lower()
     if m not in SKYDIVE_MODES:
-        m = "off"
+        m = "act"
     _save_flag("skydive_mode", m)
 
 
@@ -256,7 +256,7 @@ def save_skydive_barge_in(enabled: bool) -> None:
     _save_flag("skydive_barge_in", bool(enabled))
 
 
-DEFAULT_SKYDIVE_PLANNER_MODEL = "gemini-3.8-flash"
+DEFAULT_SKYDIVE_PLANNER_MODEL = "gemini-3.5-flash-lite"
 
 
 def get_skydive_planner_model() -> str:

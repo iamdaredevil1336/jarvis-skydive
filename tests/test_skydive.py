@@ -55,7 +55,7 @@ class SkydiveConfigTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_defaults_and_persistence(self):
-        self.assertEqual(config_manager.get_skydive_mode(), "off")
+        self.assertEqual(config_manager.get_skydive_mode(), "act")
         self.assertAlmostEqual(config_manager.get_skydive_stream_fps(), 1.0)
         self.assertTrue(config_manager.get_skydive_barge_in())
 
@@ -63,7 +63,7 @@ class SkydiveConfigTests(unittest.TestCase):
         self.assertEqual(config_manager.get_skydive_mode(), "guide")
 
         config_manager.save_skydive_mode("invalid_value")
-        self.assertEqual(config_manager.get_skydive_mode(), "off")
+        self.assertEqual(config_manager.get_skydive_mode(), "act")
 
         config_manager.save_skydive_barge_in(False)
         self.assertFalse(config_manager.get_skydive_barge_in())
@@ -158,7 +158,9 @@ class SkydiveCoreTests(unittest.TestCase):
         self.assertFalse(ctrl.is_active())
         self.assertFalse(ctrl.can_act()[0])
 
-        self.assertEqual(ctrl.toggle_active(), "auto")
+        self.assertEqual(ctrl.toggle_active(), "act")
+        ctrl.set_mode("off")
+        self.assertEqual(ctrl.toggle_active("auto"), "auto")
         self.assertTrue(ctrl.is_active())
         self.assertEqual(ctrl.effective_mode, "guide")
         self.assertEqual(ctrl.resolve_execution_mode(), ("guide", False))
@@ -184,7 +186,7 @@ class SkydiveCoreTests(unittest.TestCase):
         self.assertTrue(ctrl.paused)
         self.assertTrue(ctrl.stopped_locked)
         self.assertFalse(ctrl.can_act()[0])
-        self.assertEqual(len(cleared), 2)
+        self.assertEqual(len(cleared), 3)
         self.assertEqual(panics, ["double_esc"])
 
         # Tool / non-user calls must NOT clear emergency stop lockout
@@ -1498,10 +1500,12 @@ class SkydiveActionToolTests(unittest.TestCase):
         ctrl.set_mode("act", by_user=True)
         self.assertFalse(ctrl.stopped_locked)
 
-        # Startup-OFF rule: fresh controller boots OFF even if config saved 'act'
+        # Always-on Drive default rule: fresh controller boots in active 'act' (DRIVE) mode,
+        # while initial_mode='off' still allows explicit OFF initialization.
         config_manager.save_skydive_mode("act")
         fresh_ctrl = SkydiveController()
-        self.assertEqual(fresh_ctrl.mode, "off")
+        self.assertEqual(fresh_ctrl.mode, "act")
+        self.assertEqual(SkydiveController(initial_mode="off").mode, "off")
 
         # Paused ACT blocks execution AND never focuses target app first
         ctrl.pause("mouse_override")
@@ -2875,6 +2879,102 @@ class SkydiveActionToolTests(unittest.TestCase):
             app.processEvents()
         finally:
             bar.close()
+
+    def test_drive_default_green_cursor_and_chrome_desktop_fallback(self):
+        from PyQt6.QtWidgets import QApplication
+        from actions import browser_control
+        from core import app_adapters, screenact, screenview
+        from core.skydive import SkydiveController
+        from gui.skydive_overlay import SkydiveAnnotationOverlay, SkydiveFloatingBar
+        from memory import config_manager
+
+        # 1) Default Drive mode + gemini-3.5-flash-lite + idle user mouse does not pause Drive
+        self.assertEqual(config_manager.DEFAULT_SKYDIVE_PLANNER_MODEL, "gemini-3.5-flash-lite")
+        ctrl = SkydiveController(persist_fn=None)
+        self.assertEqual(ctrl.mode, "act")
+        self.assertFalse(ctrl.watching_active_task_takeover)
+        ctrl.set_task_active(True)
+        self.assertTrue(ctrl.watching_active_task_takeover)
+        ctrl.begin_ai_action(settle_s=0.4)
+        self.assertFalse(ctrl.watching_active_task_takeover)
+        ctrl.set_task_active(False)
+
+        # 2) Persistent green AI cursor & clean collapsible HUD details bar
+        app = QApplication.instance() or QApplication([])
+        ann = SkydiveAnnotationOverlay()
+        bar = SkydiveFloatingBar()
+        try:
+            ann.move_ai_cursor({"x": 420, "y": 310, "label": "DRIVE", "color": "green", "persistent": True, "duration_ms": 50})
+            self.assertIsNotNone(ann._ai_cursor)
+            self.assertTrue(ann._ai_cursor["persistent"])
+            ann._ai_cursor["start"] -= 10.0
+            ann._on_tick()
+            self.assertIsNotNone(ann._ai_cursor)
+            ann.clear_annotations(keep_cursor=True)
+            self.assertIsNotNone(ann._ai_cursor)
+
+            bar.set_state(ctrl.snapshot())
+            self.assertFalse(bar._details_box.isVisible())
+            bar._toggle_details()
+            self.assertTrue(bar._details_box.isVisible())
+            app.processEvents()
+        finally:
+            ann.close()
+            bar.close()
+
+        # 3) ChromeAdapter & YouTubeAdapter desktop UIA+OCR+Green Cursor fallback when CDP is disabled
+        cursor_calls = []
+        fake_el = screenview.Element(
+            eid=1, role="link", name="Relaxing Lofi Hip Hop Radio - Chill Beats", value="",
+            left=340, top=320, width=280, height=40,
+        )
+        fake_view = screenview.View(
+            app="chrome.exe", title="lofi music - YouTube - Google Chrome",
+            bounds=(0, 0, 1536, 960), source="uia+ocr", elements=[fake_el],
+        )
+        ok_act = screenact.Act(ok=True, action="click", verified=True, actual_point=(480, 340), origin="chrome_desktop")
+        ok_type = screenact.Act(ok=True, action="type", detail="typed")
+        titles = iter([
+            "New Tab - Google Chrome",
+            "lofi music - YouTube - Google Chrome",
+            "lofi music - YouTube - Google Chrome",
+            "lofi music - YouTube - Google Chrome",
+            "Relaxing Lofi Hip Hop Radio - YouTube - Google Chrome",
+            "Relaxing Lofi Hip Hop Radio - YouTube - Google Chrome",
+        ])
+
+        with mock.patch("actions.browser_control.discover_chrome_cdp", return_value={"ok": False, "diagnostic": "cdp off"}), \
+             mock.patch.object(app_adapters, "_find_chrome_windows", return_value=[(12345, "New Tab - Google Chrome", (0, 0, 1536, 960))]), \
+             mock.patch.object(app_adapters, "_chrome_title", side_effect=lambda _h: next(titles, "Relaxing Lofi Hip Hop Radio - YouTube - Google Chrome")), \
+             mock.patch.object(screenact, "_win_focus_hwnd", return_value=True), \
+             mock.patch.object(screenact, "press", return_value=screenact.Act(ok=True, action="press")), \
+             mock.patch.object(screenact, "type_text", return_value=ok_type), \
+             mock.patch.object(screenact, "click", return_value=ok_act), \
+             mock.patch.object(screenview, "look", return_value=fake_view), \
+             mock.patch.object(screenview, "capabilities", return_value={"capture_available": False}), \
+             mock.patch.object(app_adapters, "_notify_ai_cursor", side_effect=lambda *a, **kw: cursor_calls.append((a, kw))), \
+             mock.patch("core.action_logger.log_action", wraps=app_adapters.action_logger.log_action) as m_log:
+            with tempfile.TemporaryDirectory() as td_log:
+                app_adapters.action_logger.set_log_dir(td_log)
+                try:
+                    yt = app_adapters.YouTubeAdapter(app_adapters.ChromeAdapter())
+                    with mock.patch("core.search_pipeline.search_youtube") as m_sy:
+                        m_sy.return_value = mock.MagicMock(
+                            ok=True,
+                            items=[mock.MagicMock(title="Relaxing Lofi Hip Hop Radio", url="https://www.youtube.com/watch?v=abc123", source="Lofi")],
+                        )
+                        yt_res = yt.search_and_play("lofi music", index=1, timeout_s=8.0)
+                    self.assertTrue(yt_res["ok"], yt_res)
+                    self.assertEqual(yt_res["backend"], "chrome_desktop")
+                    self.assertGreaterEqual(len(cursor_calls), 2)
+
+                    res_search = browser_control.browser_control({"action": "search", "query": "java 25 docs", "browser": "chrome"})
+                    self.assertIn("status=done", res_search)
+                    res_click = browser_control.browser_control({"action": "smart_click", "description": "Lofi Hip Hop"})
+                    self.assertIn("status=done", res_click)
+                    self.assertGreaterEqual(m_log.call_count, 2)
+                finally:
+                    app_adapters.action_logger.set_log_dir(None)
 
 
 if __name__ == "__main__":

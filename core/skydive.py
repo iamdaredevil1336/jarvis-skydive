@@ -395,29 +395,28 @@ class SkydiveController:
         initial_mode: str | None = None,
         persist_fn: Callable[[str], None] | None = save_skydive_mode,
     ):
-        # Safety startup-OFF rule: never start with Skydive active on restart.
+        # Default to clean always-on Drive (`act`) mode unless caller specifies otherwise.
         if initial_mode is None:
-            mode = "off"
-            if persist_fn is not None:
-                try:
-                    if get_skydive_mode() != "off":
-                        persist_fn("off")
-                except Exception:
-                    pass
+            try:
+                saved_m = normalize_skydive_mode(get_skydive_mode()) if persist_fn is not None else "act"
+            except Exception:
+                saved_m = "act"
+            mode = saved_m if saved_m in SKYDIVE_MODES and saved_m != "off" else "act"
         else:
             mode = str(initial_mode).strip().lower()
             if mode not in SKYDIVE_MODES:
-                mode = "off"
+                mode = "act"
         self._lock = threading.RLock()
         eff = "guide" if mode == "auto" else mode
         init_speed = get_skydive_speed() if persist_fn is not None else "balanced"
         self._state = SkydiveState(mode=mode, effective_mode=eff, speed=init_speed)
         self._persist_fn = persist_fn
-        self._last_nonzero_mode = mode if mode != "off" else "auto"
+        self._last_nonzero_mode = mode if mode != "off" else "act"
 
         # AI cursor tracking for physical-mouse override detection.
         self._ai_cursor: tuple[int, int] | None = None
         self._ai_acting: bool = False
+        self._task_active: bool = False
         self._ai_guard_until: float = 0.0
         self._human_watch_until: float = 0.0
 
@@ -814,20 +813,28 @@ class SkydiveController:
         label: str = "",
         color: str = "green",
         duration_ms: int | None = None,
+        persistent: bool | None = None,
     ) -> None:
         """Notify the overlay to fly the separate AI cursor to logical desktop `(x, y)`."""
         prof = self.speed_profile()
         dur = int(prof["cursor_fly_ms"] if duration_ms is None else duration_ms)
+        with self._lock:
+            is_persistent = (
+                bool(persistent)
+                if persistent is not None
+                else (self._state.mode in ("act", "auto", "background") and not self._state.stopped_locked)
+            )
         cb = self.on_cursor_move
         if cb is not None:
             try:
                 cb({
                     "x": int(x),
                     "y": int(y),
-                    "label": str(label or "")[:40],
-                    "color": str(color or "green"),
+                    "label": str(label or "AI")[:40],
+                    "color": "green" if is_persistent else str(color or "green"),
                     "duration_ms": max(40, dur),
-                    "ttl_s": 4.0,
+                    "ttl_s": 0.0 if is_persistent else 4.0,
+                    "persistent": is_persistent,
                 })
             except Exception:
                 pass
@@ -896,7 +903,7 @@ class SkydiveController:
 
     @property
     def watching_human_takeover(self) -> bool:
-        """True when human mouse/key takeover polling should be active."""
+        """True when ACT takeover monitoring is eligible."""
         now = time.monotonic()
         with self._lock:
             return (
@@ -907,6 +914,29 @@ class SkydiveController:
                 and not self._ai_acting
                 and now >= self._ai_guard_until
             )
+
+    @property
+    def watching_active_task_takeover(self) -> bool:
+        """True ONLY while an AI task or recent AI cursor action is active (never pauses idle user mouse)."""
+        now = time.monotonic()
+        with self._lock:
+            return (
+                self._state.mode != "off"
+                and self._state.effective_mode == "act"
+                and not self._state.paused
+                and not self._state.stopped_locked
+                and not self._ai_acting
+                and now >= self._ai_guard_until
+                and (self._task_active or now <= self._human_watch_until)
+            )
+
+    def set_task_active(self, active: bool) -> None:
+        with self._lock:
+            self._task_active = bool(active)
+            if not active:
+                self._human_watch_until = min(self._human_watch_until, time.monotonic() + 1.0)
+            snap = self.snapshot()
+        self._emit_state(snap)
 
     def begin_ai_action(self, settle_s: float = 0.5) -> None:
         """Mark the start of an automated pointer/keyboard action."""

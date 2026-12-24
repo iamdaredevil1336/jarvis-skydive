@@ -2727,6 +2727,7 @@ class MainWindow(QMainWindow):
         self._refresh_skydive_btn()
         self._refresh_status_strip()
         mode = str(self._skydive_state.get("mode") or "off").lower()
+        paused = bool(self._skydive_state.get("paused", False))
         if mode == "off":
             if self._skydive_bar is not None:
                 self._skydive_bar.set_state(self._skydive_state)
@@ -2735,6 +2736,26 @@ class MainWindow(QMainWindow):
             return
         self._ensure_skydive_ui()
         self._skydive_bar.set_state(self._skydive_state)
+        if mode in ("act", "auto", "background") and not paused and self._skydive_overlay is not None:
+            if getattr(self._skydive_overlay, "_ai_cursor", None) is None:
+                try:
+                    from core.skydive import get_cursor_pos, primary_logical_rect
+                    pos = get_cursor_pos()
+                    if pos is None:
+                        l, t, w, _ = primary_logical_rect()
+                        pos = (l + w // 2, t + 90)
+                    badge = "DRIVE" if mode == "act" else mode.upper()
+                    self._skydive_overlay.move_ai_cursor({
+                        "x": int(pos[0]),
+                        "y": int(pos[1]),
+                        "label": badge,
+                        "color": "green",
+                        "duration_ms": 60,
+                        "ttl_s": 0.0,
+                        "persistent": True,
+                    })
+                except Exception:
+                    pass
 
     def _on_skydive_annot(self, payload: dict) -> None:
         self._ensure_skydive_ui()
@@ -2756,7 +2777,9 @@ class MainWindow(QMainWindow):
 
     def _on_skydive_clear(self) -> None:
         if self._skydive_overlay is not None:
-            self._skydive_overlay.clear_annotations()
+            mode = str(self._skydive_state.get("mode") or "off").lower()
+            keep = mode in ("act", "auto", "background") and not bool(self._skydive_state.get("paused"))
+            self._skydive_overlay.clear_annotations(keep_cursor=keep)
 
     def closeEvent(self, event):
         for w in (self._skydive_overlay, self._skydive_bar):

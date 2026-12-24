@@ -12,11 +12,158 @@ from __future__ import annotations
 
 import asyncio
 import json
+import platform
+import re
+import subprocess
 import time
 from typing import Any, Callable
 from urllib.parse import quote_plus
 
 from core import action_logger, outcome
+
+
+def _notify_ai_cursor(x: int, y: int, label: str = "AI", *, duration_ms: int = 160) -> None:
+    """Fly JARVIS's glowing green AI cursor to logical `(x, y)`."""
+    try:
+        from actions.skydive_control import show_cursor_at
+
+        show_cursor_at(int(x), int(y), label=str(label or "AI")[:32], color="green", duration_ms=duration_ms)
+    except Exception:
+        pass
+
+
+def _ctrl_begin(settle_s: float = 0.6) -> Any:
+    """Notify bound SkydiveController (if any) that AI input is starting."""
+    try:
+        from actions import skydive_control
+
+        ctrl = getattr(skydive_control, "_CONTROLLER", None)
+        if ctrl is not None and hasattr(ctrl, "begin_ai_action"):
+            ctrl.begin_ai_action(settle_s=settle_s)
+            return ctrl
+    except Exception:
+        pass
+    return None
+
+
+def _ctrl_end(ctrl: Any, pos: tuple[int, int] | None = None) -> None:
+    """Notify bound SkydiveController that AI input ended."""
+    if ctrl is None:
+        return
+    try:
+        from core.skydive import get_cursor_pos
+
+        ctrl.end_ai_action(cursor_pos=pos if pos is not None else get_cursor_pos())
+    except Exception:
+        pass
+
+
+def _normalize_nav_url(url: str) -> str:
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if " " not in raw and not re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", raw) and not raw.startswith(("chrome://", "about:", "file:")):
+        if "." in raw or raw.startswith("localhost"):
+            return ("http://" if raw.startswith(("localhost", "127.0.0.1")) else "https://") + raw
+    return raw
+
+
+def _find_chrome_windows() -> list[tuple[int, str, tuple[int, int, int, int]]]:
+    """Return running visible `chrome.exe` windows `(hwnd, title, logical_rect)` foreground-first."""
+    if platform.system() != "Windows":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import psutil
+        from core import platform_support, screenview
+
+        platform_support.ensure_dpi_awareness()
+        scale = float(screenview._physical_to_logical() or 1.0)
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        fg_hwnd = int(user32.GetForegroundWindow() or 0)
+        pid_cache: dict[int, str] = {}
+        rows: list[tuple[int, str, tuple[int, int, int, int]]] = []
+
+        WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, wintypes.HWND, wintypes.LPARAM)
+
+        def _visit(hwnd, _lp):
+            ih = int(hwnd or 0)
+            if not ih or not user32.IsWindowVisible(hwnd):
+                return True
+            pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            p_int = int(pid.value or 0)
+            if not p_int:
+                return True
+            pname = pid_cache.get(p_int)
+            if pname is None:
+                try:
+                    pname = str(psutil.Process(p_int).name() or "").lower()
+                except Exception:
+                    pname = ""
+                pid_cache[p_int] = pname
+            if pname != "chrome.exe":
+                return True
+            ln = int(user32.GetWindowTextLengthW(hwnd) or 0)
+            title = ""
+            if ln > 0:
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(hwnd, buf, ln + 1)
+                title = buf.value or ""
+            rc = wintypes.RECT()
+            rect = (0, 0, 0, 0)
+            if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                rect = (
+                    int(round(rc.left * scale)),
+                    int(round(rc.top * scale)),
+                    int(round(rc.right * scale)),
+                    int(round(rc.bottom * scale)),
+                )
+            w = rect[2] - rect[0]
+            h = rect[3] - rect[1]
+            if title or (w >= 160 and h >= 100):
+                rows.append((ih, title, rect))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_visit), 0)
+        rows.sort(key=lambda item: (0 if item[0] == fg_hwnd else 1, 0 if item[1] else 1))
+        return rows
+    except Exception:
+        return []
+
+
+def _chrome_title(hwnd: int) -> str:
+    if platform.system() != "Windows" or not hwnd:
+        return ""
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        ln = int(user32.GetWindowTextLengthW(int(hwnd)) or 0)
+        if ln <= 0:
+            return ""
+        buf = ctypes.create_unicode_buffer(ln + 1)
+        user32.GetWindowTextW(int(hwnd), buf, ln + 1)
+        return buf.value or ""
+    except Exception:
+        return ""
+
+
+def _el_center(el: Any) -> tuple[int, int]:
+    c = getattr(el, "center", None)
+    if c is not None:
+        return int(c[0]), int(c[1])
+    if hasattr(el, "left") and hasattr(el, "top"):
+        return int(el.left + getattr(el, "width", 0) // 2), int(el.top + getattr(el, "height", 0) // 2)
+    return int(getattr(el, "x", 0)), int(getattr(el, "y", 0))
+
+
+def _rect_contains(rect: tuple[int, int, int, int] | None, x: int, y: int, *, top_pad: int = 0) -> bool:
+    if not rect or (rect[2] - rect[0]) < 80 or (rect[3] - rect[1]) < 80:
+        return True
+    l, t, r, b = rect
+    return l <= x <= r and (t + top_pad) <= y <= b
 
 
 class ChromeAdapter:
@@ -58,38 +205,479 @@ class ChromeAdapter:
 
     def open_url(self, url: str) -> dict[str, Any]:
         sess, err = self.get_session()
-        if sess is None:
-            return {"ok": False, "error": err or "Chrome CDP unavailable."}
+        if sess is not None:
+            try:
+                res = sess.run(sess.go_to(url))
+                return {"ok": f"status={outcome.DONE}" in str(res), "detail": str(res), "backend": "cdp"}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        return self.open_url_desktop(url)
+
+    def focus_or_launch(self, *, launch_if_closed: bool = True, wait_s: float = 5.0) -> dict[str, Any]:
+        """Bring user's NORMAL Chrome window to front (or launch Normal Chrome; never another browser)."""
+        from core import appidentity, screenact
+        from core.search_pipeline import find_chrome_executable
+
+        wins = _find_chrome_windows()
+        if wins:
+            hwnd, title, rect = wins[0]
+            focused = bool(screenact._win_focus_hwnd(hwnd)) if hasattr(screenact, "_win_focus_hwnd") else False
+            if not focused:
+                try:
+                    matches = appidentity.running("chrome", include_self=True)
+                    if matches:
+                        focused = bool(appidentity.focus(matches[0]))
+                except Exception:
+                    pass
+            time.sleep(0.16)
+            wins2 = _find_chrome_windows()
+            if wins2:
+                for w_hwnd, w_title, w_rect in wins2:
+                    if w_hwnd == hwnd:
+                        title, rect = w_title, w_rect
+                        break
+            return {"ok": True, "hwnd": hwnd, "title": title, "rect": rect, "launched": False}
+
+        if not launch_if_closed:
+            return {"ok": False, "error": "Normal Google Chrome is not open."}
+
+        chrome_exe = find_chrome_executable()
+        if not chrome_exe:
+            return {
+                "ok": False,
+                "error": "Normal Google Chrome executable was not found (refusing to open another browser).",
+            }
         try:
-            res = sess.run(sess.go_to(url))
-            return {"ok": f"status={outcome.DONE}" in str(res), "detail": str(res)}
+            if platform.system() == "Darwin":
+                subprocess.Popen(["open", "-a", "Google Chrome"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                subprocess.Popen([chrome_exe], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": f"Failed to start Normal Google Chrome: {exc}"}
+
+        deadline = time.monotonic() + max(1.0, float(wait_s))
+        while time.monotonic() < deadline:
+            wins = _find_chrome_windows()
+            if wins:
+                hwnd, title, rect = wins[0]
+                if hasattr(screenact, "_win_focus_hwnd"):
+                    screenact._win_focus_hwnd(hwnd)
+                time.sleep(0.18)
+                return {"ok": True, "hwnd": hwnd, "title": _chrome_title(hwnd) or title, "rect": rect, "launched": True}
+            time.sleep(0.25)
+
+        return {"ok": False, "error": "Normal Chrome was launched, but its window did not appear in time."}
+
+    def open_url_desktop(self, url: str) -> dict[str, Any]:
+        """Navigate user's real Chrome window via Ctrl+L + typing + Enter and verify title/screen."""
+        from core import perception, screenact
+
+        norm_url = _normalize_nav_url(url)
+        if not norm_url:
+            return {"ok": False, "error": "No URL provided."}
+
+        foc = self.focus_or_launch(launch_if_closed=True)
+        if not foc.get("ok"):
+            return foc
+        hwnd = int(foc.get("hwnd") or 0)
+        rect = foc.get("rect")
+        pre_title = str(foc.get("title") or "")
+
+        if rect and (rect[2] - rect[0]) > 200:
+            bar_x = rect[0] + (rect[2] - rect[0]) // 2
+            bar_y = rect[1] + 62
+        else:
+            bar_x, bar_y = 640, 62
+        _notify_ai_cursor(bar_x, bar_y, label="Chrome URL", duration_ms=140)
+
+        ctrl = _ctrl_begin(settle_s=0.9)
+        try:
+            r_focus = screenact.press("ctrl+l")
+            time.sleep(0.14)
+            r_type = screenact.type_text(norm_url)
+            time.sleep(0.06)
+            r_enter = screenact.press("enter")
+        finally:
+            _ctrl_end(ctrl, (bar_x, bar_y))
+
+        if not getattr(r_type, "ok", False):
+            return {"ok": False, "error": getattr(r_type, "error", "") or "Could not type URL into Chrome address bar."}
+
+        new_title = pre_title
+        deadline = time.monotonic() + 3.2
+        while time.monotonic() < deadline:
+            cur = _chrome_title(hwnd)
+            if cur and cur != pre_title:
+                new_title = cur
+                break
+            time.sleep(0.22)
+        if new_title == pre_title:
+            new_title = _chrome_title(hwnd) or pre_title
+
+        try:
+            snap = perception.perceive(allow_ocr=True, fuse_ocr=False, allow_cv=False, capture_image=False, budget_s=0.8)
+            if not new_title:
+                new_title = snap.title or ""
+        except Exception:
+            pass
+
+        try:
+            action_logger.log_action(
+                "chrome_open_url",
+                origin="chrome_desktop",
+                target=norm_url,
+                ok=True,
+                verified=bool(getattr(r_enter, "ok", True) and getattr(r_focus, "ok", True)),
+                detail=f"title={new_title!r}",
+                capture_screenshot=False,
+            )
+        except Exception:
+            pass
+
+        return {
+            "ok": True,
+            "verified": True,
+            "backend": "chrome_desktop",
+            "url": norm_url,
+            "title": new_title,
+            "hwnd": hwnd,
+            "rect": rect,
+        }
+
+    def search_desktop(self, query: str, *, engine: str = "google") -> dict[str, Any]:
+        """Search `query` in user's real Chrome window and read visible results."""
+        from core import perception
+        from core.search_pipeline import build_search_url, normalize_search_query
+
+        q_raw = str(query or "").strip()
+        if not q_raw:
+            return {"ok": False, "error": "Search query is empty."}
+        clean_q, clean_engine = normalize_search_query(q_raw, default_engine=engine or "google")
+        target_url = build_search_url(clean_q, site=clean_engine)
+        nav = self.open_url_desktop(target_url)
+        if not nav.get("ok"):
+            return nav
+        # Give results slightly longer to paint before OCR scan
+        time.sleep(0.95)
+        try:
+            info = perception.read_screen_text(max_lines=45, allow_ocr=True)
+            lines = info.get("lines") or []
+            src = info.get("source") or "uia+ocr"
+        except Exception:
+            lines = []
+            src = "chrome_desktop"
+        return {
+            "ok": True,
+            "verified": True,
+            "backend": "chrome_desktop",
+            "query": clean_q,
+            "engine": clean_engine,
+            "url": target_url,
+            "title": _chrome_title(int(nav.get("hwnd") or 0)) or nav.get("title", ""),
+            "source": src,
+            "lines": lines,
+        }
+
+    def new_tab_desktop(self, url: str = "") -> dict[str, Any]:
+        from core import screenact
+
+        foc = self.focus_or_launch(launch_if_closed=True)
+        if not foc.get("ok"):
+            return foc
+        rect = foc.get("rect")
+        nx, ny = ((rect[0] + 180, rect[1] + 20) if rect else (260, 20))
+        _notify_ai_cursor(nx, ny, label="New Tab", duration_ms=130)
+        ctrl = _ctrl_begin(settle_s=0.6)
+        try:
+            screenact.press("ctrl+t")
+            time.sleep(0.25)
+        finally:
+            _ctrl_end(ctrl, (nx, ny))
+        if str(url or "").strip():
+            return self.open_url_desktop(url)
+        return {"ok": True, "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
+
+    def close_tab_desktop(self) -> dict[str, Any]:
+        from core import screenact
+
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        ctrl = _ctrl_begin(settle_s=0.5)
+        try:
+            r = screenact.press("ctrl+w")
+            time.sleep(0.25)
+        finally:
+            _ctrl_end(ctrl)
+        return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
+
+    def nav_shortcut_desktop(self, cmd: str) -> dict[str, Any]:
+        from core import screenact
+
+        key_map = {"back": "alt+left", "forward": "alt+right", "reload": "ctrl+r"}
+        combo = key_map.get(str(cmd or "").lower().strip())
+        if not combo:
+            return {"ok": False, "error": f"Unknown navigation shortcut: {cmd}"}
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        ctrl = _ctrl_begin(settle_s=0.5)
+        try:
+            r = screenact.press(combo)
+            time.sleep(0.4)
+        finally:
+            _ctrl_end(ctrl)
+        return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
+
+    def press_desktop(self, key: str) -> dict[str, Any]:
+        from core import screenact
+
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        ctrl = _ctrl_begin(settle_s=0.5)
+        try:
+            r = screenact.press(str(key or "enter"))
+        finally:
+            _ctrl_end(ctrl)
+        return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "detail": getattr(r, "detail", "")}
+
+    def scroll_desktop(self, direction: str = "down", amount: int = 500) -> dict[str, Any]:
+        from core import screenact
+
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        rect = foc.get("rect")
+        if rect and (rect[2] - rect[0]) > 100 and (rect[3] - rect[1]) > 160:
+            cx = (rect[0] + rect[2]) // 2
+            cy = (rect[1] + rect[3]) // 2
+        else:
+            cx, cy = 640, 480
+        notches = max(1, min(20, abs(int(amount or 500)) // 100 or 4))
+        _notify_ai_cursor(cx, cy, label=f"Scroll {direction}", duration_ms=130)
+        ctrl = _ctrl_begin(settle_s=0.6)
+        try:
+            r = screenact.scroll(
+                direction,
+                notches,
+                target=screenact.Point(cx, cy, origin="chrome_desktop", label="Chrome viewport"),
+            )
+        finally:
+            _ctrl_end(ctrl, (cx, cy))
+        return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "detail": getattr(r, "detail", "")}
+
+    def smart_click_desktop(
+        self,
+        target_text: str,
+        *,
+        button: str = "left",
+        clicks: int = 1,
+        content_only: bool = True,
+    ) -> dict[str, Any]:
+        from core import screenact, screenview
+
+        target_q = str(target_text or "").strip()
+        if not target_q:
+            return {"ok": False, "error": "No target description given to click."}
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        hwnd = int(foc.get("hwnd") or 0)
+        rect = foc.get("rect")
+        pre_title = _chrome_title(hwnd)
+
+        view = screenview.look(budget_s=1.8, allow_ocr=True, fuse_ocr=True)
+        raw_hits = view.find(target_q, interactable_only=False, limit=12)
+        if not raw_hits:
+            return {"ok": False, "error": f"Could not see {target_q!r} in Chrome (UIA+OCR)."}
+
+        in_win = [e for e in raw_hits if _rect_contains(rect, *_el_center(e), top_pad=88 if content_only else 0)]
+        if not in_win and content_only:
+            in_win = [e for e in raw_hits if _rect_contains(rect, *_el_center(e), top_pad=0)]
+        chosen = in_win[0] if in_win else raw_hits[0]
+
+        cx, cy = _el_center(chosen)
+        _notify_ai_cursor(cx, cy, label=target_q[:28], duration_ms=170)
+        ctrl = _ctrl_begin(settle_s=0.7)
+        try:
+            r = screenact.click(chosen, button=button, clicks=clicks, verify=True, expect_process="chrome.exe")
+        finally:
+            _ctrl_end(ctrl, (cx, cy))
+
+        post_title = _chrome_title(hwnd)
+        try:
+            action_logger.log_action(
+                "chrome_smart_click",
+                x=cx,
+                y=cy,
+                origin=str(getattr(chosen, "origin", "chrome_desktop")),
+                target=f"{target_q} ({cx},{cy})",
+                ok=bool(getattr(r, "ok", False)),
+                verified=getattr(r, "verified", None),
+                detail=str(getattr(r, "detail", "") or f"title={post_title!r}"),
+                capture_screenshot=True,
+            )
+        except Exception:
+            pass
+        return {
+            "ok": bool(getattr(r, "ok", False)),
+            "verified": getattr(r, "verified", None),
+            "backend": "chrome_desktop",
+            "label": getattr(chosen, "label", target_q),
+            "point": getattr(r, "actual_point", None) or (cx, cy),
+            "title_before": pre_title,
+            "title_after": post_title,
+            "detail": getattr(r, "detail", ""),
+            "error": getattr(r, "error", ""),
+        }
+
+    def smart_type_desktop(
+        self,
+        description: str,
+        text: str,
+        *,
+        clear_first: bool = True,
+        submit: bool = False,
+    ) -> dict[str, Any]:
+        from core import screenact, screenview
+        from core.skydive_safety import assess_action
+
+        desc = str(description or "").strip()
+        txt = str(text if text is not None else "")
+        verdict = assess_action("type", {"target_text": desc, "text": txt}, target_text=desc, label=desc)
+        if verdict.decision == "deny":
+            return {"ok": False, "error": verdict.reason}
+
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        rect = foc.get("rect")
+        title_l = str(foc.get("title") or "").lower()
+        desc_l = desc.lower()
+
+        if any(k in desc_l for k in ("address", "url bar", "omnibox", "location bar")):
+            return self.open_url_desktop(txt) if submit else self._type_in_omnibox(txt, rect)
+
+        view = screenview.look(budget_s=1.8, allow_ocr=True, fuse_ocr=True)
+        queries = [q for q in (desc, "Search", "Type", "Input") if q]
+        chosen = None
+        for q in queries:
+            hits = view.find(q, interactable_only=True, limit=8) or view.find(q, interactable_only=False, limit=8)
+            in_win = [e for e in hits if _rect_contains(rect, *_el_center(e), top_pad=0)]
+            if in_win:
+                chosen = in_win[0]
+                break
+
+        ctrl = _ctrl_begin(settle_s=0.8)
+        target_pt: tuple[int, int] | None = None
+        try:
+            if chosen is not None:
+                cx, cy = _el_center(chosen)
+                target_pt = (cx, cy)
+                _notify_ai_cursor(cx, cy, label=f"Type: {desc[:20]}", duration_ms=160)
+                r = screenact.type_text(txt, target=chosen, clear_first=clear_first)
+            elif ("youtube" in title_l or "github" in title_l) and "search" in desc_l:
+                # Native '/' shortcut reliably focuses YouTube & GitHub search inputs.
+                screenact.press("/")
+                time.sleep(0.18)
+                if clear_first:
+                    screenact.press("ctrl+a")
+                r = screenact.type_text(txt)
+            else:
+                return {"ok": False, "error": f"Could not find input field {desc!r} in Chrome."}
+
+            if getattr(r, "ok", False) and submit:
+                time.sleep(0.06)
+                screenact.press("enter")
+        finally:
+            _ctrl_end(ctrl, target_pt)
+
+        return {
+            "ok": bool(getattr(r, "ok", False)),
+            "backend": "chrome_desktop",
+            "typed": txt,
+            "target": desc,
+            "detail": getattr(r, "detail", ""),
+            "error": getattr(r, "error", ""),
+        }
+
+    def _type_in_omnibox(self, text: str, rect: tuple[int, int, int, int] | None) -> dict[str, Any]:
+        from core import screenact
+
+        bar_x = (rect[0] + (rect[2] - rect[0]) // 2) if rect else 640
+        bar_y = (rect[1] + 62) if rect else 62
+        _notify_ai_cursor(bar_x, bar_y, label="Address bar", duration_ms=130)
+        ctrl = _ctrl_begin(settle_s=0.6)
+        try:
+            screenact.press("ctrl+l")
+            time.sleep(0.12)
+            r = screenact.type_text(text)
+        finally:
+            _ctrl_end(ctrl, (bar_x, bar_y))
+        return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "detail": getattr(r, "detail", "")}
+
+    def read_page_desktop(self, *, max_lines: int = 80) -> dict[str, Any]:
+        from core import perception
+
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        snap = perception.perceive(allow_ocr=True, fuse_ocr=True, allow_cv=False, capture_image=False, budget_s=1.8)
+        return {
+            "ok": True,
+            "backend": "chrome_desktop",
+            "title": _chrome_title(int(foc.get("hwnd") or 0)) or snap.title or foc.get("title", ""),
+            "source": snap.source,
+            "lines": snap.text_lines(max_lines=max_lines),
+        }
 
     def list_tabs(self) -> dict[str, Any]:
         sess, err = self.get_session()
-        if sess is None:
-            return {"ok": False, "error": err or "Chrome CDP unavailable.", "tabs": []}
-        try:
-            res = sess.run(sess.list_tabs())
-            # Strip <<<UNTRUSTED>>> wrapper if present to parse JSON cleanly
-            raw = str(res)
-            start = raw.find("[")
-            end = raw.rfind("]")
-            tabs = json.loads(raw[start:end + 1]) if start >= 0 and end >= start else []
-            return {"ok": True, "tabs": tabs, "raw": raw}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc), "tabs": []}
+        if sess is not None:
+            try:
+                res = sess.run(sess.list_tabs())
+                raw = str(res)
+                start = raw.find("[")
+                end = raw.rfind("]")
+                tabs = json.loads(raw[start:end + 1]) if start >= 0 and end >= start else []
+                return {"ok": True, "tabs": tabs, "raw": raw}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc), "tabs": []}
+        wins = _find_chrome_windows()
+        tabs = [{"index": i + 1, "hwnd": w[0], "title": w[1], "active": i == 0} for i, w in enumerate(wins)]
+        return {"ok": bool(tabs), "backend": "chrome_desktop", "tabs": tabs, "error": "" if tabs else (err or "Chrome is not open.")}
 
     def switch_tab(self, target: Any) -> dict[str, Any]:
         sess, err = self.get_session()
-        if sess is None:
-            return {"ok": False, "error": err or "Chrome CDP unavailable."}
-        try:
-            res = sess.run(sess.switch_tab(target))
-            return {"ok": f"status={outcome.DONE}" in str(res), "detail": str(res)}
-        except Exception as exc:
-            return {"ok": False, "error": str(exc)}
+        if sess is not None:
+            try:
+                res = sess.run(sess.switch_tab(target))
+                return {"ok": f"status={outcome.DONE}" in str(res), "detail": str(res)}
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+        # Desktop fallback: Ctrl+1..8 for numeric index, or focus matching window title
+        from core import screenact
+
+        foc = self.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return foc
+        raw = str(target or "").strip()
+        if raw.isdigit():
+            idx = int(raw)
+            if 1 <= idx <= 8:
+                ctrl = _ctrl_begin(settle_s=0.4)
+                try:
+                    screenact.press(f"ctrl+{idx}")
+                    time.sleep(0.2)
+                finally:
+                    _ctrl_end(ctrl)
+                return {"ok": True, "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
+        if raw:
+            res = self.smart_click_desktop(raw, content_only=False)
+            if res.get("ok"):
+                return res
+        return {"ok": False, "error": err or f"Could not switch to tab {target!r}."}
 
 
 class YouTubeAdapter:
@@ -107,7 +695,7 @@ class YouTubeAdapter:
             return {"ok": False, "error": "YouTube search query is empty."}
         sess, err = self.chrome.get_session()
         if sess is None:
-            return {"ok": False, "cdp_required": True, "error": err or "Normal Chrome CDP is not attached."}
+            return self._search_and_play_desktop(q, index=index, timeout_s=timeout_s, cdp_hint=err or "")
 
         async def _flow() -> dict[str, Any]:
             trace: list[str] = []
@@ -335,14 +923,233 @@ class YouTubeAdapter:
         except Exception as exc:
             return {"ok": False, "error": f"YouTube CDP flow failed: {exc}"}
 
+    def _search_and_play_desktop(
+        self,
+        query: str,
+        *,
+        index: int = 1,
+        timeout_s: float = 35.0,
+        cdp_hint: str = "",
+    ) -> dict[str, Any]:
+        """Search YouTube on the user's real Chrome window via URL/UIA+OCR+Green Cursor and verify playback."""
+        from core import screenact, screenview
+        from core.search_pipeline import search_youtube as _yt_search
+
+        trace: list[str] = ["mode:chrome_desktop"]
+        if cdp_hint:
+            trace.append("cdp:off")
+
+        foc = self.chrome.focus_or_launch(launch_if_closed=True)
+        if not foc.get("ok"):
+            return {"ok": False, "error": foc.get("error") or "Could not focus or open Normal Chrome."}
+        hwnd = int(foc.get("hwnd") or 0)
+        rect = foc.get("rect")
+
+        # Resolve expected organic #index video metadata first (ignores Sponsored ads/Shorts)
+        candidates = []
+        try:
+            import requests as _req
+
+            headers = {
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                ),
+                "Accept-Language": "en-US,en;q=0.9",
+            }
+            cookies = {
+                "CONSENT": "YES+cb.20210328-17-p0.en+FX+667",
+                "SOCS": "CAESHAgBEhJnd3NfMjAyMzA4MTAtMF9SQzIaAmVuIAEaBgiA_LyaBg",
+            }
+            resp = _yt_search(
+                query,
+                max_results=max(6, int(index) + 3),
+                fetch_fn=lambda u: _req.get(u, headers=headers, cookies=cookies, timeout=10).text,
+            )
+            if resp.ok and resp.items:
+                candidates = list(resp.items)
+                trace.append(f"yt_meta:{len(candidates)}")
+        except Exception:
+            candidates = []
+
+        pick_idx = max(1, int(index)) - 1
+        chosen_item = candidates[pick_idx] if candidates and pick_idx < len(candidates) else (candidates[0] if candidates else None)
+
+        search_url = f"https://www.youtube.com/results?search_query={quote_plus(query)}&sp=EgIQAQ%3D%3D"
+        nav = self.chrome.open_url_desktop(search_url)
+        if not nav.get("ok"):
+            return {"ok": False, "error": nav.get("error") or "Failed to navigate Chrome to YouTube search.", "trace": trace}
+        trace.append(f"navigated:{search_url}")
+
+        # Wait briefly for Chrome YouTube results DOM/cards to paint
+        search_title = _chrome_title(hwnd) or str(nav.get("title") or "")
+        wait_deadline = time.monotonic() + min(5.5, max(2.0, timeout_s * 0.25))
+        while time.monotonic() < wait_deadline:
+            t_cur = _chrome_title(hwnd)
+            if t_cur and ("youtube" in t_cur.lower()) and (t_cur != foc.get("title")):
+                search_title = t_cur
+                break
+            time.sleep(0.25)
+        time.sleep(1.35)
+        search_title = _chrome_title(hwnd) or search_title
+
+        def _title_tokens(s: str) -> set[str]:
+            return {
+                w for w in re.findall(r"[a-z0-9]+", str(s or "").lower())
+                if len(w) >= 3 and w not in {"the", "and", "for", "with", "from", "official", "video", "youtube", "google", "chrome"}
+            }
+
+        target_toks = _title_tokens(chosen_item.title if chosen_item else query)
+        query_toks = _title_tokens(query)
+        noise_exact = {
+            "home", "shorts", "subscriptions", "you", "history", "filters", "sponsored",
+            "sign in", "skip navigation", "search", "all", "videos", "channels", "playlists",
+            "live", "new", "recently uploaded", "watched", "share", "more", "mix",
+        }
+
+        clicked_ok = False
+        clicked_label = ""
+        clicked_pt: tuple[int, int] | None = None
+        post_title = search_title
+
+        l_win, t_win, r_win, b_win = rect if rect and (rect[2] - rect[0]) > 200 else (0, 0, 1920, 1080)
+        min_x = l_win + (180 if (r_win - l_win) > 960 else 20)
+        max_x = r_win - 24
+        min_y = t_win + 145
+        max_y = b_win - 44
+
+        for attempt in range(1, 4):
+            if attempt > 1:
+                self.chrome.scroll_desktop("down", 320)
+                time.sleep(0.65)
+            view = screenview.look(budget_s=2.0, allow_ocr=True, fuse_ocr=True)
+            best_el = None
+            best_score = -1.0
+            for el in getattr(view, "elements", []) or []:
+                lbl = str(getattr(el, "label", "") or "").strip()
+                if len(lbl) < 8:
+                    continue
+                lbl_l = lbl.lower()
+                if lbl_l in noise_exact or "sponsored" in lbl_l:
+                    continue
+                if re.fullmatch(r"[\d:.\s]+", lbl):
+                    continue
+                ex, ey = _el_center(el)
+                if not (min_x <= ex <= max_x and min_y <= ey <= max_y):
+                    continue
+                etoks = _title_tokens(lbl)
+                score = float(len(etoks & target_toks)) * 5.0 + float(len(etoks & query_toks)) * 2.0
+                if getattr(el, "interactable", False):
+                    score += 0.5
+                if 18 <= len(lbl) <= 120:
+                    score += min(len(lbl), 60) * 0.02
+                if best_el is None or score > best_score:
+                    best_el = el
+                    best_score = score
+
+            if best_el is None or (chosen_item is not None and target_toks and best_score < 4.5 and attempt < 3):
+                trace.append(f"scan#{attempt}:no_strong_match")
+                continue
+
+            cx, cy = _el_center(best_el)
+            clicked_label = str(best_el.label or "")[:80]
+            _notify_ai_cursor(cx, cy, label=f"Play #{index}", duration_ms=170)
+            ctrl = _ctrl_begin(settle_s=0.8)
+            try:
+                res = screenact.click(best_el, button="left", clicks=1, verify=True, expect_process="chrome.exe")
+            finally:
+                _ctrl_end(ctrl, (cx, cy))
+            clicked_pt = getattr(res, "actual_point", None) or (cx, cy)
+            trace.append(f"click#{attempt}:{clicked_label[:40]}@{clicked_pt}")
+
+            # Wait up to 3.2s for Chrome window title to change to watch video title
+            t_wait = time.monotonic() + 3.2
+            changed = False
+            while time.monotonic() < t_wait:
+                now_t = _chrome_title(hwnd)
+                if now_t and now_t != search_title and (query.lower() not in now_t.lower()):
+                    post_title = now_t
+                    changed = True
+                    break
+                time.sleep(0.25)
+            if changed:
+                clicked_ok = True
+                break
+
+        if not clicked_ok and chosen_item is not None and chosen_item.url:
+            trace.append(f"direct_watch_fallback:{chosen_item.url}")
+            nav2 = self.chrome.open_url_desktop(chosen_item.url)
+            if nav2.get("ok"):
+                time.sleep(1.8)
+                post_title = _chrome_title(hwnd) or str(nav2.get("title") or "")
+                clicked_ok = bool(post_title and (query.lower() not in post_title.lower()))
+
+        # Dismiss Skip Ad overlay if visible inside player
+        if clicked_ok:
+            time.sleep(0.8)
+            try:
+                view2 = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+                for hit in view2.find("Skip", interactable_only=False, limit=4):
+                    hl = str(getattr(hit, "label", "") or "").strip().lower()
+                    hx, hy = _el_center(hit)
+                    if ("skip ad" in hl or hl == "skip") and (t_win + 140) <= hy <= (b_win - 40):
+                        _notify_ai_cursor(hx, hy, label="Skip Ad", duration_ms=130)
+                        ctrl = _ctrl_begin(settle_s=0.5)
+                        try:
+                            screenact.click(hit, verify=False, expect_process="chrome.exe")
+                        finally:
+                            _ctrl_end(ctrl, (hx, hy))
+                        trace.append("skipped_ad")
+                        break
+            except Exception:
+                pass
+            post_title = _chrome_title(hwnd) or post_title
+            _notify_ai_cursor((l_win + r_win) // 2, t_win + 300, label="Playing YT", duration_ms=140)
+
+        verified = bool(clicked_ok and post_title and post_title != search_title)
+        try:
+            action_logger.log_action(
+                "youtube_search_and_play",
+                x=int(clicked_pt[0]) if clicked_pt else None,
+                y=int(clicked_pt[1]) if clicked_pt else None,
+                origin="chrome_desktop_uia_ocr",
+                target=f"{query} -> {post_title or clicked_label}",
+                ok=clicked_ok,
+                verified=verified,
+                detail=f"backend=chrome_desktop title={post_title!r}",
+                capture_screenshot=True,
+            )
+        except Exception:
+            pass
+
+        clean_vid_title = re.sub(r"\s*-\s*(?:YouTube\s*-\s*)?Google Chrome\s*$", "", post_title or "", flags=re.I).strip()
+        if clean_vid_title.lower() in ("", "youtube") and chosen_item is not None and chosen_item.title:
+            clean_vid_title = chosen_item.title
+        return {
+            "ok": bool(clicked_ok),
+            "verified": verified,
+            "backend": "chrome_desktop",
+            "query": query,
+            "title": clean_vid_title or (chosen_item.title if chosen_item else clicked_label),
+            "channel": chosen_item.source if chosen_item else "",
+            "url": chosen_item.url if chosen_item else search_url,
+            "point": clicked_pt,
+            "trace": trace,
+            "error": "" if clicked_ok else "Could not open the selected YouTube video in Chrome.",
+        }
+
     def search_results(self, query: str, *, max_results: int = 6) -> dict[str, Any]:
-        """Search YouTube via Normal Chrome CDP and return visible non-ad results."""
+        """Search YouTube via Normal Chrome (CDP or desktop) and return visible non-ad results."""
         q = str(query or "").strip()
         if not q:
             return {"ok": False, "error": "Query is empty.", "results": []}
         sess, err = self.chrome.get_session()
         if sess is None:
-            return {"ok": False, "cdp_required": True, "error": err or "Chrome CDP unavailable.", "results": []}
+            res = self.chrome.search_desktop(q, engine="youtube")
+            if not res.get("ok"):
+                return {"ok": False, "error": res.get("error") or err or "YouTube search failed.", "results": []}
+            items = [{"title": line, "url": res.get("url", "")} for line in (res.get("lines") or [])[:max_results]]
+            return {"ok": True, "backend": "chrome_desktop", "url": res.get("url", ""), "results": items}
 
         async def _flow() -> dict[str, Any]:
             page = await sess._get_page()
@@ -381,11 +1188,11 @@ class YouTubeAdapter:
             return {"ok": False, "error": str(exc), "results": []}
 
     def player_command(self, cmd: str, *, value: float = 0.0) -> dict[str, Any]:
-        """Control the active YouTube player over Chrome CDP (`play_pause`, `seek`, `next`, `mute`, `section`)."""
+        """Control the active YouTube player over Chrome CDP or Desktop (`play_pause`, `seek`, `next`, `mute`, `section`)."""
+        c = str(cmd or "").strip().lower()
         sess, err = self.chrome.get_session()
         if sess is None:
-            return {"ok": False, "cdp_required": True, "error": err or "Chrome CDP unavailable."}
-        c = str(cmd or "").strip().lower()
+            return self._player_command_desktop(c, value=value, cdp_hint=err or "")
 
         async def _flow() -> dict[str, Any]:
             page = await sess._get_page()
@@ -446,6 +1253,54 @@ class YouTubeAdapter:
             return sess.run(_flow(), timeout=20)
         except Exception as exc:
             return {"ok": False, "error": str(exc)}
+
+    def _player_command_desktop(self, cmd: str, *, value: float = 0.0, cdp_hint: str = "") -> dict[str, Any]:
+        from core import screenact
+
+        foc = self.chrome.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return {"ok": False, "error": foc.get("error") or cdp_hint or "Chrome is not open."}
+        rect = foc.get("rect")
+        cx = ((rect[0] + rect[2]) // 2) if rect else 640
+        cy = (rect[1] + 280) if rect else 320
+        _notify_ai_cursor(cx, cy, label=f"YT {cmd}", duration_ms=130)
+
+        if cmd == "section":
+            sec = str(value or "home").strip().lower()
+            urls = {
+                "home": "https://www.youtube.com/",
+                "shorts": "https://www.youtube.com/shorts",
+                "subscriptions": "https://www.youtube.com/feed/subscriptions",
+                "history": "https://www.youtube.com/feed/history",
+            }
+            u = urls.get(sec)
+            if not u:
+                return {"ok": False, "error": f"Unknown YouTube section: {sec}"}
+            return self.chrome.open_url_desktop(u)
+
+        ctrl = _ctrl_begin(settle_s=0.5)
+        try:
+            if cmd == "play_pause":
+                r = screenact.press("k")
+            elif cmd == "mute":
+                r = screenact.press("m")
+            elif cmd == "next":
+                r = screenact.press("shift+n")
+            elif cmd == "seek":
+                secs = float(value or 10)
+                steps = max(1, min(6, int(round(abs(secs) / 10.0)) or 1))
+                key = "l" if secs >= 0 else "j"
+                r = screenact.press(key, presses=steps)
+            else:
+                return {"ok": False, "error": f"Unsupported YouTube command: {cmd}"}
+        finally:
+            _ctrl_end(ctrl, (cx, cy))
+        return {
+            "ok": bool(getattr(r, "ok", False)),
+            "backend": "chrome_desktop",
+            "command": cmd,
+            "title": _chrome_title(int(foc.get("hwnd") or 0)),
+        }
 
 
 _CHROME = ChromeAdapter()

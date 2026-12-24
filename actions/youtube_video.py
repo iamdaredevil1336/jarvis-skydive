@@ -277,32 +277,25 @@ def _handle_play(parameters: dict, player) -> str:
     if player:
         player.write_log(f"[YouTube] Searching & playing: {query}")
 
-    # Prefer Normal Chrome CDP DOM search & verified playback when remote debugging is active.
+    # Search & play in Normal Chrome (uses CDP when enabled, else Chrome UIA+OCR+Green Cursor).
     try:
-        from actions.browser_control import discover_chrome_cdp
         from core.app_adapters import _YOUTUBE
 
-        diag = discover_chrome_cdp()
-        if diag.get("ok"):
-            res = _YOUTUBE.search_and_play(query, index=int(parameters.get("index", 1) or 1))
-            if res.get("ok"):
-                return outcome.done(
-                    "youtube_video",
-                    action="play",
-                    query=query,
-                    url=res.get("url", ""),
-                    title=res.get("title", ""),
-                    channel=res.get("channel", ""),
-                    playing=True,
-                    verified=True,
-                )
-            return outcome.failed(
+        res = _YOUTUBE.search_and_play(query, index=int(parameters.get("index", 1) or 1))
+        if res.get("ok"):
+            return outcome.done(
                 "youtube_video",
-                str(res.get("error") or "YouTube CDP playback failed."),
+                action="play",
                 query=query,
+                url=res.get("url", ""),
+                title=res.get("title", ""),
+                channel=res.get("channel", ""),
+                backend=res.get("backend", "cdp"),
+                playing=True,
+                verified=bool(res.get("verified", True)),
             )
     except Exception as exc:
-        print(f"[YouTube] CDP check skipped/failed: {exc}")
+        print(f"[YouTube] Adapter playback fallback triggered: {exc}")
 
     # If CDP is disabled on Normal Chrome, check whether explicit non-CDP URL handoff or report why
     print(f"[YouTube] 🔍 Scraping first non-Shorts video for: {query}")

@@ -1573,6 +1573,56 @@ def browser_control(
             _log(player, result)
             return result
 
+        # Real open Normal Chrome desktop engine (focus + Ctrl+L + Green Cursor + UIA+OCR verify)
+        if browser in (None, "chrome"):
+            try:
+                from core.app_adapters import _CHROME
+
+                if action == "search":
+                    dres = _CHROME.search_desktop(
+                        str(params.get("query", "") or ""),
+                        engine=str(params.get("engine", "google") or "google"),
+                    )
+                elif action == "new_tab":
+                    dres = _CHROME.new_tab_desktop(str(params.get("url", "") or ""))
+                else:
+                    dres = _CHROME.open_url_desktop(str(params.get("url", "") or ""))
+
+                if dres.get("ok"):
+                    lines = dres.get("lines") or []
+                    snippet = "\n".join(str(x) for x in lines[:20])
+                    if snippet:
+                        result = outcome.done(
+                            "browser_control",
+                            action=action,
+                            backend=dres.get("backend", "chrome_desktop"),
+                            url=dres.get("url", ""),
+                            title=dres.get("title", ""),
+                            verified=True,
+                            preview=outcome.untrusted("browser", snippet),
+                        )
+                    else:
+                        result = outcome.done(
+                            "browser_control",
+                            action=action,
+                            backend=dres.get("backend", "chrome_desktop"),
+                            url=dres.get("url", ""),
+                            title=dres.get("title", ""),
+                            verified=True,
+                        )
+                else:
+                    result = outcome.failed(
+                        "browser_control",
+                        str(dres.get("error") or f"Chrome {action} failed."),
+                        backend="chrome_desktop",
+                    )
+                _log(player, result)
+                return result
+            except Exception as e:
+                result = outcome.failed("browser_control", f"Chrome desktop {action} error: {e}")
+                _log(player, result)
+                return result
+
         if action == "search":
             base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
                                           _SEARCH_ENGINES["google"])
@@ -1587,6 +1637,14 @@ def browser_control(
         return result
 
     # ── Interactive actions (click/type/read/tabs/dom…) ──────────────────────
+    use_cdp_interactive = _registry.has(browser) or (
+        browser in (None, "chrome") and discover_chrome_cdp().get("ok", False)
+    )
+    if not use_cdp_interactive and browser in (None, "chrome"):
+        result = _desktop_chrome_interactive(action, params)
+        _log(player, result)
+        return result
+
     try:
         sess = _registry.get(browser)
     except Exception as e:
@@ -1654,6 +1712,110 @@ def browser_control(
 
     _log(player, result)
     return result
+
+
+def _desktop_chrome_interactive(action: str, params: dict) -> str:
+    """Execute interactive browser commands against open Normal Chrome via UIA+OCR+Green Cursor."""
+    from core import action_logger, screenact
+    from core.app_adapters import _CHROME
+
+    if action == "list_tabs":
+        res = _CHROME.list_tabs()
+        if res.get("ok"):
+            return outcome.untrusted("browser", json.dumps(res.get("tabs", []), ensure_ascii=False, indent=2))
+        return outcome.failed("browser_control", str(res.get("error") or "No open Chrome window found."))
+
+    if action == "switch_tab":
+        target = params.get("target") if params.get("target") is not None else params.get("text", "")
+        res = _CHROME.switch_tab(target)
+        return outcome.done("browser_control", **res) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or "Could not switch Chrome tab."))
+
+    if action in ("get_text", "dom_snapshot"):
+        lim = max(10, min(160, int(params.get("amount") or 70)))
+        res = _CHROME.read_page_desktop(max_lines=lim)
+        if not res.get("ok"):
+            return outcome.failed("browser_control", str(res.get("error") or "Could not read Chrome page."))
+        header = f"Title: {res.get('title', '')}\nSource: {res.get('source', '')}\n"
+        body = "\n".join(str(x) for x in (res.get("lines") or []))
+        return outcome.untrusted("browser", header + body)
+
+    if action == "get_url":
+        foc = _CHROME.focus_or_launch(launch_if_closed=False)
+        if not foc.get("ok"):
+            return outcome.failed("browser_control", str(foc.get("error") or "Chrome is not open."))
+        return outcome.done("browser_control", backend="chrome_desktop", title=str(foc.get("title") or ""))
+
+    if action in ("click", "smart_click"):
+        target = str(params.get("description") or params.get("text") or params.get("selector") or "").strip()
+        if not target:
+            return outcome.failed("browser_control", "No target description provided for Chrome click.")
+        res = _CHROME.smart_click_desktop(target)
+        if res.get("ok"):
+            return outcome.done(
+                "browser_control",
+                backend="chrome_desktop",
+                label=res.get("label", target),
+                point=str(res.get("point", "")),
+                verified=bool(res.get("verified", True)),
+            )
+        return outcome.failed("browser_control", str(res.get("error") or f"Could not click {target!r} in Chrome."))
+
+    if action in ("type", "smart_type"):
+        target = str(params.get("description") or params.get("selector") or "").strip()
+        text = str(params.get("text") or "")
+        clear_first = bool(params.get("clear_first", True))
+        submit = bool(params.get("submit", False))
+        if target:
+            res = _CHROME.smart_type_desktop(target, text, clear_first=clear_first, submit=submit)
+        else:
+            foc = _CHROME.focus_or_launch(launch_if_closed=False)
+            if not foc.get("ok"):
+                return outcome.failed("browser_control", str(foc.get("error") or "Chrome is not open."))
+            r = screenact.type_text(text)
+            if getattr(r, "ok", False) and submit:
+                screenact.press("enter")
+            res = {"ok": bool(getattr(r, "ok", False)), "error": getattr(r, "error", ""), "detail": getattr(r, "detail", "")}
+        if res.get("ok"):
+            return outcome.done("browser_control", backend="chrome_desktop", typed=len(text), target=target or "focused")
+        return outcome.failed("browser_control", str(res.get("error") or "Chrome typing failed."))
+
+    if action == "scroll":
+        res = _CHROME.scroll_desktop(str(params.get("direction") or "down"), int(params.get("amount") or 500))
+        return outcome.done("browser_control", backend="chrome_desktop", detail=res.get("detail", "")) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or "Scroll failed."))
+
+    if action == "press":
+        res = _CHROME.press_desktop(str(params.get("key") or "Enter"))
+        return outcome.done("browser_control", backend="chrome_desktop", detail=res.get("detail", "")) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or "Key press failed."))
+
+    if action in ("back", "forward", "reload"):
+        res = _CHROME.nav_shortcut_desktop(action)
+        return outcome.done("browser_control", backend="chrome_desktop", action=action, title=res.get("title", "")) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or f"{action} failed."))
+
+    if action == "close_tab":
+        res = _CHROME.close_tab_desktop()
+        return outcome.done("browser_control", backend="chrome_desktop", title=res.get("title", "")) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or "close_tab failed."))
+
+    if action == "screenshot":
+        from actions import computer_control
+        return computer_control.computer_control({"action": "screenshot", "path": params.get("path")})
+
+    if action == "fill_form":
+        fields = params.get("fields") or {}
+        if not isinstance(fields, dict) or not fields:
+            return outcome.failed("browser_control", "No form fields provided.")
+        filled = 0
+        for desc, val in fields.items():
+            r = _CHROME.smart_type_desktop(str(desc), str(val), clear_first=True, submit=False)
+            if not r.get("ok"):
+                return outcome.failed("browser_control", str(r.get("error") or f"Failed typing into {desc!r}"))
+            filled += 1
+        return outcome.done("browser_control", backend="chrome_desktop", filled=filled)
+
+    try:
+        action_logger.log_action("browser_unknown", origin="chrome_desktop", target=action, ok=False)
+    except Exception:
+        pass
+    return _unknown_action(action)
 
 
 def _log(player, text: str):

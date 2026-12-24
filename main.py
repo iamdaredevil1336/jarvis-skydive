@@ -721,11 +721,7 @@ class JarvisLive:
                 pass
             watcher = getattr(self, "_skydive_watcher", None)
             if watcher is not None:
-                watch_mouse = (
-                    str((snap or {}).get("effective_mode") or "").lower() == "act"
-                    and not bool((snap or {}).get("paused", False))
-                    and not bool((snap or {}).get("stopped_locked", False))
-                )
+                watch_mouse = self._skydive.watching_active_task_takeover
                 watcher.set_mouse_watch(watch_mouse)
             sync_key = (
                 str((snap or {}).get("mode") or "off"),
@@ -764,13 +760,22 @@ class JarvisLive:
         self.ui.on_skydive_instructions_changed = self._on_skydive_instructions_changed
         self._skydive.set_muted_state(self.ui.muted)
         self.ui.set_skydive_state(self._skydive.snapshot())
+        if self._skydive.is_active():
+            try:
+                _dl, _dt, _dw, _dh = _sv.primary_logical_rect() if hasattr(_sv, "primary_logical_rect") else (0, 0, 1280, 720)
+                from core.skydive import get_cursor_pos, primary_logical_rect as _pri_rect
+                _dl, _dt, _dw, _dh = _pri_rect()
+                _cp = get_cursor_pos() or (_dl + _dw // 2, _dt + 120)
+                self._skydive.emit_ai_cursor(int(_cp[0]), int(_cp[1]), label="DRIVE", color="green", persistent=True)
+            except Exception:
+                pass
 
         self._skydive_watcher = SkydiveWatcher(
             on_toggle=self._toggle_skydive_hotkey,
             on_panic=lambda reason: self._skydive.emergency_stop(reason),
             on_mouse_poll=self._skydive.check_human_mouse_move,
             on_takeover=_on_skydive_takeover,
-            should_poll_mouse=lambda: self._skydive.watching_human_takeover,
+            should_poll_mouse=lambda: self._skydive.watching_active_task_takeover,
         )
         self._skydive_watcher.start()
         self._reconnect_keep = True   # False → next rebuild drops the resumption handle
@@ -2028,12 +2033,14 @@ class JarvisLive:
                 if _tracked_task:
                     self._desktop_task_depth += 1
                     self._desktop_task_active = True
+                    self._skydive.set_task_active(True)
                 try:
                     r = await loop.run_in_executor(None, lambda: self._action_registry.run(name, args, _ctx))
                 finally:
                     if _tracked_task:
                         self._desktop_task_depth = max(0, self._desktop_task_depth - 1)
                         self._desktop_task_active = self._desktop_task_depth > 0
+                        self._skydive.set_task_active(self._desktop_task_active)
                 result = r or "Done."
                 # web_search: mirror results to the on-screen content panel
                 if (name == "web_search" and r
