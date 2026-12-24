@@ -198,6 +198,52 @@ def _connect() -> sqlite3.Connection:
         END;
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS app_profiles (
+            app_name            TEXT PRIMARY KEY,
+            exe_name            TEXT NOT NULL DEFAULT '',
+            adapter_name        TEXT NOT NULL DEFAULT '',
+            known_controls_json TEXT NOT NULL DEFAULT '{}',
+            layout_hints_json   TEXT NOT NULL DEFAULT '{}',
+            notes               TEXT NOT NULL DEFAULT '',
+            uses                INTEGER NOT NULL DEFAULT 1,
+            updated_at          TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS workflow_patterns (
+            id               INTEGER PRIMARY KEY AUTOINCREMENT,
+            goal_norm        TEXT NOT NULL,
+            app_name         TEXT NOT NULL DEFAULT '',
+            intent           TEXT NOT NULL DEFAULT 'act',
+            steps_json       TEXT NOT NULL DEFAULT '[]',
+            success_count    INTEGER NOT NULL DEFAULT 0,
+            fail_count       INTEGER NOT NULL DEFAULT 0,
+            last_verified_at TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_workflow_app_goal ON workflow_patterns(app_name, goal_norm);"
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS error_recoveries (
+            id                INTEGER PRIMARY KEY AUTOINCREMENT,
+            app_name          TEXT NOT NULL DEFAULT '',
+            error_pattern     TEXT NOT NULL,
+            recovery_strategy TEXT NOT NULL,
+            success_count     INTEGER NOT NULL DEFAULT 1,
+            updated_at        TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_recovery_app ON error_recoveries(app_name);"
+    )
     conn.commit()
     return conn
 
@@ -706,6 +752,250 @@ def recall_task_episodes(query: str = "", limit: int = 5) -> list[dict]:
         }
         for r in rows
     ]
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# Application Knowledge, Semantic Workflow & Error-Recovery Memory (Stage f)
+# ─────────────────────────────────────────────────────────────────────────────
+
+def save_app_profile(
+    app_name: str,
+    *,
+    exe_name: str = "",
+    adapter_name: str = "",
+    known_controls: dict[str, Any] | None = None,
+    layout_hints: dict[str, Any] | None = None,
+    notes: str = "",
+) -> None:
+    """Persist semantic app profile metadata (controls, adapter, layout hints — no raw coords)."""
+    clean_app = str(app_name or "").strip().lower()[:64]
+    if not clean_app:
+        return
+    now = _now_iso()
+    with _lock:
+        conn = _ensure_ready()
+        row = conn.execute(
+            "SELECT exe_name, adapter_name, known_controls_json, layout_hints_json, notes, uses "
+            "FROM app_profiles WHERE app_name=?",
+            (clean_app,),
+        ).fetchone()
+        if row is not None:
+            merged_ctrls = json.loads(row["known_controls_json"] or "{}")
+            if isinstance(known_controls, dict):
+                merged_ctrls.update(known_controls)
+            merged_layout = json.loads(row["layout_hints_json"] or "{}")
+            if isinstance(layout_hints, dict):
+                merged_layout.update(layout_hints)
+            conn.execute(
+                """
+                UPDATE app_profiles
+                SET exe_name=?, adapter_name=?, known_controls_json=?, layout_hints_json=?,
+                    notes=?, uses=?, updated_at=?
+                WHERE app_name=?
+                """,
+                (
+                    str(exe_name or row["exe_name"])[:64],
+                    str(adapter_name or row["adapter_name"])[:64],
+                    json.dumps(merged_ctrls, ensure_ascii=False),
+                    json.dumps(merged_layout, ensure_ascii=False),
+                    str(notes or row["notes"])[:400],
+                    int(row["uses"] or 0) + 1,
+                    now,
+                    clean_app,
+                ),
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO app_profiles(app_name, exe_name, adapter_name, known_controls_json,
+                                         layout_hints_json, notes, uses, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                (
+                    clean_app,
+                    str(exe_name or "")[:64],
+                    str(adapter_name or "")[:64],
+                    json.dumps(known_controls or {}, ensure_ascii=False),
+                    json.dumps(layout_hints or {}, ensure_ascii=False),
+                    str(notes or "")[:400],
+                    now,
+                ),
+            )
+        conn.commit()
+
+
+def get_app_profile(app_name: str) -> dict[str, Any] | None:
+    clean_app = str(app_name or "").strip().lower()[:64]
+    if not clean_app:
+        return None
+    with _lock:
+        conn = _ensure_ready()
+        row = conn.execute(
+            "SELECT app_name, exe_name, adapter_name, known_controls_json, layout_hints_json, notes, uses, updated_at "
+            "FROM app_profiles WHERE app_name=?",
+            (clean_app,),
+        ).fetchone()
+    if row is None:
+        return None
+    return {
+        "app_name": row["app_name"],
+        "exe_name": row["exe_name"],
+        "adapter_name": row["adapter_name"],
+        "known_controls": json.loads(row["known_controls_json"] or "{}"),
+        "layout_hints": json.loads(row["layout_hints_json"] or "{}"),
+        "notes": row["notes"],
+        "uses": int(row["uses"] or 1),
+        "updated_at": row["updated_at"],
+    }
+
+
+def record_workflow_pattern(
+    goal: str,
+    *,
+    app_name: str = "",
+    intent: str = "act",
+    steps: list[dict[str, Any]] | list[str] | None = None,
+    ok: bool = True,
+) -> None:
+    """Save or update a semantic workflow pattern (sanitized of fragile raw screen coordinates)."""
+    norm = " ".join(str(goal or "").strip().lower().split())[:160]
+    if not norm:
+        return
+    clean_app = str(app_name or "").strip().lower()[:64]
+    clean_steps: list[Any] = []
+    for st in (steps or [])[:12]:
+        if isinstance(st, dict):
+            item = {
+                k: v for k, v in st.items()
+                if k in ("action", "target_text", "role", "selector", "keys", "target", "mode", "target_origin")
+            }
+            if item:
+                clean_steps.append(item)
+        else:
+            s = str(st or "").strip()
+            if s:
+                clean_steps.append(s[:160])
+    steps_s = json.dumps(clean_steps, ensure_ascii=False)
+    now = _now_iso()
+    with _lock:
+        conn = _ensure_ready()
+        row = conn.execute(
+            "SELECT id, success_count, fail_count FROM workflow_patterns "
+            "WHERE goal_norm=? AND app_name=? LIMIT 1",
+            (norm, clean_app),
+        ).fetchone()
+        if row is not None:
+            sc = int(row["success_count"] or 0) + (1 if ok else 0)
+            fc = int(row["fail_count"] or 0) + (0 if ok else 1)
+            conn.execute(
+                "UPDATE workflow_patterns SET intent=?, steps_json=?, success_count=?, fail_count=?, last_verified_at=? WHERE id=?",
+                (str(intent or "act")[:24], steps_s if clean_steps else "[]", sc, fc, now, row["id"]),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO workflow_patterns(goal_norm, app_name, intent, steps_json, success_count, fail_count, last_verified_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (norm, clean_app, str(intent or "act")[:24], steps_s, 1 if ok else 0, 0 if ok else 1, now),
+            )
+        conn.commit()
+
+
+def recall_workflow_patterns(goal: str = "", *, app_name: str = "", limit: int = 4) -> list[dict[str, Any]]:
+    """Recall verified reusable semantic workflows (must still be verified against live UI before reuse)."""
+    norm = " ".join(str(goal or "").strip().lower().split())
+    clean_app = str(app_name or "").strip().lower()
+    cap = max(1, int(limit or 4))
+    with _lock:
+        conn = _ensure_ready()
+        rows = conn.execute(
+            "SELECT goal_norm, app_name, intent, steps_json, success_count, fail_count, last_verified_at "
+            "FROM workflow_patterns WHERE success_count > 0 ORDER BY (success_count - fail_count) DESC, id DESC LIMIT 40"
+        ).fetchall()
+    q_words = set(w for w in re.findall(r"[a-z0-9]+", norm) if len(w) >= 2)
+    scored: list[tuple[float, dict[str, Any]]] = []
+    for r in rows:
+        g = str(r["goal_norm"] or "")
+        a = str(r["app_name"] or "")
+        score = float(int(r["success_count"] or 0) - int(r["fail_count"] or 0))
+        if clean_app and a == clean_app:
+            score += 3.0
+        if norm and norm in g:
+            score += 5.0
+        elif q_words:
+            gw = set(re.findall(r"[a-z0-9]+", g))
+            overlap = len(q_words & gw)
+            if overlap == 0 and (not clean_app or a != clean_app):
+                continue
+            score += overlap * 1.5
+        scored.append((
+            score,
+            {
+                "goal": g,
+                "app_name": a,
+                "intent": r["intent"],
+                "steps": json.loads(r["steps_json"] or "[]"),
+                "success_count": int(r["success_count"] or 0),
+                "fail_count": int(r["fail_count"] or 0),
+                "last_verified_at": r["last_verified_at"],
+                "requires_live_ui_verification": True,
+            },
+        ))
+    scored.sort(key=lambda x: -x[0])
+    return [item for _sc, item in scored[:cap]]
+
+
+def record_error_recovery(app_name: str, error_pattern: str, recovery_strategy: str, *, ok: bool = True) -> None:
+    """Remember a recovery strategy that resolved an app/UI failure."""
+    pat = str(error_pattern or "").strip().lower()[:140]
+    strat = str(recovery_strategy or "").strip()[:240]
+    if not pat or not strat:
+        return
+    clean_app = str(app_name or "").strip().lower()[:64]
+    now = _now_iso()
+    with _lock:
+        conn = _ensure_ready()
+        row = conn.execute(
+            "SELECT id, success_count FROM error_recoveries WHERE app_name=? AND error_pattern=? AND recovery_strategy=? LIMIT 1",
+            (clean_app, pat, strat),
+        ).fetchone()
+        if row is not None:
+            sc = max(0, int(row["success_count"] or 0) + (1 if ok else -1))
+            conn.execute("UPDATE error_recoveries SET success_count=?, updated_at=? WHERE id=?", (sc, now, row["id"]))
+        elif ok:
+            conn.execute(
+                "INSERT INTO error_recoveries(app_name, error_pattern, recovery_strategy, success_count, updated_at) VALUES (?, ?, ?, 1, ?)",
+                (clean_app, pat, strat, now),
+            )
+        conn.commit()
+
+
+def recall_error_recovery(app_name: str = "", error_text: str = "", *, limit: int = 3) -> list[dict[str, Any]]:
+    clean_app = str(app_name or "").strip().lower()
+    err_l = str(error_text or "").strip().lower()
+    cap = max(1, int(limit or 3))
+    with _lock:
+        conn = _ensure_ready()
+        rows = conn.execute(
+            "SELECT app_name, error_pattern, recovery_strategy, success_count, updated_at "
+            "FROM error_recoveries WHERE success_count > 0 ORDER BY success_count DESC, id DESC LIMIT 25"
+        ).fetchall()
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        a = str(r["app_name"] or "")
+        p = str(r["error_pattern"] or "")
+        if clean_app and a and a != clean_app:
+            continue
+        if err_l and p and p not in err_l and a != clean_app:
+            continue
+        out.append({
+            "app_name": a,
+            "error_pattern": p,
+            "recovery_strategy": r["recovery_strategy"],
+            "success_count": int(r["success_count"] or 0),
+        })
+        if len(out) >= cap:
+            break
+    return out
 
 
 def all_entries_for_ui() -> list[dict]:

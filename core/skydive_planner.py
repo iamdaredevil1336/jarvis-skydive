@@ -800,6 +800,12 @@ class SkydiveTaskRunner:
         if self.controller.stopped_locked:
             return TaskRunResult(ok=False, status="cancelled", summary="Emergency stop locked; user must resume first.")
 
+        if hasattr(self.controller, "set_telemetry"):
+            self.controller.set_telemetry(
+                model_name=str(self.planner.model_fn() if callable(getattr(self.planner, "model_fn", None)) else ""),
+                task_status="running",
+            )
+
         self._consume_feedback()
         steps_executed: list[dict[str, Any]] = []
         step_timings: list[dict[str, Any]] = []
@@ -808,6 +814,36 @@ class SkydiveTaskRunner:
         last_reason = ""
         model_total_ms = 0.0
         verify_total_ms = 0.0
+
+        def _recall_memory_hints(app_hint: str) -> None:
+            try:
+                from memory import memory_manager as _mm
+                patterns = _mm.recall_workflow_patterns(task, app_name=app_hint, limit=2)
+                for pat in patterns:
+                    steps_preview = ", ".join(
+                        str(s.get("action") or s) + (f"({s.get('target_text')})" if isinstance(s, dict) and s.get("target_text") else "")
+                        for s in (pat.get("steps") or [])[:5]
+                    )
+                    if steps_preview:
+                        history.append(
+                            f"recalled_workflow (verify UI before reuse, ok={pat.get('success_count')}): {steps_preview}"
+                        )
+            except Exception:
+                pass
+
+        def _persist_workflow(app_hint: str, ok_flag: bool) -> None:
+            try:
+                from memory import memory_manager as _mm
+                if app_hint:
+                    _mm.save_app_profile(app_hint, adapter_name=app_hint.split(".")[0])
+                _mm.record_workflow_pattern(task, app_name=app_hint, intent=eff_intent_for_mem(), steps=steps_executed, ok=ok_flag)
+                if not ok_flag and last_reason:
+                    _mm.record_error_recovery(app_hint, last_reason[:80], "replan_with_uia_ocr_fallback", ok=False)
+            except Exception:
+                pass
+
+        def eff_intent_for_mem() -> str:
+            return str(mode or getattr(self.controller, "effective_mode", "") or "act")
 
         def _record_step_timing(
             action_name: str,
@@ -922,6 +958,8 @@ class SkydiveTaskRunner:
 
         # 2) Streaming vision planning + fresh-frame verify + replan loop
         custom_instr = self.custom_instructions_fn() if self.custom_instructions_fn else ""
+        _recalled_once = False
+        last_seen_app = ""
         for _turn in range(self.max_turns):
             if self.controller.stopped_locked:
                 return TaskRunResult(ok=False, status="cancelled", summary="Stopped by emergency stop.", attempts=failures, steps_executed=steps_executed, history=history)
@@ -933,6 +971,16 @@ class SkydiveTaskRunner:
                 look_fn=self.look_fn,
                 force=True,
             )
+            if frame is not None:
+                last_seen_app = str(frame.app or last_seen_app)
+                if hasattr(self.controller, "set_telemetry"):
+                    self.controller.set_telemetry(
+                        active_app=last_seen_app,
+                        perception_source=str(frame.source or "screen"),
+                    )
+                if not _recalled_once:
+                    _recalled_once = True
+                    _recall_memory_hints(last_seen_app)
             if frame is None:
                 failures += 1
                 last_reason = "Screen capture failed."
@@ -1042,6 +1090,9 @@ class SkydiveTaskRunner:
                 return TaskRunResult(ok=True, status="needs_user", summary=done_summary, attempts=failures, steps_executed=steps_executed, history=history)
             if step_failed:
                 if failures >= self.max_failures:
+                    if hasattr(self.controller, "set_telemetry"):
+                        self.controller.set_telemetry(task_status="needs_user")
+                    _persist_workflow(last_seen_app, False)
                     msg = f"I tried {failures} times and could not verify '{task}' ({last_reason}). What should I do next?"
                     self._ask_user(msg)
                     return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
@@ -1051,6 +1102,9 @@ class SkydiveTaskRunner:
                 last_reason = "Planner returned no actionable step or completion."
                 history.append(f"no_progress ({failures}/{self.max_failures}): {last_reason}")
                 if failures >= self.max_failures:
+                    if hasattr(self.controller, "set_telemetry"):
+                        self.controller.set_telemetry(task_status="needs_user")
+                    _persist_workflow(last_seen_app, False)
                     msg = f"I tried {failures} times without making progress on '{task}' ({last_reason}). What should I do next?"
                     self._ask_user(msg)
                     return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
@@ -1058,6 +1112,9 @@ class SkydiveTaskRunner:
 
             failures = 0
             if saw_done:
+                if hasattr(self.controller, "set_telemetry"):
+                    self.controller.set_telemetry(task_status="done")
+                _persist_workflow(last_seen_app, True)
                 return TaskRunResult(
                     ok=True,
                     status="done",
@@ -1069,6 +1126,8 @@ class SkydiveTaskRunner:
                     step_timings=step_timings,
                 )
 
+        if hasattr(self.controller, "set_telemetry"):
+            self.controller.set_telemetry(task_status="needs_user")
         msg = f"Stopped after {self.max_turns} planning turns without completion ({last_reason or 'needs clarification'})."
         self._ask_user(msg)
         return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)

@@ -2133,6 +2133,10 @@ class JarvisLive:
                 )
                 if jpeg is not None and self.session is not None:
                     await self._send_video_frame(jpeg)
+                    try:
+                        self.ui.set_skydive_preview(jpeg)
+                    except Exception:
+                        pass
                 err_streak = 0
             except asyncio.CancelledError:
                 self._skydive.set_stream_status(False)

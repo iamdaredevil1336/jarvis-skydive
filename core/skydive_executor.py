@@ -356,6 +356,8 @@ class SkydiveExecutor:
                         return outcome.failed("skydive_executor", "Cancelled during pre-action flight.")
                     time.sleep(min(0.02, max(0.0, deadline - time.monotonic())))
             self.controller.begin_ai_action(settle_s=0.6)
+            if hasattr(self.controller, "set_telemetry"):
+                self.controller.set_telemetry(mouse_activity=action)
             end_pos: tuple[int, int] | None = None
             use_speed = bool(getattr(self.driver, "supports_speed", False))
             move_dur = round(max(0.035, float(speed_prof.get("cursor_fly_ms", 220)) / 1000.0 * 0.5), 3)
@@ -415,6 +417,8 @@ class SkydiveExecutor:
                     return outcome.failed("skydive_executor", f"Unsupported action {action}")
             finally:
                 self.controller.end_ai_action(cursor_pos=end_pos if end_pos is not None else get_cursor_pos())
+                if hasattr(self.controller, "set_telemetry"):
+                    self.controller.set_telemetry(mouse_activity="idle")
 
             try:
                 from core import action_logger

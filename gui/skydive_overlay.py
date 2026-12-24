@@ -510,6 +510,7 @@ class SkydiveFloatingBar(QWidget):
     pause_toggled = pyqtSignal(bool)
     mic_mute_toggled = pyqtSignal(bool)
     channel_toggled = pyqtSignal()
+    voice_mode_toggled = pyqtSignal()
     speed_cycle_requested = pyqtSignal()
     color_cycle_requested = pyqtSignal()
     clear_annotations_requested = pyqtSignal()
@@ -532,10 +533,17 @@ class SkydiveFloatingBar(QWidget):
         self._paused = False
         self._muted = False
         self._input_channel = "voice"
+        self._voice_mode = "command"
         self._speed = "balanced"
         self._guide_color = "cyan"
         self._screen_sharing = False
         self._stream_target = ""
+        self._active_app = ""
+        self._perception_source = ""
+        self._model_name = ""
+        self._mouse_activity = "idle"
+        self._task_status = "idle"
+        self._preview_enabled = False
         self._last_visual_key: tuple | None = None
         self._drag_offset: QPoint | None = None
 
@@ -573,6 +581,10 @@ class SkydiveFloatingBar(QWidget):
         self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
         self._btn_channel = self._mk_btn("VOICE", lambda: self.channel_toggled.emit())
         self._btn_channel.setToolTip("Switch Voice / Text mode in same session  [Ctrl+D]")
+        self._btn_vmode = self._mk_btn("CMD", lambda: self.voice_mode_toggled.emit())
+        self._btn_vmode.setToolTip("Toggle Command Mode vs Dictation Mode (continuous voice typing)")
+        self._btn_preview = self._mk_btn("VIEW", self._toggle_preview)
+        self._btn_preview.setToolTip("Show/hide compact live screen perception preview thumbnail")
         self._btn_speed = self._mk_btn("SPD:BAL", lambda: self.speed_cycle_requested.emit())
         self._btn_speed.setToolTip("Cycle action speed: Deliberate → Balanced → Fast")
         self._btn_color = self._mk_btn("COL:CYAN", lambda: self.color_cycle_requested.emit())
@@ -590,10 +602,12 @@ class SkydiveFloatingBar(QWidget):
             self._btn_act,
             self._btn_dry,
             self._btn_channel,
+            self._btn_vmode,
             self._btn_speed,
             self._btn_color,
             self._btn_clear,
             self._btn_mic,
+            self._btn_preview,
             self._btn_pause,
             self._btn_stop,
         ):
@@ -623,6 +637,21 @@ class SkydiveFloatingBar(QWidget):
         row2.addWidget(self._caption)
 
         col_lay.addLayout(row2)
+
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 0, 0, 0)
+        row3.setSpacing(10)
+        self._telemetry_lbl = QLabel("APP: —  |  SENS: UIA+OCR  |  MOUSE: IDLE  |  MODEL: —  |  TASK: IDLE")
+        self._telemetry_lbl.setFont(px_font(9, QFont.Weight.DemiBold))
+        self._telemetry_lbl.setStyleSheet(f"color: {C.TEXT_DIM};")
+        row3.addWidget(self._telemetry_lbl, 1)
+        col_lay.addLayout(row3)
+
+        self._preview_lbl = QLabel()
+        self._preview_lbl.setFixedSize(160, 90)
+        self._preview_lbl.setStyleSheet(f"background: {C.BG}; border: 1px solid {C.BORDER_B};")
+        self._preview_lbl.hide()
+        col_lay.addWidget(self._preview_lbl)
 
         self._quick_input = QLineEdit()
         self._quick_input.setPlaceholderText("Type command for Skydive (Ctrl+D for voice)…")
@@ -684,6 +713,19 @@ class SkydiveFloatingBar(QWidget):
         if "input_channel" in state:
             ch = str(state.get("input_channel") or "voice").strip().lower()
             self._input_channel = "text" if ch == "text" else "voice"
+        if "voice_mode" in state:
+            vm = str(state.get("voice_mode") or "command").strip().lower()
+            self._voice_mode = "dictation" if vm == "dictation" else "command"
+        if "active_app" in state:
+            self._active_app = str(state.get("active_app") or "").strip()[:32]
+        if "perception_source" in state:
+            self._perception_source = str(state.get("perception_source") or "").strip()[:24]
+        if "model_name" in state:
+            self._model_name = str(state.get("model_name") or "").strip()[:28]
+        if "mouse_activity" in state:
+            self._mouse_activity = str(state.get("mouse_activity") or "idle").strip()[:20]
+        if "task_status" in state:
+            self._task_status = str(state.get("task_status") or "idle").strip()[:20]
         if "speed" in state:
             sp = str(state.get("speed") or "balanced").strip().lower()
             self._speed = sp if sp in ("deliberate", "balanced", "fast") else "balanced"
@@ -703,10 +745,17 @@ class SkydiveFloatingBar(QWidget):
             self._paused,
             self._muted,
             self._input_channel,
+            self._voice_mode,
             self._speed,
             self._guide_color,
             self._screen_sharing,
             self._stream_target,
+            self._active_app,
+            self._perception_source,
+            self._model_name,
+            self._mouse_activity,
+            self._task_status,
+            self._preview_enabled,
             caption,
             timing,
             dry_steps,
@@ -739,6 +788,13 @@ class SkydiveFloatingBar(QWidget):
             self._transcript_lbl.setText(t_disp)
         else:
             self._transcript_lbl.setText("Ready · voice or Ctrl+D text")
+        self._telemetry_lbl.setText(
+            f"APP: {self._active_app or '—'}  |  "
+            f"SENS: {(self._perception_source or 'UIA+OCR').upper()}  |  "
+            f"MOUSE: {self._mouse_activity.upper()}  |  "
+            f"MODEL: {self._model_name or '—'}  |  "
+            f"TASK: {self._task_status.upper()}"
+        )
         self._apply_visual_state()
 
         if self._mode == "off":
@@ -807,6 +863,17 @@ class SkydiveFloatingBar(QWidget):
             f"QPushButton:hover {{ color: {C.WHITE}; }}"
         )
         self._quick_input.setVisible(is_text and self._mode != "off")
+        is_dict = self._voice_mode == "dictation"
+        self._btn_vmode.setText("DICT" if is_dict else "CMD")
+        vm_col = C.GREEN if is_dict else C.PRI
+        self._btn_vmode.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {vm_col}; border: 1px solid {vm_col}; padding: 0 7px; }}"
+            f"QPushButton:hover {{ color: {C.WHITE}; }}"
+        )
+        pv_col = C.PRI if self._preview_enabled else C.TEXT_DIM
+        self._btn_preview.setStyleSheet(
+            f"QPushButton {{ background: {C.PANEL2}; color: {pv_col}; border: 1px solid {pv_col}; padding: 0 7px; }}"
+        )
         sp_tag = {"deliberate": "SPD:DELIB", "balanced": "SPD:BAL", "fast": "SPD:FAST"}.get(self._speed, "SPD:BAL")
         self._btn_speed.setText(sp_tag)
         self._btn_speed.setStyleSheet(
@@ -857,6 +924,25 @@ class SkydiveFloatingBar(QWidget):
             f"border: 1px solid {C.RED}; padding: 0 8px; }}"
             f"QPushButton:hover {{ background: {C.RED}; color: {C.BG}; }}"
         )
+
+    def _toggle_preview(self) -> None:
+        self._preview_enabled = not self._preview_enabled
+        self._preview_lbl.setVisible(self._preview_enabled and self._mode != "off")
+        self._apply_visual_state()
+        self.adjustSize()
+
+    def set_preview_jpeg(self, jpeg_bytes: bytes) -> None:
+        if not self._preview_enabled or not jpeg_bytes:
+            return
+        from PyQt6.QtGui import QImage, QPixmap
+        img = QImage.fromData(jpeg_bytes, "JPG")
+        if not img.isNull():
+            pix = QPixmap.fromImage(img).scaled(
+                self._preview_lbl.size(),
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.SmoothTransformation,
+            )
+            self._preview_lbl.setPixmap(pix)
 
     def mousePressEvent(self, event):
         if event.button() == Qt.MouseButton.LeftButton:

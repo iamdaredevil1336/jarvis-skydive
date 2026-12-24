@@ -121,6 +121,7 @@ class MainWindow(QMainWindow):
     _skydive_annot_sig = pyqtSignal(object)  # Skydive overlay annotation payload
     _skydive_cursor_sig = pyqtSignal(object)  # Separate AI cursor flight target
     _skydive_clear_sig = pyqtSignal()        # clear all Skydive annotations
+    _skydive_preview_sig = pyqtSignal(bytes)  # throttled live perception thumbnail
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -434,6 +435,7 @@ class MainWindow(QMainWindow):
         self._skydive_annot_sig.connect(self._on_skydive_annot)
         self._skydive_cursor_sig.connect(self._on_skydive_cursor)
         self._skydive_clear_sig.connect(self._on_skydive_clear)
+        self._skydive_preview_sig.connect(self._on_skydive_preview)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -2613,6 +2615,7 @@ class MainWindow(QMainWindow):
                 bar.pause_toggled.connect(self._emit_skydive_pause)
                 bar.mic_mute_toggled.connect(lambda m: self._set_muted(m))
                 bar.channel_toggled.connect(self._toggle_input_channel)
+                bar.voice_mode_toggled.connect(self._toggle_voice_mode)
                 bar.speed_cycle_requested.connect(self._cycle_skydive_speed)
                 bar.color_cycle_requested.connect(self._cycle_skydive_color)
                 bar.clear_annotations_requested.connect(self._on_skydive_clear)
@@ -2740,6 +2743,16 @@ class MainWindow(QMainWindow):
     def _on_skydive_cursor(self, payload: dict) -> None:
         self._ensure_skydive_ui()
         self._skydive_overlay.move_ai_cursor(dict(payload or {}))
+
+    def _toggle_voice_mode(self) -> None:
+        from core.voice_modes import get_voice_mode
+        vm = get_voice_mode()
+        nxt = "command" if vm.mode == "dictation" else "dictation"
+        vm.set_mode(nxt, by_user=True)
+
+    def _on_skydive_preview(self, jpeg_bytes: bytes) -> None:
+        if self._skydive_bar is not None and jpeg_bytes:
+            self._skydive_bar.set_preview_jpeg(jpeg_bytes)
 
     def _on_skydive_clear(self) -> None:
         if self._skydive_overlay is not None:

@@ -452,10 +452,285 @@ _CHROME = ChromeAdapter()
 _YOUTUBE = YouTubeAdapter(_CHROME)
 
 
+class BaseDesktopAdapter:
+    """Shared base for Windows UIA/OCR/IPC desktop app adapters."""
+
+    name: str = "desktop"
+    app_query: str = ""
+
+    def inspect(self) -> dict[str, Any]:
+        from core import perception
+
+        snap = perception.perceive(allow_ocr=True, fuse_ocr=True, allow_cv=False, capture_image=False, budget_s=1.2)
+        return {
+            "ok": True,
+            "adapter": self.name,
+            "app": snap.app,
+            "title": snap.title,
+            "source": snap.source,
+            "loading": snap.loading,
+            "active_dialog": snap.active_dialog,
+            "elements": len(snap.elements),
+            "lines": snap.text_lines(max_lines=40),
+        }
+
+    def focus(self) -> dict[str, Any]:
+        from core import appidentity
+
+        target = self.app_query or self.name
+        matches = appidentity.running(target, include_self=True)
+        if not matches:
+            return {"ok": False, "error": f"{self.name} is not running."}
+        ok = appidentity.focus(matches[0])
+        return {"ok": bool(ok), "app": matches[0].label}
+
+    def click_control(self, text: str) -> dict[str, Any]:
+        from core import screenact, screenview
+
+        view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+        hits = view.find(text, interactable_only=False, limit=1)
+        if not hits:
+            return {"ok": False, "error": f"Control {text!r} not found in {self.name}."}
+        res = screenact.click(hits[0])
+        return {"ok": bool(getattr(res, "ok", False)), "verified": getattr(res, "verified", None), "detail": getattr(res, "detail", "")}
+
+
+class FileExplorerAdapter(BaseDesktopAdapter):
+    name = "explorer"
+    app_query = "explorer"
+
+    def open_path(self, path: str = "") -> dict[str, Any]:
+        import os
+        import subprocess
+        from pathlib import Path
+
+        target = str(Path(path).expanduser()) if str(path or "").strip() else str(Path.home())
+        try:
+            subprocess.Popen(["explorer.exe", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True, "path": target, "adapter": self.name}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def create_folder(self) -> dict[str, Any]:
+        from core import screenact
+
+        self.focus()
+        r = screenact.press("ctrl+shift+n")
+        return {"ok": bool(getattr(r, "ok", False)), "shortcut": "ctrl+shift+n"}
+
+    def go_up(self) -> dict[str, Any]:
+        from core import screenact
+
+        self.focus()
+        r = screenact.press("alt+up")
+        return {"ok": bool(getattr(r, "ok", False)), "shortcut": "alt+up"}
+
+
+class VSCodeAdapter(BaseDesktopAdapter):
+    name = "vscode"
+    app_query = "vs code"
+
+    def open_path(self, path: str) -> dict[str, Any]:
+        import shutil
+        import subprocess
+
+        exe = shutil.which("code") or shutil.which("code.cmd")
+        if not exe:
+            return {"ok": False, "error": "VS Code CLI (`code`) not found in PATH."}
+        try:
+            subprocess.Popen([exe, str(path)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return {"ok": True, "opened": str(path), "adapter": self.name}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def run_command(self, command_name: str) -> dict[str, Any]:
+        from core import screenact
+
+        self.focus()
+        screenact.press("ctrl+shift+p")
+        time.sleep(0.15)
+        r = screenact.type_text(str(command_name), auto_focus=False)
+        screenact.press("enter")
+        return {"ok": bool(getattr(r, "ok", False)), "command": command_name}
+
+    def toggle_terminal(self) -> dict[str, Any]:
+        from core import screenact
+
+        self.focus()
+        r = screenact.press("ctrl+grave")
+        return {"ok": bool(getattr(r, "ok", False))}
+
+
+class WindowsSettingsAdapter(BaseDesktopAdapter):
+    name = "settings"
+    app_query = "settings"
+
+    _PAGES: dict[str, str] = {
+        "home": "ms-settings:",
+        "display": "ms-settings:display",
+        "sound": "ms-settings:sound",
+        "bluetooth": "ms-settings:bluetooth",
+        "wifi": "ms-settings:network-wifi",
+        "network": "ms-settings:network-status",
+        "apps": "ms-settings:appsfeatures",
+        "storage": "ms-settings:storagesense",
+        "privacy": "ms-settings:privacy",
+        "update": "ms-settings:windowsupdate",
+        "personalization": "ms-settings:personalization",
+        "defaultapps": "ms-settings:defaultapps",
+    }
+
+    def open_page(self, section: str = "home") -> dict[str, Any]:
+        import os
+
+        key = str(section or "home").strip().lower().replace(" ", "")
+        uri = self._PAGES.get(key, f"ms-settings:{key}" if not key.startswith("ms-settings:") else key)
+        try:
+            os.startfile(uri)  # noqa: S606
+            return {"ok": True, "uri": uri, "adapter": self.name}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+class NotepadAdapter(BaseDesktopAdapter):
+    name = "notepad"
+    app_query = "notepad"
+
+    def write_text(self, text: str) -> dict[str, Any]:
+        from core import screenact
+
+        self.focus()
+        r = screenact.type_text(str(text or ""), auto_focus=False, clear_first=False)
+        return {"ok": bool(getattr(r, "ok", False)), "chars": len(str(text or ""))}
+
+    def read_document_text(self) -> dict[str, Any]:
+        from core import screenview
+
+        view = screenview.look(budget_s=1.0, allow_ocr=True, fuse_ocr=True)
+        edits = [el for el in view.elements if el.role in (screenview.ROLE_EDIT, screenview.ROLE_DOCUMENT)]
+        text = "\n".join(el.value or el.name for el in edits if (el.value or el.name))
+        return {"ok": bool(edits or text), "app": view.app, "text": text}
+
+
+class MicrosoftWordAdapter(BaseDesktopAdapter):
+    name = "word"
+    app_query = "microsoft word"
+
+    def read_active_document(self) -> dict[str, Any]:
+        try:
+            import win32com.client  # type: ignore[import-untyped]
+
+            word = win32com.client.GetActiveObject("Word.Application")
+            doc = word.ActiveDocument
+            return {
+                "ok": True,
+                "source": "com",
+                "name": str(doc.Name),
+                "text": str(doc.Content.Text)[:4000],
+            }
+        except Exception:
+            return self.inspect()
+
+    def insert_text(self, text: str) -> dict[str, Any]:
+        try:
+            import win32com.client  # type: ignore[import-untyped]
+
+            word = win32com.client.GetActiveObject("Word.Application")
+            word.Selection.TypeText(str(text or ""))
+            return {"ok": True, "source": "com", "chars": len(str(text or ""))}
+        except Exception:
+            from core import screenact
+
+            self.focus()
+            r = screenact.type_text(str(text or ""), auto_focus=False)
+            return {"ok": bool(getattr(r, "ok", False)), "source": "sendinput"}
+
+
+class TaskManagerAdapter(BaseDesktopAdapter):
+    name = "taskmgr"
+    app_query = "task manager"
+
+    def launch(self) -> dict[str, Any]:
+        import os
+
+        try:
+            os.startfile("taskmgr.exe")  # noqa: S606
+            return {"ok": True, "adapter": self.name}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def top_processes(self, *, sort_by: str = "cpu", limit: int = 8) -> dict[str, Any]:
+        try:
+            import psutil
+
+            rows = []
+            for p in psutil.process_iter(["pid", "name", "cpu_percent", "memory_info"]):
+                try:
+                    mi = p.info.get("memory_info")
+                    mem_mb = round(float(mi.rss) / (1024 * 1024), 1) if mi else 0.0
+                    rows.append({
+                        "pid": p.info["pid"],
+                        "name": p.info["name"] or "",
+                        "cpu": float(p.info.get("cpu_percent") or 0.0),
+                        "mem_mb": mem_mb,
+                    })
+                except Exception:
+                    continue
+            key = "mem_mb" if str(sort_by).lower().startswith("mem") else "cpu"
+            rows.sort(key=lambda r: -r[key])
+            return {"ok": True, "sort_by": key, "processes": rows[:max(1, int(limit))]}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+
+class UnknownAppAdapter(BaseDesktopAdapter):
+    name = "unknown"
+    app_query = ""
+
+
+_EXPLORER = FileExplorerAdapter()
+_VSCODE = VSCodeAdapter()
+_SETTINGS = WindowsSettingsAdapter()
+_NOTEPAD = NotepadAdapter()
+_WORD = MicrosoftWordAdapter()
+_TASKMGR = TaskManagerAdapter()
+_UNKNOWN = UnknownAppAdapter()
+
+
+def list_adapters() -> list[str]:
+    return ["chrome", "youtube", "explorer", "vscode", "settings", "notepad", "word", "taskmgr", "unknown"]
+
+
 def get_adapter(name_or_app: str) -> Any:
     key = str(name_or_app or "").strip().lower()
-    if "youtube" in key or "yt" == key:
+    if "youtube" in key or key == "yt":
         return _YOUTUBE
     if "chrome" in key:
         return _CHROME
+    if any(k in key for k in ("explorer", "cabinet", "file manager", "this pc")):
+        return _EXPLORER
+    if any(k in key for k in ("vscode", "vs code", "code.exe", "visual studio code")):
+        return _VSCODE
+    if any(k in key for k in ("setting", "ms-settings", "systemsettings")):
+        return _SETTINGS
+    if "notepad" in key:
+        return _NOTEPAD
+    if any(k in key for k in ("winword", "microsoft word")) or key == "word":
+        return _WORD
+    if any(k in key for k in ("taskmgr", "task manager")):
+        return _TASKMGR
+    if key in ("unknown", "default", "fallback"):
+        return _UNKNOWN
     return None
+
+
+def get_adapter_for_screen(*, app: str = "", title: str = "", url: str = "") -> Any:
+    """Resolve the best semantic adapter for active desktop context, falling back to UnknownAppAdapter."""
+    combo = f"{app} {title} {url}".lower()
+    if "youtube" in combo:
+        return _YOUTUBE
+    for hint in (app, title):
+        ad = get_adapter(hint)
+        if ad is not None:
+            return ad
+    return _UNKNOWN

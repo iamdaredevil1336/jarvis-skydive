@@ -379,6 +379,11 @@ class SkydiveState:
     dry_run_steps: list[str] = field(default_factory=list)
     timing_summary: str = ""
     active_task: str = ""
+    active_app: str = ""
+    perception_source: str = ""
+    model_name: str = ""
+    mouse_activity: str = "idle"
+    task_status: str = "idle"
 
 
 class SkydiveController:
@@ -444,6 +449,11 @@ class SkydiveController:
                 "dry_run_steps": list(self._state.dry_run_steps),
                 "timing_summary": self._state.timing_summary,
                 "active_task": self._state.active_task,
+                "active_app": self._state.active_app,
+                "perception_source": self._state.perception_source,
+                "model_name": self._state.model_name,
+                "mouse_activity": self._state.mouse_activity,
+                "task_status": self._state.task_status,
                 "active": self._state.mode != "off",
             }
 
@@ -658,6 +668,34 @@ class SkydiveController:
             snap = self.snapshot()
         self._emit_state(snap)
         return clean
+
+    def set_telemetry(
+        self,
+        *,
+        active_app: str | None = None,
+        perception_source: str | None = None,
+        model_name: str | None = None,
+        mouse_activity: str | None = None,
+        task_status: str | None = None,
+    ) -> None:
+        with self._lock:
+            changed = False
+            for attr, val, lim in (
+                ("active_app", active_app, 48),
+                ("perception_source", perception_source, 32),
+                ("model_name", model_name, 48),
+                ("mouse_activity", mouse_activity, 32),
+                ("task_status", task_status, 32),
+            ):
+                if val is not None:
+                    c = str(val).strip()[:lim]
+                    if getattr(self._state, attr) != c:
+                        setattr(self._state, attr, c)
+                        changed = True
+            if not changed:
+                return
+            snap = self.snapshot()
+        self._emit_state(snap)
 
     @property
     def input_channel(self) -> str:

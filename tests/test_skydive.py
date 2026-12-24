@@ -2751,6 +2751,131 @@ class SkydiveActionToolTests(unittest.TestCase):
 
         asyncio.run(_check_pipeline())
 
+    def test_stage_f_app_adapters_workflow_memory_and_hud_panel(self):
+        import io as _io
+        import tempfile
+        from PIL import Image
+        from PyQt6.QtWidgets import QApplication
+        from actions import open_app as open_app_mod
+        from core import app_adapters, appidentity
+        from gui.skydive_overlay import SkydiveFloatingBar
+        from memory import memory_manager
+
+        # 1) appidentity fixes: word vs wordpad, explorer desktop shell guard, UWP Settings
+        self.assertEqual(appidentity._score("word", "wordpad.exe", []), 0)
+        self.assertGreater(appidentity._score("word", "WINWORD.EXE", []), 0)
+
+        fake_procs = [
+            type("P", (), {"info": {"pid": 100, "name": "explorer.exe", "exe": r"C:\Windows\explorer.exe"}})(),
+            type("P", (), {"info": {"pid": 200, "name": "ApplicationFrameHost.exe", "exe": r"C:\Windows\System32\ApplicationFrameHost.exe"}})(),
+        ]
+        with mock.patch.object(appidentity.psutil, "process_iter", return_value=fake_procs), \
+             mock.patch.object(appidentity, "_windows_by_pid", return_value={100: ["Program Manager"], 200: ["Settings"]}), \
+             mock.patch.object(appidentity, "_explorer_folder_hwnds", return_value=[]):
+            self.assertEqual(appidentity.running("file explorer", include_self=True), [])
+            st_hits = appidentity.running("settings", include_self=True)
+            self.assertEqual(len(st_hits), 1)
+            self.assertEqual(st_hits[0].pid, 200)
+
+        with mock.patch.object(appidentity.psutil, "process_iter", return_value=fake_procs), \
+             mock.patch.object(appidentity, "_windows_by_pid", return_value={100: ["Downloads"], 200: []}), \
+             mock.patch.object(appidentity, "_explorer_folder_hwnds", return_value=[999]):
+            ex_hits = appidentity.running("explorer", include_self=True)
+            self.assertEqual(len(ex_hits), 1)
+            self.assertEqual(ex_hits[0].pid, 100)
+
+        # 2) open_app ShellExecute fallback when Popen hits elevation OSError (taskmgr)
+        with mock.patch("shutil.which", return_value=r"C:\Windows\System32\Taskmgr.exe"), \
+             mock.patch("subprocess.Popen", side_effect=PermissionError(13, "WinError 740")), \
+             mock.patch("os.startfile") as m_sf:
+            self.assertTrue(open_app_mod._launch_windows("taskmgr.exe"))
+            m_sf.assert_called_once_with(r"C:\Windows\System32\Taskmgr.exe")
+
+        # 3) App Adapter coverage & live TaskManagerAdapter psutil read
+        for expected in ("chrome", "youtube", "explorer", "vscode", "settings", "notepad", "word", "taskmgr", "unknown"):
+            self.assertIn(expected, app_adapters.list_adapters())
+        self.assertEqual(app_adapters.get_adapter_for_screen(app="chrome.exe", title="lofi - YouTube").name, "youtube")
+        self.assertEqual(app_adapters.get_adapter_for_screen(app="Code.exe", title="main.py").name, "vscode")
+        self.assertEqual(app_adapters.get_adapter_for_screen(app="notepad.exe", title="Untitled").name, "notepad")
+        self.assertEqual(app_adapters.get_adapter_for_screen(app="custom_app.exe", title="X").name, "unknown")
+        tm_top = app_adapters.get_adapter("taskmgr").top_processes(limit=3)
+        self.assertTrue(tm_top["ok"])
+        self.assertGreaterEqual(len(tm_top["processes"]), 1)
+
+        # 4) SQLite App Profiles, Workflow Patterns, & Error Recoveries (temp DB isolated)
+        with tempfile.TemporaryDirectory() as td:
+            old_db = memory_manager.DB_PATH
+            old_json = memory_manager.MEMORY_PATH
+            memory_manager.close_db()
+            memory_manager.DB_PATH = Path(td) / "stage_f.db"
+            memory_manager.MEMORY_PATH = Path(td) / "lt.json"
+            try:
+                memory_manager.save_app_profile(
+                    "chrome.exe",
+                    exe_name="chrome.exe",
+                    adapter_name="youtube",
+                    known_controls={"search_input": 'input[name="search_query"]'},
+                    layout_hints={"search_bar_top": True},
+                )
+                prof = memory_manager.get_app_profile("chrome.exe")
+                self.assertIsNotNone(prof)
+                self.assertEqual(prof["known_controls"]["search_input"], 'input[name="search_query"]')
+
+                memory_manager.record_workflow_pattern(
+                    "open youtube and search lofi music",
+                    app_name="chrome.exe",
+                    steps=[{"action": "click", "target_text": "Search", "x": 450, "y": 90}],
+                    ok=True,
+                )
+                recalled = memory_manager.recall_workflow_patterns("search lofi music", app_name="chrome.exe")
+                self.assertEqual(len(recalled), 1)
+                self.assertTrue(recalled[0]["requires_live_ui_verification"])
+                # Raw fragile pixel coords are stripped from semantic workflow memory
+                self.assertNotIn("x", recalled[0]["steps"][0])
+
+                memory_manager.record_error_recovery("chrome.exe", "consent_banner", "click Accept all", ok=True)
+                rec = memory_manager.recall_error_recovery("chrome.exe", "Consent_Banner blocked search")
+                self.assertEqual(rec[0]["recovery_strategy"], "click Accept all")
+            finally:
+                memory_manager.close_db()
+                memory_manager.DB_PATH = old_db
+                memory_manager.MEMORY_PATH = old_json
+
+        # 5) Holographic HUD FloatingBar telemetry, voice_mode badge & collapsible screen preview
+        ctrl = SkydiveController(initial_mode="off", persist_fn=None)
+        ctrl.set_mode("act", by_user=True)
+        ctrl.set_voice_mode("dictation")
+        ctrl.set_telemetry(
+            active_app="chrome.exe",
+            perception_source="uia+ocr",
+            model_name="gemini-3.8-flash",
+            mouse_activity="click",
+            task_status="running",
+        )
+        snap = ctrl.snapshot()
+        self.assertEqual(snap["voice_mode"], "dictation")
+        self.assertEqual(snap["active_app"], "chrome.exe")
+        self.assertEqual(snap["perception_source"], "uia+ocr")
+
+        app = QApplication.instance() or QApplication([])
+        bar = SkydiveFloatingBar()
+        try:
+            bar.set_state(snap)
+            self.assertEqual(bar._btn_vmode.text(), "DICT")
+            self.assertIn("CHROME.EXE", bar._telemetry_lbl.text().upper())
+            self.assertIn("UIA+OCR", bar._telemetry_lbl.text().upper())
+            self.assertIn("GEMINI-3.8-FLASH", bar._telemetry_lbl.text().upper())
+            self.assertFalse(bar._preview_lbl.isVisible())
+            bar._toggle_preview()
+            self.assertTrue(bar._preview_lbl.isVisible())
+            buf = _io.BytesIO()
+            Image.new("RGB", (320, 180), (15, 190, 210)).save(buf, format="JPEG")
+            bar.set_preview_jpeg(buf.getvalue())
+            self.assertIsNotNone(bar._preview_lbl.pixmap())
+            app.processEvents()
+        finally:
+            bar.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

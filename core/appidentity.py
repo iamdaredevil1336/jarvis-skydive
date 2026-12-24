@@ -584,6 +584,9 @@ def _score(query: str, process_name: str, titles: list[str]) -> int:
         return 0
     if stem == query:
         return _EXACT
+    # Never let spoken "word" (Microsoft Word) match WordPad's wordpad.exe
+    if query in ("word", "microsoftword", "msword") and stem == "wordpad":
+        return 0
     # Everything below here is a PARTIAL match, and a partial match on a
     # two-letter word is a coin toss wearing a score. See _MIN_PARTIAL.
     if len(query) < _MIN_PARTIAL:
@@ -595,6 +598,33 @@ def _score(query: str, process_name: str, titles: list[str]) -> int:
     if any(query in fold(t) for t in titles):
         return _TITLE_ONLY
     return 0
+
+
+def _explorer_folder_hwnds() -> list[int]:
+    """Visible File Explorer folder windows (`CabinetWClass` / `ExploreWClass`), excluding desktop shell."""
+    if _OS != "Windows":
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        found: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _cb(hwnd, _lparam):
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            buf = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(hwnd, buf, 64)
+            if buf.value in ("CabinetWClass", "ExploreWClass"):
+                found.append(int(hwnd))
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+        return found
+    except Exception:
+        return []
 
 
 def running(spoken: str, include_self: bool = False) -> list[Match]:
@@ -621,6 +651,11 @@ def running(spoken: str, include_self: bool = False) -> list[Match]:
     chain = _ancestor_pids()
     ours = self_exes()
     titles_by_pid = _windows_by_pid()
+    is_explorer_query = any(
+        q in ("explorer", "explorerexe", "fileexplorer", "filemanager", "windowsexplorer", "thispc", "finder")
+        for q in queries
+    )
+    explorer_hwnds = _explorer_folder_hwnds() if (_OS == "Windows" and is_explorer_query) else None
     out: list[Match] = []
 
     try:
@@ -635,8 +670,16 @@ def running(spoken: str, include_self: bool = False) -> list[Match]:
             name = proc.info.get("name") or ""
             if not pid or not name:
                 continue
+            stem_f = fold(os.path.splitext(name)[0])
+            # On Windows explorer.exe is always alive as the desktop shell even with 0 Explorer windows.
+            if is_explorer_query and stem_f == "explorer" and explorer_hwnds is not None and len(explorer_hwnds) == 0:
+                continue
             titles = titles_by_pid.get(pid, [])
             best = max((_score(q, name, titles) for q in queries), default=0)
+            # UWP Windows Settings lives inside ApplicationFrameHost / SystemSettings.
+            if best <= 0 and stem_f == "applicationframehost":
+                if any(q in fold(t) for q in queries for t in titles):
+                    best = _TITLE_ONLY
             if best <= 0:
                 continue
             if titles:
@@ -735,10 +778,21 @@ def wait_for_launch(spoken: str, before: set[int],
         we just launched — comparing against it would rule out the answer.
     """
     own = _own_stem()
+    queries = spelling_variants(spoken)
+    is_explorer_query = any(
+        q in ("explorer", "explorerexe", "fileexplorer", "filemanager", "windowsexplorer", "thispc", "finder")
+        for q in queries
+    )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
+        if _OS == "Windows" and is_explorer_query and _explorer_folder_hwnds():
+            ex_matches = running(spoken, include_self=True)
+            if ex_matches:
+                return ex_matches[0]
         for match in running(spoken, include_self=True):
-            if match.pid in before:
+            # UWP apps like Settings / Photos may open under an existing ApplicationFrameHost pid
+            is_uwp = fold(os.path.splitext(match.name or "")[0]) in ("applicationframehost", "systemsettings")
+            if match.pid in before and not is_uwp:
                 continue
             if own and fold(os.path.splitext(match.name)[0]) == own:
                 continue        # a helper we spawned, not the application

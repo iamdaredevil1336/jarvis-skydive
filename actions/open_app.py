@@ -176,6 +176,15 @@ def _launch_windows(app_name: str) -> bool:
                 stderr=subprocess.DEVNULL,
             )
             return True
+        except OSError as exc:
+            # Tools like taskmgr.exe raise WinError 740 (elevation required) under CreateProcess;
+            # ShellExecute via os.startfile handles UAC / manifest elevation cleanly.
+            print(f"[open_app] Popen failed for {resolved!r} ({exc}); trying ShellExecute...")
+            try:
+                os.startfile(resolved)  # noqa: S606
+                return True
+            except Exception as exc2:
+                print(f"[open_app] startfile fallback failed for {resolved!r}: {exc2}")
         except Exception as exc:
             print(f"[open_app] Popen failed for {resolved!r}: {exc}")
 

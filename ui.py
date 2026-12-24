@@ -461,6 +461,11 @@ class JarvisUI:
         """Thread-safe: animate separate AI cursor flying to target."""
         self._win._skydive_cursor_sig.emit(dict(payload or {}))
 
+    def set_skydive_preview(self, jpeg_bytes: bytes) -> None:
+        """Thread-safe: update optional compact live screen preview thumbnail on HUD."""
+        if jpeg_bytes:
+            self._win._skydive_preview_sig.emit(bytes(jpeg_bytes))
+
     def clear_skydive_annotations(self) -> None:
         """Thread-safe: clear all Skydive screen annotations."""
         self._win._skydive_clear_sig.emit()
