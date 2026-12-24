@@ -2495,6 +2495,149 @@ class SkydiveActionToolTests(unittest.TestCase):
         finally:
             ex.shutdown()
 
+    def test_stage_d_chrome_cdp_and_youtube_adapter(self):
+        import tempfile
+        from actions import browser_control, youtube_video
+        from core import app_adapters
+
+        # 1) URL normalization fixes (localhost, ports, protocols, punctuation)
+        self.assertEqual(browser_control._normalize_url("localhost:8080"), "http://localhost:8080")
+        self.assertEqual(browser_control._normalize_url("127.0.0.1:5000/api"), "http://127.0.0.1:5000/api")
+        self.assertEqual(
+            browser_control._normalize_url("chrome://inspect/#remote-debugging"),
+            "chrome://inspect/#remote-debugging",
+        )
+        self.assertEqual(browser_control._normalize_url("youtube."), "https://youtube.com")
+
+        # 2) DevToolsActivePort discovery & never-open-another-browser guard when CDP fails
+        with tempfile.TemporaryDirectory() as td:
+            ud = Path(td)
+            (ud / "DevToolsActivePort").write_text("9333\n/devtools/browser/abc-123\n", encoding="utf-8")
+            with mock.patch.object(browser_control, "_chrome_user_data_dirs", return_value=[ud]), \
+                 mock.patch.object(browser_control.appidentity, "running", return_value=["chrome.exe"]), \
+                 mock.patch.object(browser_control, "_tcp_open", side_effect=lambda h, p, timeout=0.35: p == 9333), \
+                 mock.patch.object(browser_control, "_http_cdp_ws_url", return_value=None):
+                diag = browser_control.discover_chrome_cdp(ports=(9222,))
+            self.assertTrue(diag["ok"])
+            self.assertEqual(diag["endpoints"][0], "ws://127.0.0.1:9333/devtools/browser/abc-123")
+
+            empty_dir = ud / "none"
+            with mock.patch.object(browser_control, "_chrome_user_data_dirs", return_value=[empty_dir]), \
+                 mock.patch.object(browser_control.appidentity, "running", return_value=["chrome.exe"]), \
+                 mock.patch.object(browser_control, "_tcp_open", return_value=False):
+                res_cdp = browser_control.browser_control({"action": "cdp_status"})
+                self.assertIn("status=failed", res_cdp)
+                self.assertIn("chrome://inspect/#remote-debugging", res_cdp)
+
+                # Interactive click must FAIL explaining CDP instead of spawning .jarvis_profiles/chrome
+                sess = browser_control._BrowserSession("chrome")
+                sess._pw = mock.MagicMock()
+                sess._pw.chromium.launch_persistent_context = mock.MagicMock()
+                with self.assertRaises(RuntimeError) as ctx_err:
+                    import asyncio
+                    asyncio.run(sess._launch())
+                self.assertIn("chrome://inspect/#remote-debugging", str(ctx_err.exception))
+                sess._pw.chromium.launch_persistent_context.assert_not_called()
+
+        # 3) YouTubeAdapter end-to-end search + first organic video + verified playback (fake CDP page)
+        class FakeLocator:
+            def __init__(self, page, selector):
+                self._page = page
+                self._sel = selector
+                self.first = self
+            async def wait_for(self, **kw): return None
+            async def scroll_into_view_if_needed(self): return None
+            async def fill(self, val): self._page.typed = val
+            async def type(self, val, delay=0):
+                self._page.typed = val
+                self._page.events.append(("type", self._sel, val))
+            async def press(self, k):
+                self._page.url = f"https://www.youtube.com/results?search_query={self._page.typed.replace(' ', '+')}"
+                self._page.events.append(("press", k))
+            async def is_visible(self):
+                return "search_icon" in self._sel or "ytSearchboxComponentSearchButton" in self._sel
+            async def click(self, **kw):
+                self._page.events.append(("click", self._sel))
+                if "Search" in self._sel or "search" in self._sel:
+                    self._page.url = "https://www.youtube.com/results?search_query=lofi+music"
+                elif "video-title" in self._sel:
+                    self._page.url = "https://www.youtube.com/watch?v=jfKfPfyJRdk"
+            async def count(self): return 1
+
+        class FakePage:
+            def __init__(self):
+                self.url = "https://www.google.com"
+                self.typed = ""
+                self.events = []
+                self._closed = False
+            def is_closed(self): return self._closed
+            def locator(self, sel): return FakeLocator(self, sel)
+            async def goto(self, u, **kw): self.url = u
+            async def bring_to_front(self): pass
+            async def wait_for_function(self, js, timeout=15000): return True
+            async def evaluate(self, js, arg=None):
+                if "document.visibilityState" in js:
+                    return "visible"
+                if "ytd-video-renderer" in js and "picked" not in js:
+                    return [{
+                        "index": 1,
+                        "title": "lofi hip hop radio - beats to relax/study to",
+                        "channel": "Lofi Girl",
+                        "href": "https://www.youtube.com/watch?v=jfKfPfyJRdk",
+                        "rect": [100, 200, 320, 40],
+                    }]
+                if "document.querySelector('video')" in js:
+                    return {
+                        "hasVideo": True,
+                        "url": self.url,
+                        "pageTitle": "lofi hip hop radio - YouTube",
+                        "videoTitle": "lofi hip hop radio - beats to relax/study to",
+                        "channel": "Lofi Girl",
+                        "paused": False,
+                        "readyState": 4,
+                        "currentTime": 1.25,
+                        "duration": 3600.0,
+                    }
+                return ""
+
+        class FakeSession:
+            def __init__(self):
+                self._page = FakePage()
+                self._context = type("FakeCtx", (), {"pages": [self._page]})()
+                self._attached_cdp = True
+            @staticmethod
+            def _is_usable_page(p): return not p.is_closed()
+            async def _launch(self): return None
+            async def _get_page(self): return self._page
+            def run(self, coro, timeout=60):
+                import asyncio
+                return asyncio.run(coro)
+
+        fake_sess = FakeSession()
+        yt_adapter = app_adapters.YouTubeAdapter(app_adapters.ChromeAdapter(session_getter=lambda: fake_sess))
+        # Verify 5 consecutive YouTube runs cleanly reuse attached CDP session without drift
+        for run_idx in range(5):
+            fake_sess._page.url = "https://www.google.com" if run_idx == 0 else fake_sess._page.url
+            res_yt = yt_adapter.search_and_play("lofi music")
+            self.assertTrue(res_yt["ok"], f"yt_adapter run {run_idx+1}/5 failed: {res_yt}")
+            self.assertTrue(res_yt["verified"])
+            self.assertEqual(res_yt["url"], "https://www.youtube.com/watch?v=jfKfPfyJRdk")
+            self.assertFalse(res_yt["paused"])
+
+        # Verify query URL encoding handles special characters cleanly
+        searched = []
+        async def _fake_go_to(u):
+            searched.append(u)
+            return u
+        fake_sess.go_to = _fake_go_to
+        enc_res = fake_sess.run(browser_control._BrowserSession.search(fake_sess, "c++ & java"))  # type: ignore[arg-type]
+        self.assertIn("c%2B%2B+%26+java", enc_res)
+
+        # 4) youtube_video._ask_for_url never spawns Tk modal; search encodes queries safely
+        self.assertIsNone(youtube_video._ask_for_url())
+        self.assertIn("play_pause", youtube_video._ACTION_MAP)
+        self.assertIn("list_tabs", browser_control._ACTIONS)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

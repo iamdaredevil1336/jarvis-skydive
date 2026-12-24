@@ -188,10 +188,22 @@ def find_chrome_executable() -> str | None:
 
 
 def open_url_in_chrome(url: str) -> bool:
-    """Open `url` in Google Chrome, falling back to system default only if Chrome is absent."""
+    """Open `url` in the user's NORMAL Google Chrome without opening a separate browser unless Chrome is absent."""
     target = str(url or "").strip()
     if not target:
         return False
+    # If Normal Chrome CDP session is already attached, navigate cleanly inside it first.
+    try:
+        from actions import browser_control as _bc
+        if _bc._registry.has("chrome"):
+            sess = _bc._registry.get_existing("chrome")
+            if sess is not None and getattr(sess, "_attached_cdp", False):
+                res = sess.run(sess.go_to(target))
+                if "status=done" in str(res):
+                    return True
+    except Exception:
+        pass
+
     sys_name = platform.system()
     chrome_exe = find_chrome_executable()
     try:
@@ -203,18 +215,6 @@ def open_url_in_chrome(url: str) -> bool:
             return True
     except Exception:
         pass
-
-    try:
-        if webbrowser.open(target, new=2):
-            return True
-    except Exception:
-        pass
-    if sys_name == "Windows":
-        try:
-            os.startfile(target)  # noqa: S606
-            return True
-        except Exception:
-            pass
     return False
 
 

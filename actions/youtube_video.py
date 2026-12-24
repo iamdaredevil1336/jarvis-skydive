@@ -115,20 +115,8 @@ def _is_valid_youtube_url(url: str) -> bool:
 
 
 def _ask_for_url(prompt_text: str = "YouTube video URL:") -> str | None:
-    try:
-        import tkinter as tk
-        from tkinter import simpledialog
-
-        root = tk._default_root
-        if root is None:
-            root = tk.Tk()
-            root.withdraw()
-
-        url = simpledialog.askstring("J.A.R.V.I.S", prompt_text, parent=root)
-        return url.strip() if url else None
-    except Exception as e:
-        print(f"[YouTube] ⚠️ URL dialog failed: {e}")
-        return None
+    """Never spawn a blocking Tk modal on background threads; return None so the caller reports missing `url`."""
+    return None
 
 
 def _get_transcript(video_id: str) -> str | None:
@@ -280,41 +268,84 @@ def _scrape_trending(region: str = "TR", max_results: int = 8) -> list[dict]:
         return []
 
 def _handle_play(parameters: dict, player) -> str:
+    from core import outcome
+
     query = parameters.get("query", "").strip()
     if not query:
-        return "Please tell me what you'd like to watch, sir."
+        return outcome.failed("youtube_video", "Please tell me what you'd like to watch, sir.")
 
     if player:
-        player.write_log(f"[YouTube] Searching: {query}")
+        player.write_log(f"[YouTube] Searching & playing: {query}")
 
+    # Prefer Normal Chrome CDP DOM search & verified playback when remote debugging is active.
+    try:
+        from actions.browser_control import discover_chrome_cdp
+        from core.app_adapters import _YOUTUBE
+
+        diag = discover_chrome_cdp()
+        if diag.get("ok"):
+            res = _YOUTUBE.search_and_play(query, index=int(parameters.get("index", 1) or 1))
+            if res.get("ok"):
+                return outcome.done(
+                    "youtube_video",
+                    action="play",
+                    query=query,
+                    url=res.get("url", ""),
+                    title=res.get("title", ""),
+                    channel=res.get("channel", ""),
+                    playing=True,
+                    verified=True,
+                )
+            return outcome.failed(
+                "youtube_video",
+                str(res.get("error") or "YouTube CDP playback failed."),
+                query=query,
+            )
+    except Exception as exc:
+        print(f"[YouTube] CDP check skipped/failed: {exc}")
+
+    # If CDP is disabled on Normal Chrome, check whether explicit non-CDP URL handoff or report why
     print(f"[YouTube] 🔍 Scraping first non-Shorts video for: {query}")
 
     video_url = _scrape_first_video_url(query)
 
     if video_url:
-        print(f"[YouTube] ▶️ Opening: {video_url}")
+        print(f"[YouTube] ▶️ Opening in Chrome (unverified playback without CDP): {video_url}")
         _open_url(video_url)
-        return f"Playing: {query}"
+        return outcome.unverified(
+            "youtube_video",
+            "Opened video in Chrome, but playback could not be verified because Normal Chrome remote debugging "
+            "(chrome://inspect/#remote-debugging) is not enabled.",
+            query=query,
+            url=video_url,
+        )
 
-    print(f"[YouTube] ⚠️ Scrape failed, opening filtered search page")
+    print("[YouTube] ⚠️ Scrape failed, opening filtered search page")
     fallback_url = (
         f"https://www.youtube.com/results"
         f"?search_query={quote_plus(query)}"
         f"&sp={_YT_VIDEO_FILTER}"
     )
     _open_url(fallback_url)
-    return f"Opened YouTube search for: {query} (manual selection required)"
+    return outcome.unverified(
+        "youtube_video",
+        "Opened YouTube search page (enable chrome://inspect/#remote-debugging for automatic selection & verified playback).",
+        query=query,
+        url=fallback_url,
+    )
 
 
 def _handle_summarize(parameters: dict, player, speak) -> str:
-    if not _TRANSCRIPT_OK:
-        return "youtube-transcript-api is not installed. Run: pip install youtube-transcript-api"
+    from core import outcome
 
-    url = _ask_for_url("Please paste the YouTube video URL:")
+    if not _TRANSCRIPT_OK:
+        return outcome.failed("youtube_video", "youtube-transcript-api is not installed.")
+
+    url = str(parameters.get("url") or "").strip()
     if not url:
-        return "No URL provided, sir. Summary cancelled."
+        return outcome.failed("youtube_video", "Please provide a YouTube `url` to summarize.")
     if not _is_valid_youtube_url(url):
-        return "That doesn't appear to be a valid YouTube URL, sir."
+        return outcome.failed("youtube_video", "That doesn't appear to be a valid YouTube URL.")
 
     video_id = _extract_video_id(url)
     if not video_id:
@@ -441,12 +472,37 @@ def _handle_search(parameters: dict, player, speak=None) -> str:
     return outcome.untrusted("youtube", "\n".join(lines))
 
 
+def _handle_player_control(parameters: dict, player, speak=None) -> str:
+    from core import outcome
+    from core.app_adapters import _YOUTUBE
+
+    act = str(parameters.get("action") or "").strip().lower()
+    if act == "section":
+        sec = str(parameters.get("section") or parameters.get("query") or "home").strip().lower()
+        res = _YOUTUBE.player_command("section", value=sec)  # type: ignore[arg-type]
+    elif act == "seek":
+        secs = float(parameters.get("seconds", parameters.get("amount", 10)) or 10)
+        res = _YOUTUBE.player_command("seek", value=secs)
+    elif act in ("play_pause", "next", "mute"):
+        res = _YOUTUBE.player_command(act)
+    else:
+        return outcome.failed("youtube_video", f"Unknown YouTube player command: {act}")
+    if res.get("ok"):
+        return outcome.done("youtube_video", action=act, **{k: v for k, v in res.items() if k != "ok"})
+    return outcome.failed("youtube_video", str(res.get("error") or f"YouTube {act} failed."))
+
+
 _ACTION_MAP = {
-    "play":      _handle_play,
-    "search":    _handle_search,
-    "summarize": _handle_summarize,
-    "get_info":  _handle_get_info,
-    "trending":  _handle_trending,
+    "play":       _handle_play,
+    "search":     _handle_search,
+    "summarize":  _handle_summarize,
+    "get_info":   _handle_get_info,
+    "trending":   _handle_trending,
+    "play_pause": _handle_player_control,
+    "seek":       _handle_player_control,
+    "next":       _handle_player_control,
+    "mute":       _handle_player_control,
+    "section":    _handle_player_control,
 }
 
 
@@ -494,7 +550,19 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "play | search | summarize | get_info | trending (default: play)"
+                "description": "play | search | play_pause | seek | next | mute | section | summarize | get_info | trending (default: play)"
+            },
+            "index": {
+                "type": "INTEGER",
+                "description": "1-based video result index for action='play' (default: 1)"
+            },
+            "seconds": {
+                "type": "NUMBER",
+                "description": "Signed seconds for action='seek' (e.g. -20 or 15)"
+            },
+            "section": {
+                "type": "STRING",
+                "description": "home | shorts | subscriptions | history (for action='section')"
             },
             "query": {
                 "type": "STRING",

@@ -4,14 +4,18 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import importlib.util
+import json
 import os
 import platform
 import shutil
+import socket
 import subprocess
 import threading
+import urllib.request
 import webbrowser
 from pathlib import Path
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
+from urllib.parse import quote_plus
 
 from core import appidentity, outcome
 
@@ -87,23 +91,142 @@ def _normalize_url(url: str) -> str:
     """
     Bare words like "instagram" → "https://instagram.com"
     Domains like "instagram.com" → "https://instagram.com"
+    localhost[:port] / 127.0.0.1[:port] → "http://localhost[:port]"
     Full URLs pass through unchanged.
     """
-    url = url.strip()
-    # Trailing sentence punctuation is never part of an address, and it arrives
-    # more often than anyone would guess: a name lifted out of a sentence brings
-    # the full stop with it, and youtube.com/@name./videos opens an error page
-    # that looks like a page. Stripping it costs nothing and is true of every
-    # site in every language.
-    url = url.rstrip(".,;:!?'\"")
+    url = str(url or "").strip().rstrip(".,;:!?'\"")
     if not url:
         return "about:blank"
-    if "://" in url:
+    if "://" in url or url.startswith(("about:", "chrome:", "edge:", "file:")):
         return url
+    host_part = url.split("/", 1)[0].split("?", 1)[0].lower()
+    host_only = host_part.split(":", 1)[0]
+    if host_only in ("localhost", "127.0.0.1", "0.0.0.0", "[::1]") or (
+        ":" in host_part and host_only and "." not in host_only
+    ):
+        return "http://" + url
     # No dot at all → assume .com  (e.g. "instagram" → "instagram.com")
-    if "." not in url:
+    if "." not in host_only:
         url = url + ".com"
     return "https://" + url
+
+
+def _chrome_user_data_dirs() -> list[Path]:
+    """Candidate user-data directories for the user's normal Google Chrome installation."""
+    home = Path.home()
+    out: list[Path] = []
+    if _OS == "Windows":
+        local = os.environ.get("LOCALAPPDATA")
+        if local:
+            out.append(Path(local) / "Google" / "Chrome" / "User Data")
+        out.append(home / "AppData" / "Local" / "Google" / "Chrome" / "User Data")
+    elif _OS == "Darwin":
+        out.append(home / "Library" / "Application Support" / "Google" / "Chrome")
+    else:
+        out.append(home / ".config" / "google-chrome")
+        out.append(home / ".config" / "chromium")
+    seen: set[str] = set()
+    uniq: list[Path] = []
+    for p in out:
+        s = str(p)
+        if s not in seen:
+            seen.add(s)
+            uniq.append(p)
+    return uniq
+
+
+def _tcp_open(host: str, port: int, timeout: float = 0.35) -> bool:
+    try:
+        with socket.create_connection((host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _http_cdp_ws_url(port: int, timeout: float = 0.7) -> str | None:
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{int(port)}/json/version", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            ws = str(data.get("webSocketDebuggerUrl") or "").strip()
+            return ws or None
+    except Exception:
+        return None
+
+
+def discover_chrome_cdp(ports: tuple[int, ...] = (9222, 9223)) -> dict[str, Any]:
+    """Inspect user's normal Chrome for an active CDP endpoint without launching anything."""
+    chrome_running = bool(appidentity.running("chrome"))
+    endpoints: list[str] = []
+    seen_ep: set[str] = set()
+    active_port_path: str | None = None
+    active_port_num: int | None = None
+    refused_port: int | None = None
+
+    def _add_ep(ep: str) -> None:
+        s = str(ep or "").strip()
+        if s and s not in seen_ep:
+            seen_ep.add(s)
+            endpoints.append(s)
+
+    for ud in _chrome_user_data_dirs():
+        dtp = ud / "DevToolsActivePort"
+        if not dtp.is_file():
+            continue
+        active_port_path = str(dtp)
+        try:
+            lines = [ln.strip() for ln in dtp.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+            port = int(lines[0])
+            ws_path = lines[1] if len(lines) > 1 and lines[1].startswith("/") else ""
+            active_port_num = port
+            if _tcp_open("127.0.0.1", port):
+                if ws_path:
+                    _add_ep(f"ws://127.0.0.1:{port}{ws_path}")
+                http_ws = _http_cdp_ws_url(port)
+                if http_ws:
+                    _add_ep(http_ws)
+                _add_ep(f"http://127.0.0.1:{port}")
+            else:
+                refused_port = port
+        except Exception:
+            pass
+
+    for p in ports:
+        if _tcp_open("127.0.0.1", p):
+            http_ws = _http_cdp_ws_url(p)
+            if http_ws:
+                _add_ep(http_ws)
+            _add_ep(f"http://127.0.0.1:{p}")
+
+    if endpoints:
+        diag = f"Normal Chrome CDP reachable at {endpoints[0]} (chrome_running={chrome_running})."
+    elif chrome_running:
+        if refused_port is not None:
+            diag = (
+                f"Cannot attach to Normal Chrome: DevToolsActivePort ({active_port_path}) "
+                f"points to port {refused_port}, which refused connection. Re-enable remote debugging "
+                f"at chrome://inspect/#remote-debugging in your normal Chrome window."
+            )
+        else:
+            diag = (
+                "Cannot attach to Normal Chrome: remote debugging is not enabled "
+                "(DevToolsActivePort missing and localhost ports 9222/9223 are closed). "
+                "Open chrome://inspect/#remote-debugging in your normal Chrome window and enable it."
+            )
+    else:
+        diag = (
+            "Cannot attach to Normal Chrome: Google Chrome is not running and no CDP debug port (9222/9223) "
+            "or DevToolsActivePort was found. Open your normal Chrome and enable chrome://inspect/#remote-debugging."
+        )
+
+    return {
+        "ok": bool(endpoints),
+        "endpoints": endpoints,
+        "chrome_running": chrome_running,
+        "devtools_active_port": active_port_path,
+        "active_port": active_port_num,
+        "ports_checked": list(ports),
+        "diagnostic": diag,
+    }
 
 
 def _user_agent() -> str:
@@ -557,6 +680,18 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
                 return _native_outcome(name, url)
             except Exception as e:
                 print(f"[Browser] Native launch failed for {name}: {e}")
+                if name == "chrome":
+                    return outcome.failed(
+                        "browser_control",
+                        f"Normal Chrome failed to launch ({e}); not opening another browser without asking.",
+                        browser="chrome",
+                    )
+        if name == "chrome":
+            return outcome.failed(
+                "browser_control",
+                "Google Chrome executable was not found; not opening another browser without asking.",
+                browser="chrome",
+            )
         print(f"[Browser] '{name}' not found — falling back to default browser.")
 
     if not url:
@@ -605,8 +740,10 @@ def _open_native(url: str, browser_name: Optional[str]) -> str:
 
 class _BrowserSession:
     """
-    A full session for one browser instance.
-    All browsers open on the real profile via launch_persistent_context.
+    A session for one browser instance.
+    For Google Chrome, attaches to the user's NORMAL Chrome via CDP
+    (`chrome://inspect/#remote-debugging` / DevToolsActivePort) and refuses to
+    launch a separate browser profile without explicit permission.
     """
 
     def __init__(self, browser_name: str):
@@ -617,14 +754,13 @@ class _BrowserSession:
         self._thread:  threading.Thread | None          = None
         self._ready    = threading.Event()
 
-        self._pw:      Playwright     | None = None
-        self._context: BrowserContext | None = None
-        self._page:    Page           | None = None
-        # "real" when the user's own browser profile was opened, "separate"
-        # when their browser was already running and a private automation
-        # profile had to be used instead. The difference is every sign-in they
-        # have, so it is reported rather than only printed.
-        self.profile_kind: str = ""
+        self._pw:           Playwright     | None = None
+        self._cdp_browser:  Any                   = None
+        self._attached_cdp: bool                  = False
+        self._cdp_endpoint: str                   = ""
+        self._context:      BrowserContext | None = None
+        self._page:         Page           | None = None
+        self.profile_kind:  str                   = ""
 
     def start(self):
         if self._thread and self._thread.is_alive():
@@ -642,47 +778,104 @@ class _BrowserSession:
         asyncio.set_event_loop(self._loop)
         self._loop.run_until_complete(self._async_init())
         self._ready.set()
-        self._loop.run_forever()
+        try:
+            self._loop.run_forever()
+        finally:
+            try:
+                self._loop.close()
+            except Exception:
+                pass
 
     async def _async_init(self):
-        # The one door into a live session: nothing in this class reaches
-        # async_playwright or PlaywrightTimeout without coming through here
-        # first, so binding them at this point is enough for the whole file.
         _load_playwright()
         self._pw = await async_playwright().start()
 
-    def run(self, coro, timeout: int = 60) -> str:
+    def run(self, coro, timeout: int = 60) -> Any:
         if not self._loop:
             raise RuntimeError(f"Session for '{self.browser_name}' not started.")
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result(timeout=timeout)
 
     def close(self):
-        if self._loop:
-            asyncio.run_coroutine_threadsafe(self._async_close(), self._loop).result(10)
-
-    async def _async_close(self):
-        if self._context:
+        loop = self._loop
+        th = self._thread
+        if loop and not loop.is_closed():
             try:
-                await self._context.close()
+                asyncio.run_coroutine_threadsafe(self._async_close(), loop).result(timeout=8)
             except Exception:
                 pass
+            try:
+                loop.call_soon_threadsafe(loop.stop)
+            except Exception:
+                pass
+        if th and th.is_alive() and th is not threading.current_thread():
+            th.join(timeout=2.5)
+        self._loop = None
+        self._thread = None
+
+    async def _async_close(self):
+        # Never close contexts belonging to an attached Normal Chrome CDP session —
+        # closing ctx on CDP would close the user's own Chrome tabs!
+        if self._attached_cdp:
+            if self._cdp_browser:
+                try:
+                    await self._cdp_browser.close()
+                except Exception:
+                    pass
+        else:
+            if self._context:
+                try:
+                    await self._context.close()
+                except Exception:
+                    pass
         if self._pw:
             try:
                 await self._pw.stop()
             except Exception:
                 pass
+        self._cdp_browser = None
+        self._attached_cdp = False
+        self._cdp_endpoint = ""
         self._context = self._page = None
 
+    @staticmethod
+    def _is_usable_page(p: Page) -> bool:
+        try:
+            if p.is_closed():
+                return False
+            u = (p.url or "").lower()
+            return not u.startswith(("devtools://", "chrome-extension://", "chrome-untrusted://"))
+        except Exception:
+            return False
+
+    async def _sync_active_page(self) -> Page:
+        assert self._context is not None
+        usable = [p for p in self._context.pages if self._is_usable_page(p)]
+        if usable:
+            # Prefer whichever tab is currently visible/focused in Normal Chrome.
+            for p in reversed(usable):
+                try:
+                    vis = await p.evaluate("document.visibilityState")
+                    if vis == "visible":
+                        self._page = p
+                        return p
+                except Exception:
+                    continue
+            for p in reversed(usable):
+                if (p.url or "").strip() not in ("", "about:blank"):
+                    self._page = p
+                    return p
+            self._page = usable[0]
+            return self._page
+        if self._context.pages:
+            self._page = self._context.pages[0]
+            return self._page
+        self._page = await self._context.new_page()
+        return self._page
+
     async def _adopt_page(self) -> Page:
-        """
-        launch_persistent_context already opens a starting tab.
-        Instead of opening a new blank tab (about:blank), it adopts that tab —
-        so the user never sees an extra blank tab.
-        """
         await asyncio.sleep(0.3)
-        pages = self._context.pages
-        return pages[0] if pages else await self._context.new_page()
+        return await self._sync_active_page()
 
     async def _launch(self):
         """
@@ -784,11 +977,40 @@ class _BrowserSession:
         # answers in milliseconds, and core/appidentity was already built to
         # ask it. Knowing up front turns a long silence into an immediate,
         # explainable outcome.
+        # For Normal Chrome, ALWAYS attach over CDP (`chrome://inspect/#remote-debugging` /
+        # DevToolsActivePort / debug port). Never launch a separate profile or another browser
+        # if attaching fails; explain exact failure reason so the user can enable remote debugging.
+        if self.browser_name == "chrome":
+            diag = discover_chrome_cdp()
+            last_err = ""
+            for ep in diag["endpoints"]:
+                try:
+                    cdp_browser = await self._pw.chromium.connect_over_cdp(ep, timeout=8_000)
+                    contexts = getattr(cdp_browser, "contexts", []) or []
+                    ctx = contexts[0] if contexts else await cdp_browser.new_context(viewport=None, no_viewport=True)
+                    self._cdp_browser = cdp_browser
+                    self._attached_cdp = True
+                    self._cdp_endpoint = ep
+                    self._context = ctx
+                    self.profile_kind = "cdp"
+                    self._page = await self._sync_active_page()
+                    print(f"[Browser] ✅ Attached to Normal Chrome via CDP ({ep})")
+                    return
+                except Exception as exc:
+                    last_err = str(exc)
+                    print(f"[Browser] CDP attach failed on {ep}: {exc}")
+            reason = diag["diagnostic"]
+            if last_err:
+                reason = (
+                    f"{reason} (Last CDP connect error: {last_err}. "
+                    f"Note: if Chrome displayed an 'Allow remote debugging?' prompt, click Allow.)"
+                )
+            raise RuntimeError(reason)
+
         already = appidentity.running(self.browser_name)
         if already:
             print(f"[Browser] {self.browser_name} is already running "
-                  f"({len(already)} processes) — its profile is locked, so the "
-                  f"separate automation profile will be used.")
+                  f"({len(already)} processes) — its profile is locked.")
         else:
             try:
                 self._context = await engine_obj.launch_persistent_context(profile, **kwargs)
@@ -799,27 +1021,25 @@ class _BrowserSession:
             except Exception as e:
                 print(f"[Browser] ⚠️  Real profile failed for {label}: {e}")
 
-        # The real profile could not be opened (browser already open / locked
-        # profile / newer Chrome versions block the real profile under
-        # automation). Fall back to a persistent JARVIS automation profile —
-        # accounts logged in here once stay logged in on later sessions too.
-        jarvis_profile = str(Path.home() / ".jarvis_profiles" / self.browser_name)
-        Path(jarvis_profile).mkdir(parents=True, exist_ok=True)
-        print(f"[Browser] Retrying with JARVIS profile: {jarvis_profile}")
-
-        try:
-            self._context = await engine_obj.launch_persistent_context(jarvis_profile, **kwargs)
-            self._page = await self._adopt_page()
-            self.profile_kind = "separate"
-            print(f"[Browser] ✅ Launched [{label}] with JARVIS profile "
-                  f"(sign-ins persist across sessions)")
-        except Exception as e2:
-            raise RuntimeError(f"Could not launch {self.browser_name}: {e2}") from e2
+        raise RuntimeError(
+            f"Could not attach or open '{self.browser_name}' real profile cleanly "
+            f"(browser running={bool(already)}); refusing to open a separate profile without asking."
+        )
 
 
     async def _get_page(self) -> Page:
         await self._launch()
-        # If somehow page got closed, open a fresh one
+        if self._attached_cdp and self._context is not None:
+            # Refresh if user closed tab or switched foreground tab inside Normal Chrome.
+            if self._page is None or not self._is_usable_page(self._page):
+                return await self._sync_active_page()
+            try:
+                vis = await self._page.evaluate("document.visibilityState")
+                if vis != "visible":
+                    return await self._sync_active_page()
+            except Exception:
+                return await self._sync_active_page()
+            return self._page
         if self._page is None or self._page.is_closed():
             self._page = await self._context.new_page()
             await asyncio.sleep(0.2)
@@ -884,7 +1104,7 @@ class _BrowserSession:
 
     async def search(self, query: str, engine: str = "google") -> str:
         base = _SEARCH_ENGINES.get(engine.lower(), _SEARCH_ENGINES["google"])
-        return await self.go_to(base + query.replace(" ", "+"))
+        return await self.go_to(base + quote_plus(str(query or "").strip()))
 
     async def click(self, selector: str = None, text: str = None) -> str:
         page = await self._get_page()
@@ -971,12 +1191,13 @@ class _BrowserSession:
                     return f"Clicked ({role}): '{description}'"
             except Exception:
                 pass
+        escaped = description.replace("\\", "\\\\").replace('"', '\\"')
         for attempt in (
             lambda: page.get_by_text(description, exact=False).first.click(timeout=5_000),
             lambda: page.get_by_placeholder(description, exact=False).first.click(timeout=5_000),
             lambda: page.locator(
-                f'[alt*="{description}" i],[title*="{description}" i],'
-                f'[aria-label*="{description}" i]'
+                f'[alt*="{escaped}" i],[title*="{escaped}" i],'
+                f'[aria-label*="{escaped}" i]'
             ).first.click(timeout=5_000),
         ):
             try:
@@ -1006,6 +1227,96 @@ class _BrowserSession:
             except Exception:
                 continue
         return f"Could not find input: '{description}'"
+
+    async def list_tabs(self) -> str:
+        await self._launch()
+        assert self._context is not None
+        tabs = []
+        for idx, p in enumerate(self._context.pages):
+            if not self._is_usable_page(p):
+                continue
+            try:
+                title = await p.title()
+            except Exception:
+                title = ""
+            tabs.append({
+                "index": idx,
+                "title": title[:120],
+                "url": str(p.url or "")[:240],
+                "active": (p is self._page),
+            })
+        return outcome.untrusted("dom_tabs", json.dumps(tabs, ensure_ascii=False))
+
+    async def switch_tab(self, target: Any) -> str:
+        await self._launch()
+        assert self._context is not None
+        usable = [(idx, p) for idx, p in enumerate(self._context.pages) if self._is_usable_page(p)]
+        if not usable:
+            return outcome.failed("browser_control", "No open browser tabs found.")
+        chosen = None
+        if isinstance(target, int) or str(target).strip().isdigit():
+            want_idx = int(str(target).strip())
+            for idx, p in usable:
+                if idx == want_idx:
+                    chosen = p
+                    break
+            if chosen is None and 0 <= want_idx < len(usable):
+                chosen = usable[want_idx][1]
+        else:
+            q = str(target or "").strip().lower()
+            for _idx, p in usable:
+                try:
+                    t = (await p.title()).lower()
+                except Exception:
+                    t = ""
+                u = str(p.url or "").lower()
+                if q and (q in t or q in u):
+                    chosen = p
+                    break
+        if chosen is None:
+            return outcome.failed("browser_control", f"No tab matched {target!r}.")
+        self._page = chosen
+        try:
+            await chosen.bring_to_front()
+        except Exception:
+            pass
+        return outcome.done("browser_control", switched_tab=str(chosen.url or ""), verified=True)
+
+    async def dom_snapshot(self, max_items: int = 60) -> str:
+        page = await self._get_page()
+        js = """(maxItems) => {
+            const out = [];
+            const sels = 'a[href], button, input, textarea, select, [role="button"], [role="link"], [role="searchbox"], [role="textbox"], video';
+            for (const el of document.querySelectorAll(sels)) {
+                const r = el.getBoundingClientRect();
+                if (r.width < 4 || r.height < 4 || r.bottom < 0 || r.top > window.innerHeight * 2) continue;
+                const style = window.getComputedStyle(el);
+                if (style.visibility === 'hidden' || style.display === 'none') continue;
+                out.push({
+                    tag: el.tagName.toLowerCase(),
+                    role: el.getAttribute('role') || '',
+                    type: el.getAttribute('type') || '',
+                    id: el.id || '',
+                    name: el.getAttribute('name') || '',
+                    aria: el.getAttribute('aria-label') || '',
+                    placeholder: el.getAttribute('placeholder') || '',
+                    text: (el.innerText || el.value || '').trim().slice(0, 120),
+                    href: (el.href || '').slice(0, 200),
+                    rect: [Math.round(r.left), Math.round(r.top), Math.round(r.width), Math.round(r.height)],
+                });
+                if (out.length >= maxItems) break;
+            }
+            return {url: location.href, title: document.title, count: out.length, items: out};
+        }"""
+        try:
+            snap = await page.evaluate(js, max(1, min(150, int(max_items))))
+            return outcome.untrusted("dom", json.dumps(snap, ensure_ascii=False))
+        except Exception as e:
+            return outcome.failed("browser_control", f"dom_snapshot failed: {e}")
+
+    async def eval_js(self, script: str, arg: Any = None) -> Any:
+        page = await self._get_page()
+        return await page.evaluate(script, arg)
 
     async def new_tab(self, url: str = "") -> str:
         page = await self._get_page()
@@ -1088,6 +1399,12 @@ class _SessionRegistry:
         url, self._last_native_url = self._last_native_url, ""
         return url
 
+    def get_existing(self, browser_name: str | None = None) -> _BrowserSession | None:
+        with self._lock:
+            target = browser_name or self._active_browser or _detect_default_browser()
+            target = _ALIASES.get(target.lower().strip(), target.lower().strip())
+            return self._sessions.get(target)
+
     def _get_or_create(self, browser_name: str) -> _BrowserSession:
         with self._lock:
             if browser_name not in self._sessions:
@@ -1151,7 +1468,8 @@ _registry = _SessionRegistry()
 # by nothing else — it exists so that being told "that is not an action" also
 # tells you what the actions ARE.
 _ACTIONS = (
-    "go_to", "search", "new_tab", "close_tab",
+    "cdp_status", "go_to", "search", "new_tab", "close_tab",
+    "list_tabs", "switch_tab", "dom_snapshot",
     "click", "smart_click", "type", "smart_type", "fill_form", "press",
     "scroll", "get_text", "get_url", "screenshot",
     "back", "forward", "reload",
@@ -1210,22 +1528,37 @@ def browser_control(
         _log(player, result)
         return result
 
+    if action == "cdp_status":
+        diag = discover_chrome_cdp()
+        attached = bool(
+            _registry.has("chrome")
+            and getattr(_registry.get_existing("chrome"), "_attached_cdp", False)
+        )
+        diag["attached"] = attached
+        if diag["ok"] or attached:
+            result = outcome.done("browser_control", **diag)
+        else:
+            result = outcome.failed("browser_control", diag["diagnostic"], **diag)
+        _log(player, result)
+        return result
+
     if action == "close":
         target = browser or _registry._active_browser
         result = _registry.close_one(target) if target else "No browser specified."
         _log(player, result)
         return result
 
-    # ── Navigation is ALWAYS native ──────────────────────────────────────────
-    # go_to / search / new_tab open the site in the user's own browser —
-    # their own profile, logged-in accounts and start page; exactly as if the
-    # user had opened it themselves. A controlled window with about:blank never
-    # opens here. The only exception: if an automation flow is already running,
-    # navigation continues in that window (so multi-step tasks aren't split).
+    # ── Navigation ──────────────────────────────────────────────────────────
+    # If an automation session is already open OR Normal Chrome has CDP enabled
+    # (`chrome://inspect/#remote-debugging`), navigate directly through CDP so
+    # the loaded URL is verified in the user's real signed-in Chrome.
     if action in ("go_to", "search", "new_tab"):
-        if _registry.has(browser):
-            sess = _registry.get(browser)
+        use_cdp = _registry.has(browser) or (
+            browser in (None, "chrome") and discover_chrome_cdp().get("ok", False)
+        )
+        if use_cdp:
             try:
+                sess = _registry.get(browser)
                 if action == "search":
                     result = sess.run(sess.search(params.get("query", ""),
                                                   params.get("engine", "google")))
@@ -1236,47 +1569,53 @@ def browser_control(
             except concurrent.futures.TimeoutError:
                 result = f"Browser action '{action}' timed out (60s)."
             except Exception as e:
-                result = f"Browser error ({action}): {e}"
+                result = outcome.failed("browser_control", f"Chrome CDP navigation error: {e}")
             _log(player, result)
             return result
 
         if action == "search":
             base    = _SEARCH_ENGINES.get(params.get("engine", "google").lower(),
                                           _SEARCH_ENGINES["google"])
-            nav_url = base + params.get("query", "").replace(" ", "+")
+            nav_url = base + quote_plus(str(params.get("query", "") or "").strip())
         else:
             nav_url = params.get("url", "").strip()
 
         result = _open_native(nav_url, browser)
-        # Remembered unless it outright FAILED. `unverified` is now the normal
-        # answer for a native open - the browser does not report back - and
-        # treating that as a problem would stop the automation session ever
-        # resuming the page the user is actually looking at.
         if nav_url and not result.startswith(f"status={outcome.FAILED} "):
             _registry.note_native_url(_normalize_url(nav_url))
         _log(player, result)
         return result
 
-    # ── Interactive actions (click/type/read…) ───────────────────────────────
-    # These require a physically controllable browser; the automation window
-    # only opens here, and as soon as it opens it goes to the user's last
-    # navigated page — it doesn't sit on a blank page.
+    # ── Interactive actions (click/type/read/tabs/dom…) ──────────────────────
     try:
         sess = _registry.get(browser)
     except Exception as e:
-        result = f"Could not start browser session: {e}"
+        result = outcome.failed("browser_control", f"Could not attach Chrome CDP session: {e}")
         _log(player, result)
         return result
 
     try:
-        last = _registry.pop_native_url()
+        if action in ("list_tabs", "switch_tab", "dom_snapshot"):
+            # Do not overwrite an existing tab cleanly when just listing/switching/inspecting DOM
+            last = ""
+        else:
+            last = _registry.pop_native_url()
         if last:
             try:
-                sess.run(sess.go_to(last))
+                cur_u = sess.run(sess.get_url())
+                if not cur_u or cur_u in ("about:blank", "chrome://newtab/") or last.split("?")[0] not in cur_u:
+                    sess.run(sess.go_to(last))
             except Exception as e:
                 print(f"[Browser] Could not resume last page ({last}): {e}")
 
-        if action == "click":
+        if action == "list_tabs":
+            result = sess.run(sess.list_tabs())
+        elif action == "switch_tab":
+            target = params.get("target") if params.get("target") is not None else params.get("text", "")
+            result = sess.run(sess.switch_tab(target))
+        elif action == "dom_snapshot":
+            result = sess.run(sess.dom_snapshot(int(params.get("amount", 60))))
+        elif action == "click":
             result = sess.run(sess.click(params.get("selector"), params.get("text")))
         elif action == "type":
             result = sess.run(sess.type_text(
@@ -1373,7 +1712,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
+                "description": "cdp_status | go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | dom_snapshot | list_tabs | switch_tab | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
             },
             "browser": {
                 "type": "STRING",
@@ -1382,6 +1721,10 @@ TOOL = {
             "url": {
                 "type": "STRING",
                 "description": "URL for go_to / new_tab action"
+            },
+            "target": {
+                "type": "STRING",
+                "description": "Tab index or title/URL match for switch_tab, or browser for switch"
             },
             "query": {
                 "type": "STRING",
