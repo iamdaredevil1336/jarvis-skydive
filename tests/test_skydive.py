@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+os.environ.setdefault("JARVIS_DISABLE_ACTION_SCREENSHOTS", "1")
 
 ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
@@ -2114,6 +2115,114 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertEqual(typed_calls, ["hello world as requested"])
         finally:
             ex.shutdown()
+
+    def test_stage_a_dpi_coords_verify_logs_and_safety(self):
+        from PIL import Image
+        import shutil
+        from actions import computer_control
+        from core import action_logger, confirm, platform_support
+        from core.skydive_background import _find_uia_info
+
+        # 1) Explicit DPI helper is idempotent and non-failing
+        aw = platform_support.ensure_dpi_awareness()
+        self.assertTrue(bool(aw))
+        self.assertGreater(platform_support.monitor_dpi_scale(0, 0), 0.0)
+
+        # 2) Resized screenshot ('image') coords scale cleanly back to physical 1920x1200 (125% DPI)
+        lx, ly, lw, lh = normalized_to_logical(
+            576, 360, 120, 40,
+            rect=(0, 0, 1920, 1200),
+            coord_space="image",
+            frame_size=(1152, 720),
+        )
+        self.assertEqual((lx, ly, lw, lh), (960, 600, 200, 67))
+
+        # 3) Background UIA scaling multiplies by scale (matching screenview), never divides
+        if sys.platform == "win32":
+            class FakeRect:
+                left, top, right, bottom = 100, 200, 220, 240
+            class FakeInfo:
+                name = "Save"
+                rectangle = FakeRect()
+                def children(self): return []
+            target_el = screenview.Element(
+                eid=1, role="button", name="Save", value="", left=80, top=160, width=96, height=32
+            )
+            fake_u32 = mock.MagicMock()
+            fake_u32.GetForegroundWindow.return_value = 12345
+            with mock.patch("core.screenview.scale_factor", return_value=0.8), \
+                 mock.patch("pywinauto.uia_element_info.UIAElementInfo", return_value=FakeInfo()), \
+                 mock.patch("ctypes.windll", mock.MagicMock(user32=fake_u32)):
+                matched = _find_uia_info(element=target_el, target_text="Save")
+                self.assertIsNotNone(matched)
+
+        # 4) Click verification detects unfocused miss on try 1, focuses HWND, and succeeds on retry
+        if sys.platform == "win32":
+            import numpy as np
+            pre_patch = np.zeros((32, 32), dtype=np.int16)
+            same_patch = np.zeros((32, 32), dtype=np.int16)
+            changed_patch = np.full((32, 32), 40, dtype=np.int16)
+            patches = [pre_patch, same_patch, pre_patch, changed_patch]
+            with mock.patch.object(screenact, "available", return_value=(True, "")), \
+                 mock.patch.object(screenact, "_move_windows", return_value=True), \
+                 mock.patch.object(screenact, "_click_windows", return_value=True), \
+                 mock.patch.object(screenact, "_lands_on_self", return_value=False), \
+                 mock.patch.object(screenact, "_win_cursor_pos", return_value=(300, 300)), \
+                 mock.patch.object(screenact, "_win_fg_state", side_effect=[(100, "A"), (100, "A"), (200, "B"), (200, "B")]), \
+                 mock.patch.object(screenact, "_win_root_hwnd_at", return_value=200), \
+                 mock.patch.object(screenact, "_win_focus_hwnd", return_value=True) as m_foc, \
+                 mock.patch.object(screenact, "_capture_patch_luma", side_effect=lambda *a, **k: patches.pop(0)):
+                act_res = screenact.click(screenact.Point(300, 300, origin="vision"), verify=True, max_retries=2)
+            self.assertTrue(act_res.ok)
+            self.assertTrue(act_res.verified)
+            self.assertEqual(act_res.attempts, 2)
+            m_foc.assert_called_once_with(200)
+
+        # 5) Action logger saves annotated screenshot marking click point & JSONL record
+        td = tempfile.mkdtemp(prefix="jarvis_actlog_test_")
+        orig_env = os.environ.get("JARVIS_DISABLE_ACTION_SCREENSHOTS")
+        try:
+            os.environ["JARVIS_DISABLE_ACTION_SCREENSHOTS"] = "0"
+            action_logger.set_log_dir(td)
+            synthetic = Image.new("RGB", (640, 480), (24, 34, 48))
+            rec = action_logger.log_action(
+                "click",
+                x=320, y=240,
+                rect=(280, 220, 80, 40),
+                origin="uia",
+                target="Play Button",
+                ok=True,
+                verified=True,
+                screenshot_image=synthetic,
+                monitor={"left": 0, "top": 0, "width": 640, "height": 480},
+                px_per_unit=1.0,
+            )
+            self.assertTrue(Path(rec["screenshot"]).exists())
+            self.assertTrue((Path(td) / "actions.jsonl").exists())
+        finally:
+            action_logger.set_log_dir(None)
+            if orig_env is None:
+                os.environ.pop("JARVIS_DISABLE_ACTION_SCREENSHOTS", None)
+            else:
+                os.environ["JARVIS_DISABLE_ACTION_SCREENSHOTS"] = orig_env
+            shutil.rmtree(td, ignore_errors=True)
+
+        # 6) Safety confirmation gate on computer_control blocks unconfirmed send / delete / pay
+        shown = []
+        confirm.bind(lambda t, d: shown.append((t, d)), lambda: None)
+        try:
+            with mock.patch.object(screenact, "click") as m_c:
+                r_del = computer_control.computer_control({"action": "click", "target_text": "Delete Account", "x": 100, "y": 100})
+                r_pay = computer_control.computer_control({"action": "click", "target_text": "Pay $50", "x": 100, "y": 100})
+                r_snd = computer_control.computer_control({"action": "click", "target_text": "Send Message", "x": 100, "y": 100})
+            self.assertIn("CONFIRMATION_PENDING", r_del)
+            self.assertIn("CONFIRMATION_PENDING", r_pay)
+            self.assertIn("CONFIRMATION_PENDING", r_snd)
+            self.assertEqual(len(shown), 3)
+            m_c.assert_not_called()
+            confirm.resolve(False)
+        finally:
+            confirm.bind(None, None)
 
 
 if __name__ == "__main__":

@@ -158,6 +158,11 @@ class Act:
     origin: str = ""          # where the coordinate came from
     point: tuple[int, int] = (0, 0)
     warnings: list[str] = field(default_factory=list)
+    actual_point: tuple[int, int] | None = None
+    verified: Optional[bool] = None
+    attempts: int = 1
+    verify_detail: str = ""
+    screenshot_path: str = ""
 
     def __bool__(self) -> bool:
         return self.ok
@@ -212,6 +217,12 @@ def _permitted() -> tuple[bool, str]:
 
 def available() -> tuple[bool, str]:
     """Is actuation possible here at all? ((True, "") when it is.)"""
+    if _OS == "windows":
+        try:
+            from core.platform_support import ensure_dpi_awareness
+            ensure_dpi_awareness()
+        except Exception:
+            pass
     if not _HAS_PYAUTOGUI:
         return False, "pyautogui is not installed. Run: pip install pyautogui"
     return _permitted()
@@ -389,14 +400,172 @@ def _move_to(point: Point, duration: Optional[float] = None) -> None:
 # ---------------------------------------------------------------------------
 # Pointer
 # ---------------------------------------------------------------------------
+def _win_root_hwnd_at(x: int, y: int) -> int:
+    """Return top-level root HWND under desktop point ``(x, y)`` (0 on failure)."""
+    if _OS != "windows":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        user32.WindowFromPoint.argtypes = [wintypes.POINT]
+        user32.WindowFromPoint.restype = wintypes.HWND
+        hwnd = user32.WindowFromPoint(wintypes.POINT(int(x), int(y)))
+        if not hwnd:
+            return 0
+        root = user32.GetAncestor(hwnd, 2)  # GA_ROOT
+        return int(root or hwnd or 0)
+    except Exception:
+        return 0
+
+
+def _win_fg_state() -> tuple[int, str]:
+    if _OS != "windows":
+        return 0, ""
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        fg = int(user32.GetForegroundWindow() or 0)
+        if not fg:
+            return 0, ""
+        ln = int(user32.GetWindowTextLengthW(fg) or 0)
+        if ln <= 0:
+            return fg, ""
+        buf = ctypes.create_unicode_buffer(ln + 1)
+        user32.GetWindowTextW(fg, buf, ln + 1)
+        return fg, buf.value or ""
+    except Exception:
+        return 0, ""
+
+
+def _win_focus_hwnd(hwnd: int) -> bool:
+    if _OS != "windows" or not hwnd:
+        return False
+    try:
+        import ctypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        if user32.IsIconic(hwnd):
+            user32.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if user32.SetForegroundWindow(hwnd):
+            time.sleep(0.06)
+            return True
+        fg = int(user32.GetForegroundWindow() or 0)
+        if fg:
+            cur_tid = ctypes.WinDLL("kernel32").GetCurrentThreadId()
+            fg_tid = user32.GetWindowThreadProcessId(fg, None)
+            tgt_tid = user32.GetWindowThreadProcessId(hwnd, None)
+            attached = []
+            try:
+                for t in {fg_tid, tgt_tid}:
+                    if t and t != cur_tid and user32.AttachThreadInput(cur_tid, t, True):
+                        attached.append(t)
+                user32.BringWindowToTop(hwnd)
+                ok = bool(user32.SetForegroundWindow(hwnd))
+            finally:
+                for t in attached:
+                    user32.AttachThreadInput(cur_tid, t, False)
+            if ok:
+                time.sleep(0.06)
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _capture_patch_luma(x: int, y: int, radius: int = 24):
+    """Grab a lightweight grayscale patch centered near ``(x, y)`` for click verification."""
+    try:
+        import mss
+        import numpy as np
+        from core.screenview import virtual_rect
+
+        vr = virtual_rect()
+        vl, vt, vw, vh = int(vr["left"]), int(vr["top"]), int(vr["width"]), int(vr["height"])
+        if vw <= 0 or vh <= 0:
+            return None
+        left = max(vl, int(x) - radius)
+        top = max(vt, int(y) - radius)
+        right = min(vl + vw, int(x) + radius)
+        bottom = min(vt + vh, int(y) + radius)
+        pw, ph = right - left, bottom - top
+        if pw < 8 or ph < 8:
+            return None
+        factory = getattr(mss, "MSS", None) or mss.mss
+        with factory() as sct:
+            shot = sct.grab({"left": left, "top": top, "width": pw, "height": ph})
+        arr = np.frombuffer(shot.bgra, dtype=np.uint8).reshape(shot.size[1], shot.size[0], 4)
+        return ((arr[:, :, 2].astype(np.int16) * 77 + arr[:, :, 1].astype(np.int16) * 150 + arr[:, :, 0].astype(np.int16) * 29) >> 8)
+    except Exception:
+        return None
+
+
+def _patch_diff_metrics(a, b) -> tuple[float, float]:
+    """Return ``(mean_abs_diff, changed_pixel_ratio)`` between two luma patches."""
+    if a is None or b is None:
+        return 0.0, 0.0
+    try:
+        import numpy as np
+        if getattr(a, "shape", None) != getattr(b, "shape", None):
+            return 0.0, 0.0
+        diff = np.abs(a - b)
+        mad = float(np.mean(diff))
+        ratio = float(np.mean(diff >= 8))
+        return mad, ratio
+    except Exception:
+        return 0.0, 0.0
+
+
+def _win_gui_focus_hwnd(fg_hwnd: int) -> int:
+    if _OS != "windows" or not fg_hwnd:
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class GUITHREADINFO(ctypes.Structure):
+            _fields_ = [
+                ("cbSize", wintypes.DWORD),
+                ("flags", wintypes.DWORD),
+                ("hwndActive", wintypes.HWND),
+                ("hwndFocus", wintypes.HWND),
+                ("hwndCapture", wintypes.HWND),
+                ("hwndMenuOwner", wintypes.HWND),
+                ("hwndMoveSize", wintypes.HWND),
+                ("hwndCaret", wintypes.HWND),
+                ("rcCaret", wintypes.RECT),
+            ]
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        tid = int(user32.GetWindowThreadProcessId(fg_hwnd, None) or 0)
+        if not tid:
+            return 0
+        gti = GUITHREADINFO()
+        gti.cbSize = ctypes.sizeof(GUITHREADINFO)
+        if user32.GetGUIThreadInfo(tid, ctypes.byref(gti)):
+            return int(gti.hwndFocus or gti.hwndMenuOwner or 0)
+    except Exception:
+        pass
+    return 0
+
+
 def click(target: Target, *, button: str = "left", clicks: int = 1,
-          expect_process: str = "", move_duration: Optional[float] = None) -> Act:
-    """Click a control.
+          expect_process: str = "", move_duration: Optional[float] = None,
+          verify: bool = True, max_retries: int = 2,
+          focus_on_retry: bool = True) -> Act:
+    """Click a control accurately and verify the click landed/registered.
 
     `expect_process` is the executable the caller believes owns this control.
     When given, and when the platform can answer, the process actually at that
-    point is compared and a mismatch is attached as a warning. It is how "a
-    notification slid over the button" stops being invisible.
+    point is compared and a mismatch is attached as a warning.
+
+    On Windows, captures pre-click foreground state + local pixel patch around
+    `(x, y)` and verifies after the click whether focus/title, window under
+    cursor (e.g. popup menu), cursor arrival, or target UI pixels changed. If
+    an inactive background window swallowed the first click without reacting,
+    focuses the target root HWND cleanly and retries (up to `max_retries`).
     """
     action = {1: "click", 2: "double_click", 3: "triple_click"}.get(clicks, "click")
     if button == "right":
@@ -412,38 +581,119 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
     assert point is not None
 
     warnings: list[str] = _aim_warnings(target)
-    try:
-        _move_to(point, duration=move_duration)
+    total_tries = max(1, 1 + int(max_retries if (verify and _OS == "windows") else 0))
+    actual_pt: tuple[int, int] | None = None
+    verified: Optional[bool] = None
+    verify_detail = ""
+    attempts = 0
 
-        if _lands_on_self(point.x, point.y):
-            return _fail(action, SELF_POINT, target=point.label,
-                         origin=point.origin, point=(point.x, point.y))
+    for attempt_idx in range(total_tries):
+        attempts = attempt_idx + 1
+        try:
+            _move_to(point, duration=move_duration if attempt_idx == 0 else 0.04)
 
-        if expect_process:
-            actual = _occluding_process(point)
-            if actual and _differs(actual, expect_process):
-                warnings.append(
-                    f"the window at that point belongs to {actual}, not "
-                    f"{expect_process}; something may be covering it")
+            if _lands_on_self(point.x, point.y):
+                return _fail(action, SELF_POINT, target=point.label,
+                             origin=point.origin, point=(point.x, point.y))
 
-        if _OS == "windows" and _click_windows(button=button, clicks=max(1, clicks), x=point.x, y=point.y):
-            time.sleep(AFTER_CLICK_S)
-        else:
-            pyautogui.click(button=button, clicks=max(1, clicks),
-                            interval=0.06 if clicks > 1 else 0.0)
-            time.sleep(AFTER_CLICK_S)
-    except Exception as e:
-        if type(e).__name__ == "FailSafeException":
-            return _fail(action, "aborted by the mouse-corner failsafe",
+            if expect_process:
+                actual = _occluding_process(point)
+                if actual and _differs(actual, expect_process):
+                    warnings.append(
+                        f"the window at that point belongs to {actual}, not "
+                        f"{expect_process}; something may be covering it")
+
+            pre_fg, pre_title = _win_fg_state() if (verify and _OS == "windows") else (0, "")
+            pre_gui_focus = _win_gui_focus_hwnd(pre_fg) if (verify and _OS == "windows") else 0
+            pre_pt_hwnd = _win_root_hwnd_at(point.x, point.y) if (verify and _OS == "windows") else 0
+            pre_raw_hwnd = 0
+            if verify and _OS == "windows":
+                try:
+                    import ctypes
+                    from ctypes import wintypes
+                    u32 = ctypes.WinDLL("user32", use_last_error=False)
+                    u32.WindowFromPoint.argtypes = [wintypes.POINT]
+                    u32.WindowFromPoint.restype = wintypes.HWND
+                    pre_raw_hwnd = int(u32.WindowFromPoint(wintypes.POINT(int(point.x), int(point.y))) or 0)
+                except Exception:
+                    pre_raw_hwnd = 0
+            pre_patch = _capture_patch_luma(point.x, point.y) if (verify and _OS == "windows") else None
+
+            used_win32 = False
+            if _OS == "windows" and _click_windows(button=button, clicks=max(1, clicks), x=point.x, y=point.y):
+                used_win32 = True
+                time.sleep(AFTER_CLICK_S)
+            elif _OS != "windows":
+                pyautogui.click(button=button, clicks=max(1, clicks),
+                                interval=0.06 if clicks > 1 else 0.0)
+                time.sleep(AFTER_CLICK_S)
+            else:
+                return _fail(action, "Win32 SendInput click was rejected by the OS",
+                             target=point.label, origin=point.origin,
+                             point=(point.x, point.y), attempts=attempts)
+
+            if _OS == "windows":
+                actual_pt = _win_cursor_pos()
+                if verify:
+                    # Wait briefly for app UI / context menu / focus transition.
+                    settle = 0.11 if (button == "right" or clicks >= 2) else 0.06
+                    time.sleep(settle)
+                    post_fg, post_title = _win_fg_state()
+                    post_gui_focus = _win_gui_focus_hwnd(post_fg)
+                    post_patch = _capture_patch_luma(point.x, point.y)
+                    mad, changed_ratio = _patch_diff_metrics(pre_patch, post_patch)
+                    post_raw_hwnd = 0
+                    try:
+                        import ctypes
+                        from ctypes import wintypes
+                        u32 = ctypes.WinDLL("user32", use_last_error=False)
+                        u32.WindowFromPoint.argtypes = [wintypes.POINT]
+                        u32.WindowFromPoint.restype = wintypes.HWND
+                        post_raw_hwnd = int(u32.WindowFromPoint(wintypes.POINT(int(point.x), int(point.y))) or 0)
+                    except Exception:
+                        post_raw_hwnd = 0
+                    cursor_err = ((actual_pt[0] - point.x) ** 2 + (actual_pt[1] - point.y) ** 2) ** 0.5
+                    signals: list[str] = []
+                    if post_fg != pre_fg and post_fg != 0:
+                        signals.append("focus_changed")
+                    if post_gui_focus != pre_gui_focus and post_gui_focus != 0:
+                        signals.append("control_focus_changed")
+                    if post_title != pre_title:
+                        signals.append("title_changed")
+                    if post_raw_hwnd != pre_raw_hwnd and post_raw_hwnd != 0:
+                        signals.append("popup_or_hwnd_changed")
+                    if mad >= 0.25 or changed_ratio >= 0.015:
+                        signals.append(f"pixels_changed({mad:.2f},{changed_ratio * 100:.1f}%)")
+                    if signals:
+                        verified = True
+                        verify_detail = ", ".join(signals)
+                        break
+                    # Check whether click landed accurately on target window & nothing moved it away.
+                    on_target_pos = cursor_err <= 4.0
+                    if attempt_idx + 1 < total_tries and focus_on_retry:
+                        # Retry if cursor drifted off target or an inactive root window swallowed focus.
+                        if not on_target_pos or (pre_pt_hwnd and pre_fg != pre_pt_hwnd):
+                            if pre_pt_hwnd and pre_fg != pre_pt_hwnd:
+                                _win_focus_hwnd(pre_pt_hwnd)
+                            verify_detail = f"retry_after_no_signal(cursor_err={cursor_err:.1f},fg={pre_fg},pt={pre_pt_hwnd})"
+                            continue
+                    verified = False if pre_patch is not None else None
+                    verify_detail = f"cursor_at={actual_pt}(err={cursor_err:.1f}px),no_ui_delta"
+                    break
+            break
+        except Exception as e:
+            if type(e).__name__ == "FailSafeException":
+                return _fail(action, "aborted by the mouse-corner failsafe",
+                             target=point.label, origin=point.origin,
+                             point=(point.x, point.y), attempts=attempts)
+            return _fail(action, f"the click could not be delivered: {e}",
                          target=point.label, origin=point.origin,
-                         point=(point.x, point.y))
-        return _fail(action, f"the click could not be delivered: {e}",
-                     target=point.label, origin=point.origin,
-                     point=(point.x, point.y))
+                         point=(point.x, point.y), attempts=attempts)
 
     return Act(ok=True, action=action, target=point.label, origin=point.origin,
-               point=(point.x, point.y), warnings=warnings,
-               detail=f"at {point.x},{point.y}")
+               point=(point.x, point.y), actual_point=actual_pt or (point.x, point.y),
+               verified=verified, attempts=attempts, verify_detail=verify_detail,
+               warnings=warnings, detail=f"at {point.x},{point.y}")
 
 
 def double_click(target: Target, **kw) -> Act:
@@ -474,8 +724,12 @@ def hover(target: Target, *, duration: Optional[float] = None) -> Act:
     except Exception as e:
         return _fail("hover", f"the cursor could not be moved: {e}",
                      target=point.label, origin=point.origin)
+    actual_pt = _win_cursor_pos() if _OS == "windows" else (point.x, point.y)
+    dist = (((actual_pt[0] - point.x) ** 2 + (actual_pt[1] - point.y) ** 2) ** 0.5) if actual_pt else 0.0
     return Act(ok=True, action="hover", target=point.label, origin=point.origin,
-               point=(point.x, point.y))
+               point=(point.x, point.y), actual_point=actual_pt,
+               verified=(dist <= 4.0) if actual_pt else None,
+               detail=f"at {point.x},{point.y}")
 
 
 def drag(start: Target, end: Target, *, duration: float = 0.45,
@@ -577,7 +831,7 @@ def scroll(direction: str = "down", amount: int = 3, *,
         if _lands_on_self(point.x, point.y):
             return _fail("scroll", SELF_POINT, target=label, origin=origin)
 
-    clicks = max(1, min(20, int(amount or 3)))
+    clicks = max(1, min(50, int(amount or 3)))
     try:
         _wheel(str(direction or "down"), clicks)
         time.sleep(AFTER_KEY_S)
@@ -645,7 +899,13 @@ def press(keys: str, *, presses: int = 1) -> Act:
     if not ok:
         return _fail("press", why)
 
-    parts = [normalise_key(k) for k in re.split(r"[+\s]+", str(keys or "")) if k.strip()]
+    raw_k = str(keys or "").strip()
+    if raw_k == "+":
+        parts = ["plus"]
+    else:
+        parts = [normalise_key(k) for k in re.split(r"[+\s]+", raw_k) if k.strip()]
+        if raw_k.endswith("+") and parts:
+            parts.append("plus")
     if not parts:
         return _fail("press", "no key was given")
     if _self_has_keyboard():
@@ -849,6 +1109,11 @@ def _win_send_inputs(records: list[Any], *, batch: int = 64, pause_s: float = 0.
 
 def _win_virtual_coords(x: int, y: int) -> tuple[int, int] | None:
     """Convert logical screen `(x, y)` to 0..65535 virtual-desktop SendInput coordinates."""
+    try:
+        from core.platform_support import ensure_dpi_awareness
+        ensure_dpi_awareness()
+    except Exception:
+        pass
     import ctypes
     user32 = ctypes.WinDLL("user32", use_last_error=False)
     vx = int(user32.GetSystemMetrics(76))   # SM_XVIRTUALSCREEN
@@ -877,6 +1142,11 @@ def _win_make_mouse_input(dx: int = 0, dy: int = 0, mouse_data: int = 0, flags: 
 
 
 def _win_cursor_pos() -> tuple[int, int]:
+    try:
+        from core.platform_support import ensure_dpi_awareness
+        ensure_dpi_awareness()
+    except Exception:
+        pass
     import ctypes
     from ctypes import wintypes
 
@@ -889,7 +1159,7 @@ def _win_cursor_pos() -> tuple[int, int]:
 
 
 def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
-    """Move mouse smoothly via tagged Win32 SendInput. Returns False if fallback needed."""
+    """Move mouse smoothly via tagged Win32 SendInput with arrival correction."""
     try:
         dest = _win_virtual_coords(x, y)
         if dest is None:
@@ -901,26 +1171,40 @@ def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
         dist = (dx_px * dx_px + dy_px * dy_px) ** 0.5
         dur = max(0.0, float(duration))
         if dur <= 0.015 or dist < 4.0:
-            return _win_send_inputs([_win_make_mouse_input(dest[0], dest[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is None
-
-        steps = max(6, min(16, int(round(dur / 0.010)))) if dist >= 8.0 else 1
-        step_sleep = (dur / steps) if steps > 1 else 0.0
-        for idx in range(1, steps + 1):
-            if idx == steps:
-                px, py = int(x), int(y)
-            else:
-                t = idx / steps
-                # Ease-out quadratic for natural fast finish on the target
-                ease = 1.0 - (1.0 - t) * (1.0 - t)
-                px = int(round(sx + dx_px * ease))
-                py = int(round(sy + dy_px * ease))
-            vc = _win_virtual_coords(px, py)
-            if vc is None:
+            ok_send = _win_send_inputs([_win_make_mouse_input(dest[0], dest[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is None
+            if not ok_send:
                 return False
-            if _win_send_inputs([_win_make_mouse_input(vc[0], vc[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is not None:
-                return False
-            if idx < steps and step_sleep > 0.002:
-                time.sleep(step_sleep)
+        else:
+            steps = max(6, min(16, int(round(dur / 0.010)))) if dist >= 8.0 else 1
+            step_sleep = (dur / steps) if steps > 1 else 0.0
+            for idx in range(1, steps + 1):
+                if idx == steps:
+                    px, py = int(x), int(y)
+                else:
+                    t = idx / steps
+                    # Ease-out quadratic for natural fast finish on the target
+                    ease = 1.0 - (1.0 - t) * (1.0 - t)
+                    px = int(round(sx + dx_px * ease))
+                    py = int(round(sy + dy_px * ease))
+                vc = _win_virtual_coords(px, py)
+                if vc is None:
+                    return False
+                if _win_send_inputs([_win_make_mouse_input(vc[0], vc[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0) is not None:
+                    return False
+                if idx < steps and step_sleep > 0.002:
+                    time.sleep(step_sleep)
+        # Verify final arrival coordinate; correct minor SendInput rounding drift.
+        cur_x, cur_y = _win_cursor_pos()
+        if ((cur_x - int(x)) ** 2 + (cur_y - int(y)) ** 2) ** 0.5 > 3.0:
+            _win_send_inputs([_win_make_mouse_input(dest[0], dest[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0)
+            time.sleep(0.005)
+            cur_x, cur_y = _win_cursor_pos()
+            if ((cur_x - int(x)) ** 2 + (cur_y - int(y)) ** 2) ** 0.5 > 4.0:
+                try:
+                    import ctypes
+                    ctypes.WinDLL("user32", use_last_error=False).SetCursorPos(int(x), int(y))
+                except Exception:
+                    pass
         return True
     except Exception:
         return False

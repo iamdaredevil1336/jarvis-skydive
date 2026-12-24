@@ -58,10 +58,12 @@ def _find_uia_info(element: Any = None, target_text: str = "", app_name: str = "
     try:
         import ctypes
         from pywinauto.uia_element_info import UIAElementInfo
+        from core.platform_support import ensure_dpi_awareness
         from core.screenview import fold, scale_factor
     except Exception:
         return None
 
+    ensure_dpi_awareness()
     scale = scale_factor()
     user32 = ctypes.windll.user32
     fg_hwnd = int(user32.GetForegroundWindow() or 0)
@@ -88,10 +90,10 @@ def _find_uia_info(element: Any = None, target_text: str = "", app_name: str = "
             if want_rect is not None:
                 rc = node.rectangle
                 n_rect = (
-                    int(round(rc.left / scale)),
-                    int(round(rc.top / scale)),
-                    int(round((rc.right - rc.left) / scale)),
-                    int(round((rc.bottom - rc.top) / scale)),
+                    int(round(rc.left * scale)),
+                    int(round(rc.top * scale)),
+                    int(round((rc.right - rc.left) * scale)),
+                    int(round((rc.bottom - rc.top) * scale)),
                 )
                 iou = _rect_iou(want_rect, n_rect)
                 if iou >= 0.75:

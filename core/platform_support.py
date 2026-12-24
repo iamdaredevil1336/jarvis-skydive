@@ -43,7 +43,94 @@ from __future__ import annotations
 import os
 import platform
 import shutil
+import threading
 from dataclasses import dataclass, field
+
+
+_DPI_LOCK = threading.Lock()
+_DPI_MODE: str = ""
+
+
+def ensure_dpi_awareness() -> str:
+    """Lock Windows process DPI awareness to Per-Monitor V2 when available.
+
+    Idempotent and cross-platform safe (returns ``'native'`` off Windows).
+    Prevents ``GetSystemMetrics`` / ``GetCursorPos`` / ``GetWindowRect`` /
+    ``UIA`` from reporting DPI-virtualized (e.g. 125%-scaled 1536x960) values
+    while ``mss`` reports physical coordinates (1920x1200).
+    """
+    global _DPI_MODE
+    if platform.system() != "Windows":
+        return "native"
+    with _DPI_LOCK:
+        if _DPI_MODE:
+            return _DPI_MODE
+        mode = ""
+        try:
+            import ctypes
+
+            user32 = ctypes.WinDLL("user32", use_last_error=False)
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 == (DPI_AWARENESS_CONTEXT)-4
+            try:
+                user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+                user32.SetProcessDpiAwarenessContext.restype = ctypes.c_bool
+                if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+                    mode = "per_monitor_v2"
+            except Exception:
+                pass
+
+            if not mode:
+                try:
+                    shcore = ctypes.WinDLL("shcore", use_last_error=False)
+                    # PROCESS_PER_MONITOR_DPI_AWARE == 2; S_OK == 0, E_ACCESSDENIED == -2147024891
+                    hr = int(shcore.SetProcessDpiAwareness(2))
+                    if hr == 0:
+                        mode = "per_monitor_v1"
+                except Exception:
+                    pass
+
+            if not mode:
+                try:
+                    if hasattr(user32, "GetThreadDpiAwarenessContext") and hasattr(user32, "GetAwarenessFromDpiAwarenessContext"):
+                        ctx = user32.GetThreadDpiAwarenessContext()
+                        aw = int(user32.GetAwarenessFromDpiAwarenessContext(ctx))
+                        mode = {2: "per_monitor", 1: "system", 0: "unaware"}.get(aw, "")
+                except Exception:
+                    pass
+
+            if not mode or mode == "unaware":
+                try:
+                    if user32.SetProcessDPIAware():
+                        mode = "system"
+                except Exception:
+                    pass
+        except Exception:
+            mode = "unknown"
+        _DPI_MODE = mode or "unknown"
+        return _DPI_MODE
+
+
+def monitor_dpi_scale(x: int = 0, y: int = 0) -> float:
+    """Return Windows monitor scale factor (e.g. 1.25 at 125% scaling) for ``(x, y)``."""
+    if platform.system() != "Windows":
+        return 1.0
+    ensure_dpi_awareness()
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        shcore = ctypes.WinDLL("shcore", use_last_error=False)
+        MONITOR_DEFAULTTONEAREST = 2
+        hmon = user32.MonitorFromPoint(wintypes.POINT(int(x), int(y)), MONITOR_DEFAULTTONEAREST)
+        if hmon:
+            dx = ctypes.c_uint(96)
+            dy = ctypes.c_uint(96)
+            if int(shcore.GetDpiForMonitor(hmon, 0, ctypes.byref(dx), ctypes.byref(dy))) == 0 and dx.value > 0:
+                return float(dx.value) / 96.0
+    except Exception:
+        pass
+    return 1.0
 
 
 @dataclass

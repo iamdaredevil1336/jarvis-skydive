@@ -53,6 +53,11 @@ def get_cursor_pos() -> tuple[int, int] | None:
     if sys.platform != "win32":
         return None
     try:
+        from core.platform_support import ensure_dpi_awareness
+        ensure_dpi_awareness()
+    except Exception:
+        pass
+    try:
         pt = _POINT()
         if ctypes.windll.user32.GetCursorPos(ctypes.byref(pt)):
             return int(pt.x), int(pt.y)
@@ -91,7 +96,9 @@ def _win32_primary_physical_rect() -> dict | None:
         return None
     try:
         from ctypes import wintypes
+        from core.platform_support import ensure_dpi_awareness
 
+        ensure_dpi_awareness()
         user32 = ctypes.WinDLL("user32", use_last_error=True)
 
         class _MINFO(ctypes.Structure):
@@ -194,6 +201,29 @@ def primary_logical_rect() -> tuple[int, int, int, int]:
     return 0, 0, 1920, 1080
 
 
+def active_monitor_logical_rect(x: int | None = None, y: int | None = None) -> tuple[int, int, int, int]:
+    """Return the logical rect of the monitor containing ``(x, y)`` or foreground window."""
+    mons = monitors_logical()
+    if x is not None and y is not None:
+        ix, iy = int(x), int(y)
+        for ml, mt, mw, mh in mons:
+            if ml <= ix < ml + mw and mt <= iy < mt + mh:
+                return (ml, mt, mw, mh)
+    try:
+        from core.screenview import _foreground, _foreground_rect, scale_factor
+
+        _app, _title, pid, handle = _foreground()
+        fl, ft, fw, fh = _foreground_rect(handle, pid, scale_factor())
+        if fw > 0 and fh > 0:
+            cx, cy = fl + fw // 2, ft + fh // 2
+            for ml, mt, mw, mh in mons:
+                if ml <= cx < ml + mw and mt <= cy < mt + mh:
+                    return (ml, mt, mw, mh)
+    except Exception:
+        pass
+    return primary_logical_rect()
+
+
 def normalized_to_logical(
     x: float,
     y: float,
@@ -202,11 +232,35 @@ def normalized_to_logical(
     *,
     rect: tuple[int, int, int, int] | None = None,
     coord_space: str = "normalized",
+    monitor_index: int | None = None,
+    frame_size: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int]:
-    """Convert [0..1000] normalized screen coords (or logical px) to desktop logical px."""
-    left, top, width, height = rect or primary_logical_rect()
-    if coord_space == "logical":
+    """Convert `[0..1000]` normalized, resized-screenshot `image`, or `logical` coords to desktop logical px."""
+    target_rect = rect
+    if target_rect is None:
+        if monitor_index == 0:
+            target_rect = virtual_logical_rect()
+        elif monitor_index is not None and monitor_index >= 1:
+            mons = monitors_logical()
+            idx = int(monitor_index) - 1
+            target_rect = mons[idx] if 0 <= idx < len(mons) else primary_logical_rect()
+        else:
+            target_rect = primary_logical_rect()
+    left, top, width, height = target_rect
+    cs = str(coord_space or "normalized").strip().lower()
+    if cs == "logical":
         return int(round(x)), int(round(y)), max(0, int(round(w))), max(0, int(round(h)))
+    if cs == "image" or (frame_size is not None and cs != "normalized"):
+        fw = float((frame_size or (width, height))[0] or width or 1)
+        fh = float((frame_size or (width, height))[1] or height or 1)
+        sx = float(width) / max(1.0, fw)
+        sy = float(height) / max(1.0, fh)
+        return (
+            int(round(left + float(x) * sx)),
+            int(round(top + float(y) * sy)),
+            max(0, int(round(float(w) * sx))),
+            max(0, int(round(float(h) * sy))),
+        )
     nx = max(0.0, min(1000.0, float(x))) / 1000.0
     ny = max(0.0, min(1000.0, float(y))) / 1000.0
     nw = max(0.0, min(1000.0, float(w))) / 1000.0

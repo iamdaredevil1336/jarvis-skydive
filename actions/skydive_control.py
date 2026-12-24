@@ -280,8 +280,9 @@ def _execute_act(
             if pt is not None:
                 ctrl.emit_ai_cursor(pt.x, pt.y, label=label, color="green", duration_ms=int(prof["cursor_fly_ms"]))
             else:
-                cx_cur, cy_cur = get_cursor_pos()
-                ctrl.emit_ai_cursor(cx_cur, cy_cur, label=label, color="green", duration_ms=int(prof["cursor_fly_ms"]))
+                cur_p = get_cursor_pos()
+                if cur_p is not None:
+                    ctrl.emit_ai_cursor(cur_p[0], cur_p[1], label=label, color="green", duration_ms=int(prof["cursor_fly_ms"]))
 
         ctrl.begin_ai_action(settle_s=0.7)
         end_cursor: tuple[int, int] | None = None
@@ -343,6 +344,28 @@ def _execute_act(
                 return outcome.failed("skydive_control", f"Unknown skydive action: {action}")
         finally:
             ctrl.end_ai_action(cursor_pos=end_cursor if end_cursor is not None else get_cursor_pos())
+
+        try:
+            from core import action_logger
+            log_pt = getattr(res, "actual_point", None) or end_cursor or (
+                (int(pt.x), int(pt.y)) if pt is not None else None
+            )
+            action_logger.log_action(
+                action,
+                x=log_pt[0] if log_pt else None,
+                y=log_pt[1] if log_pt else None,
+                rect=box if box is not None else (getattr(el, "rect", None) if el is not None else None),
+                origin=getattr(res, "origin", "") or (pt.origin if pt is not None else ""),
+                target=label,
+                ok=bool(getattr(res, "ok", False)),
+                verified=getattr(res, "verified", None),
+                attempts=int(getattr(res, "attempts", 1) or 1),
+                detail=getattr(res, "verify_detail", "") or getattr(res, "detail", ""),
+                error=getattr(res, "error", ""),
+                capture_screenshot=(action in ("move", "click", "double_click", "right_click", "drag")),
+            )
+        except Exception:
+            pass
 
         if not getattr(res, "ok", False):
             return outcome.failed(

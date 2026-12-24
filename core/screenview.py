@@ -120,6 +120,12 @@ _HAS_OCR = _HAS_RAPIDOCR or _HAS_PADDLEOCR
 def _mss():
     """A screen grabber. mss 10 renamed its class to MSS and deprecated the
     lowercase factory; both are accepted so an older install keeps working."""
+    if _OS == "windows":
+        try:
+            from core.platform_support import ensure_dpi_awareness
+            ensure_dpi_awareness()
+        except Exception:
+            pass
     import mss
     factory = getattr(mss, "MSS", None) or mss.mss
     return factory()
@@ -691,6 +697,12 @@ class View:
 # ---------------------------------------------------------------------------
 def _physical_to_logical() -> float:
     """Multiply a physical pixel coordinate by this to get a clickable one."""
+    if _OS == "windows":
+        try:
+            from core.platform_support import ensure_dpi_awareness
+            ensure_dpi_awareness()
+        except Exception:
+            pass
     if not (_HAS_PYAUTOGUI and _HAS_MSS):
         return 1.0
     try:
@@ -853,6 +865,11 @@ def _foreground_windows() -> tuple[str, str, int, Any]:
     import ctypes
     from ctypes import wintypes
 
+    try:
+        from core.platform_support import ensure_dpi_awareness
+        ensure_dpi_awareness()
+    except Exception:
+        pass
     user32 = ctypes.windll.user32
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
@@ -920,14 +937,67 @@ def _foreground_linux() -> tuple[str, str, int, Any]:
 # gone. We walk UIAElementInfo ourselves, which is the layer underneath, and
 # check the clock at every node.
 # ---------------------------------------------------------------------------
+def _popup_hwnds_for(hwnd: int) -> list[int]:
+    """Return visible popup / context menu / owned HWNDs above ``hwnd``."""
+    if not hwnd:
+        return []
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        GW_OWNER = 4
+        GWL_STYLE = -16
+        WS_POPUP = 0x80000000
+        fg_pid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(fg_pid))
+        target_pid = int(fg_pid.value)
+
+        found: list[int] = []
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _visit(w, _lp):
+            iw = int(w)
+            if iw == int(hwnd) or not user32.IsWindowVisible(w) or user32.IsIconic(w):
+                return True
+            cls_buf = ctypes.create_unicode_buffer(128)
+            user32.GetClassNameW(w, cls_buf, 128)
+            cls_low = cls_buf.value.strip().lower()
+            if cls_low == "#32768":
+                found.append(iw)
+                return True
+            owner = int(user32.GetWindow(w, GW_OWNER) or 0)
+            wpid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(w, ctypes.byref(wpid))
+            style = int(user32.GetWindowLongW(w, GWL_STYLE) or 0)
+            is_popup_style = bool(style & WS_POPUP) or ("popup" in cls_low) or ("menu" in cls_low)
+            if owner == int(hwnd) or (int(wpid.value) == target_pid and is_popup_style):
+                rc = wintypes.RECT()
+                if user32.GetWindowRect(w, ctypes.byref(rc)):
+                    if (rc.right - rc.left) >= 12 and (rc.bottom - rc.top) >= 12:
+                        found.append(iw)
+            return True
+
+        user32.EnumWindows(WNDENUMPROC(_visit), 0)
+        return found
+    except Exception:
+        return []
+
+
 def _scan_windows(hwnd: Any, scale: float, deadline: float) -> list[Element]:
     from pywinauto.uia_element_info import UIAElementInfo
 
     root = UIAElementInfo(hwnd)
     out: list[Element] = []
-    # Breadth first, so that when the budget runs out what we have is the
-    # shallow, big, obvious controls rather than one deep branch of a sidebar.
-    frontier: list[tuple[Any, int]] = [(root, 0)]
+    # Scan visible popups / context menus belonging to the active window first,
+    # then walk the main foreground window breadth-first.
+    frontier: list[tuple[Any, int]] = []
+    for ph in _popup_hwnds_for(int(hwnd)):
+        try:
+            frontier.append((UIAElementInfo(ph), 0))
+        except Exception:
+            continue
+    frontier.append((root, 0))
 
     visited = 0
     while frontier and len(out) < MAX_ELEMENTS:
@@ -1673,32 +1743,42 @@ def capture(monitor: Optional[dict] = None) -> tuple[Any, dict, float]:
     return image, monitor, (px if px > 0 else 1.0)
 
 
+_EXTRA_OWN_PIDS: set[int] = set()
+
+
+def register_own_pid(pid: int) -> None:
+    """Register an auxiliary internal assistant UI process PID as own window."""
+    if pid and int(pid) > 0:
+        _EXTRA_OWN_PIDS.add(int(pid))
+
+
 def _is_own_window(pid: int) -> bool:
-    """Does this process belong to the assistant?
+    """Does this window process belong to JARVIS itself?
 
-    The pid comparison answers it for every ordinary run, packaged or from
-    source, because the interface and this code live in one process. The
-    executable comparison behind it catches the case where they do not — a
-    future split, a helper that owns a window — and it is free, because
-    appidentity caches its answer for the life of the process.
+    Previously this checked ``exe in self_exes()``, which includes ancestor shells
+    (``explorer.exe``, ``powershell.exe``, ``Code.exe``) and ``python.exe``. That
+    wrongly treated File Explorer, terminals, IDEs, and other Python apps as
+    "JARVIS's own window", causing ``SELF_POINT`` / ``SELF_FOCUS`` refusals and
+    blank ``source="self"`` views.
 
-    Cheap on purpose: this runs before every single look.
+    Checking exact PID (plus frozen-binary executable match only when packaged as
+    a standalone app) protects JARVIS's own HUD/overlays without blocking real
+    desktop apps.
     """
     if not pid:
         return False
-    if pid == os.getpid():
+    ipid = int(pid)
+    if ipid == os.getpid() or ipid in _EXTRA_OWN_PIDS:
         return True
     try:
-        import psutil
-        # self_exes(), not own_exes(): the second one includes whatever this
-        # process has launched, so after opening Chrome it would answer that
-        # every Chrome window on the machine is the assistant's own and refuse
-        # to read any of them. Which is exactly what it did.
-        from core.appidentity import self_exes
-        exe = psutil.Process(int(pid)).exe()
-        return bool(exe) and os.path.normcase(exe) in self_exes()
+        import sys as _sys
+        if getattr(_sys, "frozen", False) and _sys.executable:
+            import psutil
+            exe = psutil.Process(ipid).exe()
+            return bool(exe) and os.path.normcase(exe) == os.path.normcase(_sys.executable)
     except Exception:
-        return False
+        pass
+    return False
 
 
 def is_own_pid(pid: int) -> bool:
@@ -1809,6 +1889,11 @@ def window_pid_at(x: int, y: int) -> int:
         if _OS == "windows":
             import ctypes
             from ctypes import wintypes
+            try:
+                from core.platform_support import ensure_dpi_awareness
+                ensure_dpi_awareness()
+            except Exception:
+                pass
             # A private handle on user32, so the prototypes set here never
             # leak into anybody else's calls through the shared windll object.
             user32 = ctypes.WinDLL("user32")
@@ -1852,6 +1937,11 @@ def own_window_rects() -> list[tuple[int, int, int, int]]:
         if _OS == "windows":
             import ctypes
             from ctypes import wintypes
+            try:
+                from core.platform_support import ensure_dpi_awareness
+                ensure_dpi_awareness()
+            except Exception:
+                pass
             user32 = ctypes.WinDLL("user32")
             scale = _physical_to_logical()
             found: list[tuple[int, int, int, int]] = []

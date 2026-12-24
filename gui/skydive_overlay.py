@@ -176,12 +176,13 @@ class SkydiveAnnotationOverlay(QWidget):
         if btn is None:
             btn = _AnnotationCloseBtn(aid, _palette_for_color(it["color"]), self.remove_annotation)
             self._close_btns[aid] = btn
-        # Position near the top-right corner of box / beside ring or arrow start
-        lx = int(it["x"])
-        ly = int(it["y"])
-        w = max(0, int(it["w"]))
-        btn_x = lx + w + 4 if w > 0 else lx + 28
-        btn_y = max(4, ly - 22)
+        # Map desktop logical coordinates into Qt DIP widget space so buttons
+        # align accurately on DPI-scaled and negative secondary-monitor setups.
+        fx, fy, fw, _fh = self._to_widget_rect(it["x"], it["y"], it["w"], it["h"])
+        origin_x, origin_y = int(self.x()), int(self.y())
+        btn_x = origin_x + int(round(fx + fw + 4)) if fw > 0 else origin_x + int(round(fx + 28))
+        btn_y = origin_y + int(round(fy - 22))
+        btn_y = max(4, btn_y)
         btn.move(btn_x, btn_y)
         if not btn.isVisible():
             btn.show()
@@ -275,7 +276,26 @@ class SkydiveAnnotationOverlay(QWidget):
         return cx, cy
 
     def _to_widget_rect(self, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
-        """Map desktop logical coords (including negative multi-monitor origins) into widget Qt space."""
+        """Map desktop logical coords (including negative multi-monitor origins) into widget Qt DIP space."""
+        app = QApplication.instance()
+        if app is not None and sys.platform == "win32":
+            try:
+                from core.skydive import monitors_logical
+                screens = app.screens()
+                mons = monitors_logical()
+                if len(screens) > 1 and len(screens) == len(mons):
+                    cx = float(x) + float(w) * 0.5
+                    cy = float(y) + float(h) * 0.5
+                    for scr, (ml, mt, mw, mh) in zip(screens, mons):
+                        if mw > 0 and mh > 0 and ml <= cx < ml + mw and mt <= cy < mt + mh:
+                            sg = scr.geometry()
+                            sx_m = float(max(1, sg.width())) / float(mw)
+                            sy_m = float(max(1, sg.height())) / float(mh)
+                            wx = (sg.x() - self.x()) + (float(x) - ml) * sx_m
+                            wy = (sg.y() - self.y()) + (float(y) - mt) * sy_m
+                            return wx, wy, float(w) * sx_m, float(h) * sy_m
+            except Exception:
+                pass
         dl, dt, dw, dh = self._desktop_rect
         dw = max(1, int(dw))
         dh = max(1, int(dh))

@@ -265,15 +265,31 @@ def _ensure_keyboard_target(params: dict | None = None) -> tuple[Any, str | None
     return None, None
 
 
-def _type(text: str, interval: float = 0.03, *, target=None, clear_first: bool = False) -> str:
+def _type(text: str, interval: float = 0.03, *, target=None, clear_first: bool = False, sensitive: bool = False) -> str:
     txt = str(text if text is not None else "")
     if not txt:
         return outcome.failed("computer_control", "type requires non-empty text")
     _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
         if screenact.available()[0]:
             res = screenact.type_text(txt, target=target, clear_first=clear_first)
+            pt = res.point if getattr(res, "point", (0, 0)) != (0, 0) else (
+                (target.x, target.y) if target is not None and hasattr(target, "x") else None
+            )
+            action_logger.log_action(
+                "type",
+                x=pt[0] if pt else None,
+                y=pt[1] if pt else None,
+                origin=getattr(res, "origin", "") or (getattr(target, "origin", "") if target is not None else "keyboard"),
+                target=txt[:48],
+                ok=bool(res.ok),
+                verified=res.ok,
+                detail=getattr(res, "detail", ""),
+                error=getattr(res, "error", ""),
+                sensitive=sensitive,
+                capture_screenshot=False,
+            )
             if res.ok:
                 return f"Typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
             return outcome.failed("computer_control", res.error or "typing failed")
@@ -287,7 +303,7 @@ def _type(text: str, interval: float = 0.03, *, target=None, clear_first: bool =
     return f"Typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
 
 
-def _smart_type(text: str, clear_first: bool = True, *, target=None) -> str:
+def _smart_type(text: str, clear_first: bool = True, *, target=None, sensitive: bool = False) -> str:
     txt = str(text if text is not None else "")
     if not txt:
         return outcome.failed("computer_control", "smart_type requires non-empty text")
@@ -299,9 +315,25 @@ def _smart_type(text: str, clear_first: bool = True, *, target=None) -> str:
 
     _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
         if screenact.available()[0]:
             res = screenact.type_text(txt, target=target, clear_first=(clear_first and target is not None))
+            pt = res.point if getattr(res, "point", (0, 0)) != (0, 0) else (
+                (target.x, target.y) if target is not None and hasattr(target, "x") else None
+            )
+            action_logger.log_action(
+                "smart_type",
+                x=pt[0] if pt else None,
+                y=pt[1] if pt else None,
+                origin=getattr(res, "origin", "") or (getattr(target, "origin", "") if target is not None else "keyboard"),
+                target=txt[:48],
+                ok=bool(res.ok),
+                verified=res.ok,
+                detail=getattr(res, "detail", ""),
+                error=getattr(res, "error", ""),
+                sensitive=sensitive,
+                capture_screenshot=False,
+            )
             if res.ok:
                 return f"Smart-typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
             return outcome.failed("computer_control", res.error or "smart_type failed")
@@ -328,7 +360,10 @@ def _notify_cursor(x: int | None, y: int | None, label: str, duration_ms: int = 
         from core.skydive import get_cursor_pos
 
         if x is None or y is None:
-            x, y = get_cursor_pos()
+            pos = get_cursor_pos()
+            if pos is None:
+                return
+            x, y = pos
         show_cursor_at(int(x), int(y), label=label, color="green", duration_ms=duration_ms)
     except Exception:
         pass
@@ -351,39 +386,103 @@ def _skydive_guard_end(pos: tuple[int, int] | None = None) -> None:
         pass
 
 
-def _resolve_target_point(params: dict) -> tuple[int, int] | None:
-    """Resolve logical desktop `(x, y)` from explicit coords, `coord_space`, or `target_text`/`description`."""
+def _convert_coords(
+    fx: float,
+    fy: float,
+    *,
+    coord_space: str = "",
+    monitor_index: int | None = None,
+    frame_size: tuple[int, int] | None = None,
+) -> tuple[int, int]:
+    cs = str(coord_space or "").strip().lower()
+    if cs in ("normalized", "image") or frame_size is not None:
+        from core.skydive import normalized_to_logical
+        lx, ly, _, _ = normalized_to_logical(
+            fx,
+            fy,
+            coord_space=cs or "image",
+            monitor_index=monitor_index,
+            frame_size=frame_size,
+        )
+        return lx, ly
+    return int(round(fx)), int(round(fy))
+
+
+def _resolve_target(params: dict) -> tuple[tuple[int, int] | None, Any]:
+    """Resolve logical desktop `(x, y)` and optional UIA/OCR `Element` from params."""
     x = params.get("x")
     y = params.get("y")
     cs = str(params.get("coord_space") or "").strip().lower()
+    mon_idx = int(params["monitor_index"]) if params.get("monitor_index") is not None else None
+    fw = params.get("frame_width")
+    fh = params.get("frame_height")
+    frame_size = (int(fw), int(fh)) if (fw and fh) else None
     if x is not None and y is not None:
-        fx, fy = float(x), float(y)
-        if cs == "normalized":
-            from core.skydive import normalized_to_logical
-            lx, ly, _, _ = normalized_to_logical(fx, fy, coord_space="normalized")
-            return lx, ly
-        return int(round(fx)), int(round(fy))
+        return _convert_coords(
+            float(x),
+            float(y),
+            coord_space=cs,
+            monitor_index=mon_idx,
+            frame_size=frame_size,
+        ), None
 
     label = str(params.get("target_text") or params.get("description") or "").strip()
     if not label:
-        return None
+        return None, None
     try:
         from core import screenview
         view = screenview.look(budget_s=1.0, allow_ocr=True)
         if view is not None:
             matches = view.find(text=label, limit=1)
             if matches:
-                return matches[0].center
+                return matches[0].center, matches[0]
     except Exception:
         pass
-    return _screen_find(label)
+    return _screen_find(label), None
 
 
-def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: str = "") -> str:
+def _resolve_target_point(params: dict) -> tuple[int, int] | None:
+    """Resolve logical desktop `(x, y)` from explicit coords, `coord_space`, or `target_text`/`description`."""
+    pt, _el = _resolve_target(params)
+    return pt
+
+
+def _resolve_drag_endpoints(params: dict) -> tuple[tuple[int, int] | None, tuple[int, int] | None]:
+    """Resolve `(start_pt, end_pt)` across `(x1,y1,x2,y2)`, `(x,y,end_x,end_y)`, and `target_text`/`end_text`."""
+    cs = str(params.get("coord_space") or "").strip().lower()
+    mon_idx = int(params["monitor_index"]) if params.get("monitor_index") is not None else None
+    fw = params.get("frame_width")
+    fh = params.get("frame_height")
+    frame_size = (int(fw), int(fh)) if (fw and fh) else None
+
+    sx, sy = params.get("x1"), params.get("y1")
+    if sx is None or sy is None:
+        sx, sy = params.get("x"), params.get("y")
+    ex, ey = params.get("x2"), params.get("y2")
+    if ex is None or ey is None:
+        ex, ey = params.get("end_x"), params.get("end_y")
+
+    start_pt = (
+        _convert_coords(float(sx), float(sy), coord_space=cs, monitor_index=mon_idx, frame_size=frame_size)
+        if (sx is not None and sy is not None)
+        else _resolve_target({"target_text": params.get("start_text") or params.get("target_text"), "description": params.get("description")})[0]
+    )
+    end_pt = (
+        _convert_coords(float(ex), float(ey), coord_space=cs, monitor_index=mon_idx, frame_size=frame_size)
+        if (ex is not None and ey is not None)
+        else _resolve_target({"target_text": params.get("end_text") or ""})[0]
+    )
+    return start_pt, end_pt
+
+
+def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: str = "", target_el=None) -> str:
+    from core import action_logger
+
     if x is not None and y is not None:
         ix, iy = int(x), int(y)
         _notify_cursor(ix, iy, target_label or f"{'double ' if clicks == 2 else ''}{button} click")
         _skydive_guard_begin()
+        res = None
         try:
             from core import screenact
             if screenact.available()[0]:
@@ -392,16 +491,35 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: 
                     button=button,
                     clicks=clicks,
                 )
+                ap = getattr(res, "actual_point", None) or (ix, iy)
+                action_logger.log_action(
+                    "double_click" if clicks == 2 else ("right_click" if button == "right" else "click"),
+                    x=ap[0],
+                    y=ap[1],
+                    rect=getattr(target_el, "rect", None),
+                    origin=getattr(res, "origin", "vision") or "vision",
+                    target=target_label,
+                    button=button,
+                    ok=bool(res.ok),
+                    verified=getattr(res, "verified", None),
+                    attempts=int(getattr(res, "attempts", 1) or 1),
+                    detail=getattr(res, "verify_detail", "") or getattr(res, "detail", ""),
+                    error=getattr(res, "error", ""),
+                )
                 if res.ok:
                     return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
                 return outcome.failed("computer_control", res.error or "click failed", point=(ix, iy))
         except Exception as exc:
             return outcome.failed("computer_control", f"click error: {exc}", point=(ix, iy))
         finally:
-            _skydive_guard_end((ix, iy))
+            _skydive_guard_end((getattr(res, "actual_point", None) or (ix, iy)) if res is not None else (ix, iy))
         _require_pyautogui()
         pyautogui.moveTo(ix, iy, duration=0.10)
         pyautogui.click(ix, iy, button=button, clicks=clicks)
+        action_logger.log_action(
+            "double_click" if clicks == 2 else ("right_click" if button == "right" else "click"),
+            x=ix, y=iy, origin="pyautogui", target=target_label, button=button, ok=True,
+        )
         return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
 
     _notify_cursor(None, None, f"{button} click")
@@ -409,19 +527,26 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: 
     try:
         from core import screenact
         from core.skydive import get_cursor_pos
-        cx, cy = get_cursor_pos()
-        if screenact.available()[0]:
+        cur_pos = get_cursor_pos()
+        if cur_pos is not None and screenact.available()[0]:
+            cx, cy = cur_pos
             res = screenact.click(
                 screenact.Point(cx, cy, origin="user", label="cursor-click"),
                 button=button,
                 clicks=clicks,
                 move_duration=0.0,
             )
+            action_logger.log_action(
+                "double_click" if clicks == 2 else ("right_click" if button == "right" else "click"),
+                x=cx, y=cy, origin="user", target=target_label, button=button,
+                ok=bool(res.ok), verified=getattr(res, "verified", None),
+                attempts=int(getattr(res, "attempts", 1) or 1), error=getattr(res, "error", ""),
+            )
             if res.ok:
                 return f"{'Double-c' if clicks == 2 else 'C'}licked at current position ({cx}, {cy}) [{button}]"
             return outcome.failed("computer_control", res.error or "click failed", point=(cx, cy))
-    except Exception:
-        pass
+    except Exception as exc:
+        return outcome.failed("computer_control", f"click error: {exc}")
     finally:
         _skydive_guard_end()
     _require_pyautogui()
@@ -436,9 +561,13 @@ def _hotkey(*keys) -> str:
     chord = "+".join(parts)
     _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
         if screenact.available()[0]:
             res = screenact.press(chord)
+            action_logger.log_action(
+                "hotkey", target=chord, origin="keyboard", ok=bool(res.ok),
+                verified=res.ok, error=getattr(res, "error", ""), capture_screenshot=False,
+            )
             if res.ok:
                 return f"Hotkey: {chord}"
             return outcome.failed("computer_control", res.error or f"hotkey failed: {chord}")
@@ -457,9 +586,13 @@ def _press(key: str) -> str:
         return outcome.failed("computer_control", "press requires a key")
     _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
         if screenact.available()[0]:
             res = screenact.press(k)
+            action_logger.log_action(
+                "press", target=k, origin="keyboard", ok=bool(res.ok),
+                verified=res.ok, error=getattr(res, "error", ""), capture_screenshot=False,
+            )
             if res.ok:
                 return f"Pressed: {k}"
             return outcome.failed("computer_control", res.error or f"press failed: {k}")
@@ -474,34 +607,66 @@ def _press(key: str) -> str:
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
     _notify_cursor(None, None, f"scroll {direction}")
+    amt = max(1, min(50, abs(int(amount))))
+    _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
+        from core.skydive import get_cursor_pos
         if screenact.available()[0]:
-            res = screenact.scroll(direction, max(1, min(60, abs(int(amount)))))
+            res = screenact.scroll(direction, amt)
+            pos = get_cursor_pos()
+            action_logger.log_action(
+                "scroll",
+                x=pos[0] if pos else None,
+                y=pos[1] if pos else None,
+                origin="mouse",
+                target=f"{direction} x{amt}",
+                ok=bool(res.ok),
+                verified=res.ok,
+                error=getattr(res, "error", ""),
+                capture_screenshot=False,
+            )
             if res.ok:
-                return f"Scrolled {direction} ×{max(1, min(60, abs(int(amount))))}"
-    except Exception:
-        pass
+                return f"Scrolled {direction} ×{amt}"
+            return outcome.failed("computer_control", res.error or f"scroll {direction} failed")
+    except Exception as exc:
+        return outcome.failed("computer_control", f"scroll error: {exc}")
+    finally:
+        _skydive_guard_end()
     _require_pyautogui()
-    vertical   = direction in ("up", "down")
-    amount     = max(1, min(60, abs(int(amount))))
-    units      = amount * 120 if sys.platform == "win32" else amount
-    clicks     = units if direction in ("up", "right") else -units
+    vertical = direction in ("up", "down")
+    units = amt * 120 if sys.platform == "win32" else amt
+    clicks = units if direction in ("up", "right") else -units
     pyautogui.scroll(clicks) if vertical else pyautogui.hscroll(clicks)
-    return f"Scrolled {direction} ×{amount}"
+    return f"Scrolled {direction} ×{amt}"
 
 
 def _move(x: int, y: int, duration: float = 0.3) -> str:
     ix, iy = int(x), int(y)
     _notify_cursor(ix, iy, "move", duration_ms=max(80, int(duration * 1000)))
+    _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
         if screenact.available()[0]:
             res = screenact.hover(screenact.Point(ix, iy, origin="vision", label="move"), duration=duration)
+            ap = getattr(res, "actual_point", None) or (ix, iy)
+            action_logger.log_action(
+                "move",
+                x=ap[0],
+                y=ap[1],
+                origin="vision",
+                target=f"({ix},{iy})",
+                ok=bool(res.ok),
+                verified=getattr(res, "verified", None),
+                error=getattr(res, "error", ""),
+            )
             if res.ok:
                 return f"Mouse → ({ix}, {iy})"
-    except Exception:
-        pass
+            return outcome.failed("computer_control", res.error or "move failed", point=(ix, iy))
+    except Exception as exc:
+        return outcome.failed("computer_control", f"move error: {exc}", point=(ix, iy))
+    finally:
+        _skydive_guard_end((ix, iy))
     _require_pyautogui()
     pyautogui.moveTo(ix, iy, duration=duration)
     return f"Mouse → ({ix}, {iy})"
@@ -511,18 +676,34 @@ def _drag(x1: int, y1: int, x2: int, y2: int, duration: float = 0.5) -> str:
     ix1, iy1, ix2, iy2 = int(x1), int(y1), int(x2), int(y2)
     _notify_cursor(ix1, iy1, "drag start", duration_ms=140)
     _notify_cursor(ix2, iy2, "drag", duration_ms=max(140, int(duration * 1000)))
+    _skydive_guard_begin()
     try:
-        from core import screenact
+        from core import action_logger, screenact
         if screenact.available()[0]:
             res = screenact.drag(
                 screenact.Point(ix1, iy1, origin="vision", label="drag-start"),
                 screenact.Point(ix2, iy2, origin="vision", label="drag-end"),
                 duration=duration,
             )
+            action_logger.log_action(
+                "drag",
+                x=ix1,
+                y=iy1,
+                end_x=ix2,
+                end_y=iy2,
+                origin="vision",
+                target=f"({ix1},{iy1})->({ix2},{iy2})",
+                ok=bool(res.ok),
+                verified=res.ok,
+                error=getattr(res, "error", ""),
+            )
             if res.ok:
                 return f"Dragged ({ix1},{iy1}) → ({ix2},{iy2})"
-    except Exception:
-        pass
+            return outcome.failed("computer_control", res.error or "drag failed", point=(ix2, iy2))
+    except Exception as exc:
+        return outcome.failed("computer_control", f"drag error: {exc}")
+    finally:
+        _skydive_guard_end((ix2, iy2))
     _require_pyautogui()
     pyautogui.moveTo(ix1, iy1, duration=0.2)
     pyautogui.dragTo(ix2, iy2, duration=duration, button="left")
@@ -856,17 +1037,31 @@ def computer_control(
     print(f"[ComputerControl] ▶ {action}  {params}")
 
     try:
+        from core import confirm
+        from core.skydive_safety import assess_action
 
         if action == "type":
             tgt, err = _ensure_keyboard_target(params)
             if err:
                 return outcome.failed("computer_control", err)
+            lbl = str(params.get("target_text") or params.get("description") or "").strip()
+            verdict = assess_action("type", params, element=(tgt if hasattr(tgt, "protected") else None), target_text=lbl, label=lbl)
+            if verdict.decision == "deny":
+                return outcome.failed("computer_control", verdict.reason, safety_decision="deny", protected=verdict.category == "protected_field")
+            if verdict.decision == "confirm":
+                return confirm.request("cc_type", "CONFIRM TYPE", verdict.reason, lambda: _type(params.get("text", ""), target=tgt, clear_first=bool(params.get("clear_first", False))))
             return _type(params.get("text", ""), target=tgt, clear_first=bool(params.get("clear_first", False)))
 
         if action == "smart_type":
             tgt, err = _ensure_keyboard_target(params)
             if err:
                 return outcome.failed("computer_control", err)
+            lbl = str(params.get("target_text") or params.get("description") or "").strip()
+            verdict = assess_action("type", params, element=(tgt if hasattr(tgt, "protected") else None), target_text=lbl, label=lbl)
+            if verdict.decision == "deny":
+                return outcome.failed("computer_control", verdict.reason, safety_decision="deny", protected=verdict.category == "protected_field")
+            if verdict.decision == "confirm":
+                return confirm.request("cc_smart_type", "CONFIRM TYPE", verdict.reason, lambda: _smart_type(params.get("text", ""), clear_first=params.get("clear_first", True), target=tgt))
             return _smart_type(
                 params.get("text", ""),
                 clear_first=params.get("clear_first", True),
@@ -874,41 +1069,64 @@ def computer_control(
             )
 
         if action in ("click", "left_click", "double_click", "right_click"):
-            pt = _resolve_target_point(params)
+            pt, target_el = _resolve_target(params)
             btn = "right" if action == "right_click" else str(params.get("button") or "left")
             clks = 2 if action == "double_click" else 1
-            lbl = str(params.get("target_text") or params.get("description") or "").strip()
+            lbl = str(params.get("target_text") or params.get("description") or params.get("label") or (target_el.name if target_el is not None else "") or "").strip()
             if (params.get("target_text") or params.get("description")) and pt is None:
                 return outcome.failed("computer_control", f"Element not found on screen: '{lbl}'")
+            verdict = assess_action(action, params, element=target_el, target_text=lbl, label=lbl)
+            if verdict.decision == "deny":
+                return outcome.failed("computer_control", verdict.reason, safety_decision="deny")
+            if verdict.decision == "confirm" or params.get("confirm_required"):
+                return confirm.request(
+                    f"cc_{action}",
+                    f"CONFIRM {action.upper()}",
+                    verdict.reason or f"Allow {action} on '{lbl or pt}'?",
+                    lambda: _click(pt[0] if pt is not None else None, pt[1] if pt is not None else None, btn, clks, target_label=lbl, target_el=target_el),
+                )
             return _click(
                 pt[0] if pt is not None else None,
                 pt[1] if pt is not None else None,
                 btn,
                 clks,
                 target_label=lbl,
+                target_el=target_el,
             )
 
         if action == "move":
-            pt = _resolve_target_point(params)
+            pt, _el = _resolve_target(params)
             if pt is None:
                 return outcome.failed("computer_control", "move requires x/y or target_text/description")
             return _move(pt[0], pt[1])
 
         if action == "drag":
-            return _drag(
-                int(params.get("x1", 0)), int(params.get("y1", 0)),
-                int(params.get("x2", 0)), int(params.get("y2", 0)),
-            )
+            sp, ep = _resolve_drag_endpoints(params)
+            if sp is None or ep is None:
+                return outcome.failed("computer_control", "drag requires start (x1/y1 or x/y or target_text) and end (x2/y2 or end_x/end_y or end_text)")
+            return _drag(sp[0], sp[1], ep[0], ep[1], duration=float(params.get("duration") or 0.5))
 
         if action == "hotkey":
             _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
             raw  = params.get("keys", "")
             keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else list(raw or [])
+            chord = "+".join(k for k in keys if k)
+            verdict = assess_action("press", {"keys": chord, **params}, label=chord)
+            if verdict.decision == "deny":
+                return outcome.failed("computer_control", verdict.reason, safety_decision="deny")
+            if verdict.decision == "confirm":
+                return confirm.request("cc_hotkey", f"CONFIRM HOTKEY {chord.upper()}", verdict.reason, lambda: _hotkey(*keys))
             return _hotkey(*keys)
 
         if action == "press":
             _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
-            return _press(params.get("key") or params.get("keys") or "enter")
+            k = str(params.get("key") or params.get("keys") or "enter").strip()
+            verdict = assess_action("press", {"keys": k, **params}, label=k)
+            if verdict.decision == "deny":
+                return outcome.failed("computer_control", verdict.reason, safety_decision="deny")
+            if verdict.decision == "confirm":
+                return confirm.request("cc_press", f"CONFIRM KEY {k.upper()}", verdict.reason, lambda: _press(k))
+            return _press(k)
 
         if action == "scroll":
             return _scroll(
@@ -933,12 +1151,22 @@ def computer_control(
 
         if action == "screen_click":
             desc   = params.get("description", "")
+            verdict = assess_action("click", params, target_text=desc, label=desc)
+            if verdict.decision == "confirm":
+                def _conf_sc():
+                    c = _screen_find(desc)
+                    if not c:
+                        return outcome.failed("computer_control", f"Element not found on screen: '{desc}'")
+                    return _click(x=c[0], y=c[1], target_label=desc)
+                return confirm.request("cc_screen_click", "CONFIRM CLICK", verdict.reason, _conf_sc)
             coords = _screen_find(desc)
             if coords:
                 time.sleep(0.2)
-                _click(x=coords[0], y=coords[1])
+                clk_res = _click(x=coords[0], y=coords[1], target_label=desc)
+                if "status=failed" in str(clk_res):
+                    return clk_res
                 return f"Clicked '{desc}' at {coords}"
-            return f"Element not found on screen: '{desc}'"
+            return outcome.failed("computer_control", f"Element not found on screen: '{desc}'")
 
         if action == "wait":
             secs = float(params.get("seconds", 1.0))
