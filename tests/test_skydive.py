@@ -1655,7 +1655,8 @@ class SkydiveActionToolTests(unittest.TestCase):
 
         turn_scripts = [
             'open "https://www.youtube.com/results?search_query=space"\n',
-            "scroll down 4\nclick 500 500\ndone\n",
+            "scroll down 4\n",
+            "click 500 500\ndone\n",
         ]
         planner = VisionPlanner(
             ctrl,
@@ -2333,6 +2334,166 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertIn("capture_fn=_sv.capture", main_src)
         self.assertIn("ScreenStreamer(follow_active_monitor=True)", main_src)
         self.assertIn("_desktop_task_active", main_src)
+
+    def test_stage_c_single_action_verify_retry3_and_target_recheck(self):
+        from PIL import Image, ImageDraw
+        from core.skydive_executor import SkydiveExecutor
+        from core.skydive_planner import (
+            ScreenHistory,
+            SkydiveTaskRunner,
+            VisionPlanner,
+            build_planner_prompt,
+            verify_step,
+        )
+
+        class FakeDriver:
+            def __init__(self):
+                self.calls = []
+            def click(self, target, button="left", clicks=1):
+                self.calls.append(("click", getattr(target, "eid", None), getattr(target, "label", ""), getattr(target, "x", None), getattr(target, "y", None)))
+                return screenact.Act(ok=True, action="click")
+            def type_text(self, text, target=None, clear_first=False):
+                self.calls.append(("type", text))
+                return screenact.Act(ok=True, action="type")
+            def move(self, t): return screenact.Act(ok=True, action="move")
+            def double_click(self, t): return screenact.Act(ok=True, action="double_click")
+            def right_click(self, t): return screenact.Act(ok=True, action="right_click")
+            def drag(self, s, e): return screenact.Act(ok=True, action="drag")
+            def scroll(self, d, a, target=None): return screenact.Act(ok=True, action="scroll")
+            def press(self, k): return screenact.Act(ok=True, action="press")
+            def focus_app(self, n): return screenact.Act(ok=True, action="focus_app")
+            def open_target(self, t): return screenact.Act(ok=True, action="open")
+
+        ctrl = SkydiveController(initial_mode="act", persist_fn=None)
+        drv = FakeDriver()
+        ex = SkydiveExecutor(ctrl, driver=drv)
+        try:
+            # 1) _resolve_input_target: explicit coords with descriptive label are NOT hijacked;
+            #    shifted eid with mismatched target_text falls back cleanly to real target_text.
+            wrong_btn = screenview.Element(eid=1, role="button", name="Cancel", value="", left=20, top=20, width=80, height=30)
+            apply_btn = screenview.Element(eid=2, role="button", name="Apply Filter", value="", left=300, top=200, width=100, height=32)
+            unrelated_txt = screenview.Element(eid=3, role="text", name="Play video advertisement", value="", left=50, top=50, width=120, height=20)
+            view_two = screenview.View(source="uia+ocr", degraded=False, app="App.exe", title="Form", elements=[wrong_btn, apply_btn, unrelated_txt])
+
+            with mock.patch.object(screenview, "look", return_value=view_two):
+                r_shift = ex.submit({"action": "click", "eid": 1, "target_text": "Apply Filter", "intent": "act"}).result(timeout=2)
+                self.assertEqual(r_shift["target_origin"], "uia")
+                self.assertEqual(drv.calls[-1][:2], ("click", 2))
+
+                r_coords = ex.submit({"action": "click", "x": 800, "y": 400, "label": "Play first video", "intent": "act"}).result(timeout=2)
+                self.assertEqual(r_coords["target_origin"], "coords")
+                self.assertEqual(drv.calls[-1][0], "click")
+                self.assertIsNone(drv.calls[-1][1])
+
+            # 2) OCR fallback tries fuse_ocr=True
+            empty_v = screenview.View(source="uia", degraded=False, app="App.exe", title="Main", elements=[])
+            fuse_calls = []
+            def look_fuse(*, budget_s=1.2, allow_ocr=True, fuse_ocr=False):
+                fuse_calls.append((allow_ocr, fuse_ocr))
+                return view_two if fuse_ocr else empty_v
+
+            with mock.patch.object(screenview, "look", side_effect=look_fuse):
+                r_fuse = ex.submit({"action": "click", "target_text": "Apply Filter", "intent": "act"}).result(timeout=2)
+                self.assertEqual(r_fuse["target_origin"], "ocr")
+                self.assertIn((True, True), fuse_calls)
+
+            # 3) Default max_failures is 3: unchanged screen retries 3 times, then asks user
+            img_a = Image.new("RGB", (640, 360), (15, 20, 28))
+            img_b = img_a.copy()
+            ImageDraw.Draw(img_b).rectangle((100, 100, 380, 260), fill=(240, 240, 240))
+            img_c = img_b.copy()
+            ImageDraw.Draw(img_c).rectangle((20, 20, 180, 80), fill=(90, 210, 160))
+
+            mon = {"left": 0, "top": 0, "width": 640, "height": 360}
+            asked = []
+            fail_turns = {"n": 0}
+            def stream_fail(m, p, fr, ev):
+                fail_turns["n"] += 1
+                yield "click #2\n"
+                yield 'done "Should not reach"\n'
+
+            hist = ScreenHistory(min_interval_s=0.05)
+            planner_fail = VisionPlanner(ctrl, ex, model_fn=lambda: "gemini-3.8-flash", stream_fn=stream_fail)
+            runner_default = SkydiveTaskRunner(
+                ctrl, ex, planner_fail, hist,
+                capture_fn=lambda: (img_a, dict(mon), 1.0),
+                own_rects_fn=lambda: [],
+                look_fn=lambda: view_two,
+                on_ask_user=asked.append,
+                settle_s=0.01,
+            )
+            self.assertEqual(runner_default.max_failures, 3)
+            with mock.patch.object(screenview, "look", return_value=view_two):
+                res_3 = runner_default.run_task("Click Apply Filter control", mode="act")
+            self.assertFalse(res_3.ok)
+            self.assertEqual(res_3.status, "needs_user")
+            self.assertEqual(res_3.attempts, 3)
+            self.assertEqual(fail_turns["n"], 3)
+            self.assertEqual(len(asked), 1)
+
+            # 4) Single-action observe-execute-verify discipline:
+            #    Turn 1 emits BOTH `click` and `type`; ONLY `click` executes before Turn 2 re-observes!
+            hist.reset()
+            drv.calls.clear()
+            cap_seq = [img_a, img_b, img_b, img_c]
+            cap_i = {"i": 0}
+            def seq_cap():
+                im = cap_seq[min(cap_i["i"], len(cap_seq) - 1)]
+                cap_i["i"] += 1
+                return im, dict(mon), 1.0
+
+            prompts_seen = []
+            turn_multi = {"n": 0}
+            def multi_batch_stream(m, prompt, fr, ev):
+                prompts_seen.append(prompt)
+                turn_multi["n"] += 1
+                if turn_multi["n"] == 1:
+                    # Emit two mutating steps at once -> runner MUST stop after first, verify, then re-observe!
+                    yield "click #2\n"
+                    yield 'type "lofi music"\n'
+                else:
+                    yield 'type "lofi music"\n'
+                    yield 'done "Typed after fresh verify"\n'
+
+            runner_single = SkydiveTaskRunner(
+                ctrl, ex, VisionPlanner(ctrl, ex, stream_fn=multi_batch_stream), hist,
+                capture_fn=seq_cap,
+                own_rects_fn=lambda: [],
+                look_fn=lambda: view_two,
+                settle_s=0.01,
+            )
+            with mock.patch.object(screenview, "look", return_value=view_two):
+                res_single = runner_single.run_task("Submit and type", mode="act")
+            self.assertTrue(res_single.ok, f"Expected single-action loop success, got {res_single}")
+            self.assertEqual(turn_multi["n"], 2)
+            self.assertEqual([c[0] for c in drv.calls], ["click", "type"])
+            self.assertIn("NEXT SINGLE actionable command", prompts_seen[0])
+
+            # 5) verify_step detects OCR line change even when image MAD is zero
+            fr1 = hist.capture_frame(
+                capture_fn=lambda: (img_a, dict(mon), 1.0),
+                own_rects_fn=lambda: [],
+                look_fn=lambda: screenview.View(source="uia+ocr", degraded=False, app="App", title="Same", elements=[screenview.Element(eid=0, role="text", name="Initial line", value="", left=10, top=10, width=80, height=20)]),
+                force=True,
+            )
+            fr1.ocr_lines.append({"text": "Extra OCR Card", "rect": [20, 40, 120, 20]})
+            pr = build_planner_prompt("Test OCR prompt", fr1)
+            self.assertIn("#0 text name='Initial line'", pr)
+            self.assertIn("OCR 'Extra OCR Card'", pr)
+            ver_ocr = verify_step(
+                fr1,
+                {"action": "click"},
+                {"ok": True, "action": "click"},
+                screen_history=hist,
+                capture_fn=lambda: (img_a, dict(mon), 1.0),
+                own_rects_fn=lambda: [],
+                look_fn=lambda: screenview.View(source="uia+ocr", degraded=False, app="App", title="Same", elements=[screenview.Element(eid=0, role="text", name="Updated result line", value="", left=10, top=10, width=100, height=20)]),
+                settle_s=0.0,
+            )
+            self.assertTrue(ver_ocr.verified)
+            self.assertTrue(ver_ocr.changed)
+        finally:
+            ex.shutdown()
 
 
 if __name__ == "__main__":

@@ -22,6 +22,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from core import confirm, outcome, screenact, screenview
+from core.appidentity import fold
 from core.search_pipeline import open_url_in_chrome
 from core.skydive import (
     SkydiveController,
@@ -517,47 +518,62 @@ class SkydiveExecutor:
         l, t, w, _h = primary_logical_rect()
         return l + w // 2 - 140, t + 90, 280, 44
 
+    @staticmethod
+    def _match_element(view: Any, eid: int | None, target_text: str) -> Any:
+        if view is None:
+            return None
+        el = None
+        if eid is not None:
+            cand = view.by_id(int(eid))
+            if cand is not None:
+                if target_text:
+                    want = fold(target_text)
+                    have = fold(f"{getattr(cand, 'name', '')} {getattr(cand, 'value', '')}")
+                    cname = fold(getattr(cand, "name", "") or "")
+                    if want in have or (cname and cname in want):
+                        el = cand
+                else:
+                    el = cand
+        if el is None and target_text:
+            matches = view.find(text=target_text, limit=1)
+            if matches:
+                el = matches[0]
+        return el
+
     def _resolve_input_target(self, cmd: dict) -> tuple[Any, Any, str]:
         """Re-check target right before acting using UIA -> OCR -> coordinates fallback."""
         action = str(cmd.get("action") or "").strip().lower()
         eid = cmd.get("eid")
-        # Never treat descriptive action labels ("scroll down", "close tab") as UI element text
+        has_coords = cmd.get("x") is not None and cmd.get("y") is not None
+        # Only fall back to `label` for element lookup when neither `eid` nor explicit coords exist,
+        # so descriptive labels ("play first video") never override explicit vision coordinates.
         raw_target_text = str(cmd.get("target_text") or "").strip()
-        if not raw_target_text and action in ("move", "click", "double_click", "right_click", "type"):
+        if not raw_target_text and eid is None and not has_coords and action in ("move", "click", "double_click", "right_click", "type"):
             raw_target_text = str(cmd.get("label") or "").strip()
         target_text = raw_target_text
-        el = None
 
         # 1) UI Automation check (fast, no OCR yet)
         if eid is not None or target_text:
             uia_view = screenview.look(budget_s=1.0, allow_ocr=False)
-            if eid is not None and uia_view is not None:
-                el = uia_view.by_id(int(eid))
-            if el is None and target_text and uia_view is not None:
-                matches = uia_view.find(text=target_text, limit=1)
-                if matches:
-                    el = matches[0]
+            el = self._match_element(uia_view, eid, target_text)
             if el is not None:
                 cx, cy = el.center
                 origin = "ocr" if getattr(el, "role", "") == "text" and getattr(uia_view, "source", "") == "ocr" else "uia"
                 return el, screenact.Point(cx, cy, origin=origin, label=el.name or target_text), origin
 
-        # 2) OCR fallback when UIA could not locate the control
+        # 2) UIA+OCR fusion fallback when UIA could not locate the control
         if eid is not None or target_text:
-            ocr_view = screenview.look(budget_s=1.2, allow_ocr=True)
-            if eid is not None and ocr_view is not None:
-                el = ocr_view.by_id(int(eid))
-            if el is None and target_text and ocr_view is not None:
-                matches = ocr_view.find(text=target_text, limit=1)
-                if matches:
-                    el = matches[0]
+            try:
+                ocr_view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+            except TypeError:
+                ocr_view = screenview.look(budget_s=1.2, allow_ocr=True)
+            el = self._match_element(ocr_view, eid, target_text)
             if el is not None:
                 cx, cy = el.center
-                origin = "ocr" if (getattr(ocr_view, "source", "") in ("ocr", "uia+ocr") and getattr(el, "role", "") == "text") else "ocr"
-                return el, screenact.Point(cx, cy, origin=origin, label=el.name or target_text), origin
+                return el, screenact.Point(cx, cy, origin="ocr", label=el.name or target_text), "ocr"
 
         # 3) Normalized / logical coordinates fallback
-        if cmd.get("x") is not None and cmd.get("y") is not None:
+        if has_coords:
             lx, ly, lw, lh = normalized_to_logical(
                 float(cmd["x"]),
                 float(cmd["y"]),

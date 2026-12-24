@@ -279,7 +279,18 @@ def build_planner_prompt(
         h = getattr(el, "height", 0)
         elem_lines.append(f"#{eid} {role} name={name!r} val={val!r} rect=({left},{top},{w},{h}) protected={prot}")
 
-    screen_summary = "\n".join(elem_lines) if elem_lines else "(no UIA elements; use normalized 0..1000 coordinates)"
+    seen_ocr: set[str] = {str(getattr(e, "name", "") or "").strip().lower() for e in (frame.elements or [])[:60]}
+    ocr_summary: list[str] = []
+    for o in (getattr(frame, "ocr_lines", None) or []):
+        t = str(o.get("text") or "").strip()
+        if t and t.lower() not in seen_ocr:
+            seen_ocr.add(t.lower())
+            rect = o.get("rect") or []
+            ocr_summary.append(f"OCR {t!r} rect={tuple(rect)}")
+            if len(ocr_summary) >= 35:
+                break
+
+    screen_summary = "\n".join(elem_lines + ocr_summary) if (elem_lines or ocr_summary) else "(no UIA/OCR elements; use normalized 0..1000 coordinates)"
     untrusted_block = wrap_untrusted_screen_text(
         f"app={frame.app!r} title={frame.title!r} captured_at={frame.captured_iso}\n{screen_summary}"
     )
@@ -287,6 +298,7 @@ def build_planner_prompt(
     parts = [
         "You are JARVIS Skydive's fast streaming screen planner.",
         "Emit ONLY valid single-line commands, one per line, NO prose, NO numbering, NO markdown fences.",
+        "Single-step discipline: in `act` or `background` mode, emit ONLY the NEXT SINGLE actionable command (optionally preceded by a point/highlight/note cue) so the result is verified on a fresh screenshot before choosing the next step.",
         "Coordinates are normalized 0..1000 (origin top-left) OR element IDs `#N` from the current table.",
         "Verbs: move, click, double, right, drag, scroll, type, press, wait, open, focus, point, circle, arrow, highlight, note, clear, say, done.",
         "Web/surfing strategy: prefer `open \"https://...\"` for direct websites or searches (e.g. `https://www.google.com/search?q=...` or `https://www.youtube.com/results?search_query=...`); inside an open browser use `press ctrl+l` then `type \"url_or_query\\n\"`, click links/buttons by `#N` or visible text coordinates, `scroll down 5` to surf, and `wait 800` after navigation loads.",
@@ -588,6 +600,9 @@ def format_timing_log(entry: dict[str, Any]) -> str:
 
 
 def _elem_signature(elements: list[Any]) -> tuple[tuple[Any, ...], ...]:
+    items = list(elements or [])
+    focused_extra = [e for e in items[80:] if getattr(e, "focused", False)][:10]
+    sample = items[:80] + focused_extra
     return tuple(
         (
             getattr(e, "eid", None),
@@ -595,7 +610,15 @@ def _elem_signature(elements: list[Any]) -> tuple[tuple[Any, ...], ...]:
             "[REDACTED]" if getattr(e, "protected", False) else getattr(e, "value", ""),
             bool(getattr(e, "focused", False)),
         )
-        for e in (elements or [])[:40]
+        for e in sample
+    )
+
+
+def _ocr_signature(ocr_lines: list[dict[str, Any]]) -> tuple[str, ...]:
+    return tuple(
+        str(x.get("text") or "").strip()
+        for x in (ocr_lines or [])[:30]
+        if str(x.get("text") or "").strip()
     )
 
 
@@ -656,6 +679,7 @@ def verify_step(
         before_frame.app != after_frame.app
         or before_frame.title != after_frame.title
         or _elem_signature(before_frame.elements) != _elem_signature(after_frame.elements)
+        or _ocr_signature(before_frame.ocr_lines) != _ocr_signature(after_frame.ocr_lines)
     )
     # Pointer `move` may shift cursor visually only if OS cursor is captured; treat `move` with valid target as verified unless failed.
     if action == "move":
@@ -690,8 +714,8 @@ class SkydiveTaskRunner:
         on_ask_user: Callable[[str], None] | None = None,
         on_timing_log: Callable[[str], None] | None = None,
         custom_instructions_fn: Callable[[], str] | None = None,
-        max_failures: int = 2,
-        max_turns: int = 12,
+        max_failures: int = 3,
+        max_turns: int = 16,
         settle_s: float = 0.08,
     ):
         self.controller = controller
@@ -755,7 +779,7 @@ class SkydiveTaskRunner:
         mode: str | None = None,
         instant_match: bool = True,
     ) -> TaskRunResult:
-        """Run `task` end-to-end with Auto-routing, verification, replanning, and 2-failure stop rule."""
+        """Run `task` end-to-end with Auto-routing, single-action verification, replanning, and retry limit (default 3)."""
         self._running.set()
         try:
             return self._run_task_impl(task, mode=mode, instant_match=instant_match)
@@ -919,6 +943,11 @@ class SkydiveTaskRunner:
                 continue
 
             self.planner.reset_cancel()
+            eff_turn_mode = (
+                auto_intent
+                if auto_intent in ("guide", "dry_run")
+                else str(mode or getattr(self.controller, "effective_mode", "") or getattr(self.controller, "mode", "guide")).strip().lower()
+            )
             plan = self.planner.plan_and_stream(
                 task,
                 frame,
@@ -927,7 +956,7 @@ class SkydiveTaskRunner:
                 history=history,
                 custom_instructions=custom_instr,
                 default_intent=auto_intent,
-                submit=True,
+                submit=False,
             )
             model_total_ms += plan.model_ms
 
@@ -946,7 +975,7 @@ class SkydiveTaskRunner:
                     last_reason = f"Planner emitted {len(plan.parse_errors)} unparseable line(s)."
                 else:
                     last_reason = "No valid commands planned."
-                history.append(f"plan_failed: {last_reason}")
+                history.append(f"plan_failed ({failures}/{self.max_failures}): {last_reason}")
                 if failures >= self.max_failures:
                     msg = f"I could not plan or verify a working step after {failures} tries ({last_reason}). Please guide me."
                     self._ask_user(msg)
@@ -958,12 +987,23 @@ class SkydiveTaskRunner:
             saw_done = False
             done_summary = ""
             confirmed_wait = False
+            mutating_executed = False
+            strict_single_step = eff_turn_mode not in ("guide", "dry_run")
 
-            for cmd, fut in zip(plan.commands, plan.futures):
+            for cmd in plan.commands:
                 if self._replan_event.is_set() or self.controller.stopped_locked:
                     break
+                act_name = str(cmd.get("action") or "").strip().lower()
+                is_mutating = act_name in _MUTATING_ACTIONS
+                if strict_single_step and is_mutating and mutating_executed:
+                    # Drop remaining unverified mutations planned against an older frame;
+                    # loop immediately observes a fresh screen before picking the next action.
+                    break
+                fut = self.executor.submit(cmd, frame_ts=cur_frame.captured_at if cur_frame else None)
                 res = fut.result(timeout=20)
                 steps_executed.append(res)
+                if is_mutating:
+                    mutating_executed = True
                 if res.get("confirmation_pending"):
                     confirmed_wait = True
                     done_summary = str(res.get("message") or "Awaiting confirmation.")
@@ -971,22 +1011,25 @@ class SkydiveTaskRunner:
                 ver = self._verify(cur_frame, cmd, res)
                 verify_total_ms += ver.verify_ms
                 _record_step_timing(
-                    str(cmd.get("action") or "step"),
+                    act_name or "step",
                     res,
                     ver,
                     capture_ms=(cur_frame.capture_ms if cur_frame else 0.0),
                     model_ms=plan.model_ms,
                 )
-                history.append(f"{cmd.get('action')}: verified={ver.verified} ({ver.reason})")
+                history.append(f"{act_name}: verified={ver.verified} ({ver.reason})")
                 if not ver.verified:
                     step_failed = True
                     failures += 1
                     last_reason = ver.reason
+                    history.append(
+                        f"retry {failures}/{self.max_failures}: {ver.reason} — re-localize via DOM/UIA/OCR or adjust focus/scroll"
+                    )
                     self.executor.cancel_all("step_unverified")
                     break
                 if ver.frame is not None:
                     cur_frame = ver.frame
-                if cmd.get("action") == "done":
+                if act_name == "done":
                     saw_done = True
                     done_summary = str(cmd.get("summary") or "Task complete.")
 
@@ -1000,6 +1043,15 @@ class SkydiveTaskRunner:
             if step_failed:
                 if failures >= self.max_failures:
                     msg = f"I tried {failures} times and could not verify '{task}' ({last_reason}). What should I do next?"
+                    self._ask_user(msg)
+                    return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
+                continue
+            if strict_single_step and not mutating_executed and not saw_done:
+                failures += 1
+                last_reason = "Planner returned no actionable step or completion."
+                history.append(f"no_progress ({failures}/{self.max_failures}): {last_reason}")
+                if failures >= self.max_failures:
+                    msg = f"I tried {failures} times without making progress on '{task}' ({last_reason}). What should I do next?"
                     self._ask_user(msg)
                     return TaskRunResult(ok=False, status="needs_user", summary=msg, attempts=failures, steps_executed=steps_executed, history=history)
                 continue
