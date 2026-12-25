@@ -978,15 +978,7 @@ class SkydiveFloatingBar(QWidget):
         )
 
     def _should_show_bar(self) -> bool:
-        return (
-            self._mode != "off"
-            and (
-                self._voice_mode == "dictation"
-                or self._input_channel == "text"
-                or self._paused
-                or self._details_open
-            )
-        )
+        return self._mode != "off"
 
     def _toggle_details(self) -> None:
         self._details_open = not self._details_open

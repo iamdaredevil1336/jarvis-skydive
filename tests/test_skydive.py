@@ -1321,8 +1321,9 @@ class SkydiveOverlayQtTests(unittest.TestCase):
             "transcript": "help me open display settings",
             "caption": "Auto guide",
         })
-        # Command + Voice stays hidden (zero screen clutter; only Dictation/Text/Paused shows pill)
-        self.assertFalse(bar.isVisible())
+        # Active Skydive mode always shows compact status pill on screen (including Command + Voice)
+        self.assertTrue(bar.isVisible())
+        self.assertIn("AUTO→GUIDE", bar._badge.text())
         bar.set_state({
             "mode": "auto",
             "effective_mode": "guide",
