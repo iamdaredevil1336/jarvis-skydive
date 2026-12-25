@@ -228,6 +228,9 @@ sentences. Call no tools.
   Telegram, Discord, Explorer, Settings, VS Code, etc.), use
   computer_control(action='search_app', app_name=..., text=...) — it focuses
   the app, flies the cursor to its search box, types cleanly, and submits.
+- To snap windows, arrange two apps side-by-side (split screen), list open
+  windows, or minimize clutter, use window_manager. To read or explain text the
+  user highlighted on screen, call computer_control(action='read_selection').
 - To inspect what is on screen before acting, call read_screen (UIA + OCR).
 - Actively use cursor actions (move, click, double_click, scroll, drag) when
   interacting with UI controls, selecting items, or navigating pages/apps so

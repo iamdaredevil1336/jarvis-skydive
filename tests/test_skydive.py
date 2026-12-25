@@ -3069,6 +3069,33 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertIn("status=done", res_dis)
         m_esc.assert_called_once_with("esc")
 
+        # 7) New Features: window_manager (list/snap/split/minimize_others) & read_selection
+        from actions import window_manager
+
+        fake_wins = [
+            {"hwnd": 101, "pid": 11, "app": "chrome", "title": "YouTube - Google Chrome", "active": True, "rect": (0, 0, 1200, 900)},
+            {"hwnd": 102, "pid": 12, "app": "Code", "title": "main.py - VS Code", "active": False, "rect": (100, 50, 1300, 950)},
+        ]
+        with mock.patch.object(window_manager, "_IS_WINDOWS", True), \
+             mock.patch.object(window_manager, "_enum_desktop_windows", return_value=fake_wins), \
+             mock.patch.object(window_manager, "_place_window", return_value={"ok": True, "placement": "left"}) as m_place:
+            res_list = window_manager.window_manager({"action": "list_windows"})
+            self.assertIn("status=done", res_list)
+            self.assertIn("YouTube", res_list)
+            res_split = window_manager.window_manager({"action": "split_screen", "left_app": "chrome", "right_app": "code"})
+            self.assertIn("status=done", res_split)
+            self.assertEqual(m_place.call_count, 2)
+
+        with mock.patch.object(computer_control, "_require_pyperclip", return_value=True), \
+             mock.patch.object(computer_control, "pyperclip") as m_clip, \
+             mock.patch.object(computer_control, "_press", return_value="Pressed: ctrl+c"), \
+             mock.patch("core.screenact._self_has_keyboard", return_value=False):
+            m_clip.paste.side_effect = ["old clipboard", "Highlighted documentation text"]
+            res_sel = computer_control.computer_control({"action": "read_selection"})
+            self.assertIn("status=done", res_sel)
+            self.assertIn("Highlighted documentation text", res_sel)
+            m_clip.copy.assert_any_call("old clipboard")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

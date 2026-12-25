@@ -1218,6 +1218,42 @@ def computer_control(
                 amount=int(params.get("amount", 3)),
             )
 
+        if action == "read_selection":
+            from core import screenact
+            from core.skydive_safety import wrap_untrusted_screen_text
+            if screenact._self_has_keyboard():
+                _focus_previous_non_self_window()
+            prev_clip = None
+            has_clip = False
+            if _require_pyperclip():
+                try:
+                    prev_clip = pyperclip.paste()
+                    has_clip = True
+                    pyperclip.copy("")
+                except Exception:
+                    prev_clip = None
+            _press("ctrl+c")
+            time.sleep(0.10)
+            copied = ""
+            if _require_pyperclip():
+                try:
+                    copied = str(pyperclip.paste() or "")
+                except Exception:
+                    copied = ""
+                if has_clip and prev_clip is not None:
+                    try:
+                        pyperclip.copy(prev_clip)
+                    except Exception:
+                        pass
+            if not copied.strip():
+                return outcome.failed("computer_control", "No highlighted text was captured from selection.")
+            return outcome.done(
+                "computer_control",
+                action="read_selection",
+                chars=len(copied),
+                data=wrap_untrusted_screen_text(copied[:4000], "selection"),
+            )
+
         if action == "copy":
             _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
             return _clipboard_get()
@@ -1363,7 +1399,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | search_app | dismiss | cancel | close_popup | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | search_app | dismiss | cancel | close_popup | read_selection | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
             },
             "app_name": {
                 "type": "STRING",
