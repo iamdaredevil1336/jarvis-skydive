@@ -3141,10 +3141,35 @@ class SkydiveActionToolTests(unittest.TestCase):
         clicked_pts = []
         with mock.patch.object(chess_assistant, "_get_or_detect_board", return_value=(board_rect, "white", "")), \
              mock.patch("core.screenact.click", side_effect=lambda pt, **kw: (clicked_pts.append((pt.x, pt.y)), screenact.Act(ok=True, action="click"))[1]), \
+             mock.patch("core.screenact._capture_patch_luma", return_value=None), \
              mock.patch("core.action_logger.log_action"):
             res_mv = chess_assistant.chess_assistant({"action": "move_piece", "move": "e2 to e4"})
             self.assertIn("status=done", res_mv)
             self.assertEqual(clicked_pts, [(550, 750), (550, 550)])
+
+        # Pixel-no-change triggers automatic drag fallback
+        import numpy as _np
+        flat = _np.zeros((16, 16), dtype=_np.int16)
+        with mock.patch.object(chess_assistant, "_get_or_detect_board", return_value=(board_rect, "white", "")), \
+             mock.patch("core.screenact.click", return_value=screenact.Act(ok=True, action="click")), \
+             mock.patch("core.screenact._capture_patch_luma", return_value=flat), \
+             mock.patch("core.screenact._patch_diff_metrics", return_value=(0.0, 0.0)), \
+             mock.patch("core.screenact.drag", return_value=screenact.Act(ok=True, action="drag")) as m_drag, \
+             mock.patch("core.action_logger.log_action"):
+            res_drag_fb = chess_assistant.chess_assistant({"action": "move_piece", "move": "g1 f3"})
+            self.assertIn("status=done", res_drag_fb)
+            self.assertIn("auto_drag_fallback", res_drag_fb)
+            m_drag.assert_called_once()
+
+        # Legal chess engine finds Mate-in-1 (Qxf7#) and fixes FEN glitches
+        from core import chess_engine
+        b_valid = chess_engine.normalize_fen_board("r1bqkb1r/pppp1ppp/2n2n2/1111p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR", turn="w")
+        self.assertIsNotNone(b_valid)
+        self.assertIn("4p2Q", b_valid.fen())
+        best = chess_engine.find_best_move("r1bqkb1r/pppp1ppp/2n2n2/4p2Q/2B1P3/8/PPPP1PPP/RNB1K1NR w KQkq - 4 4", max_time_s=1.0)
+        self.assertTrue(best["ok"])
+        self.assertEqual(best["uci"], "h5f7")
+        self.assertEqual(best["mate_in"], 1)
 
 
 if __name__ == "__main__":
