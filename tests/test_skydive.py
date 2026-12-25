@@ -3039,6 +3039,36 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertIn("status=done", res_bc_close)
         self.assertIn("closed_windows=1", res_bc_close)
 
+        # 6) Stability & Control Extensions: folder open/close, dismiss popup, search_app, single-tab close, wake_word check
+        from actions import file_controller
+        from core import wake_word
+
+        self.assertIsInstance(wake_word.is_ready(), bool)
+        with tempfile.TemporaryDirectory() as td:
+            sub = Path(td) / "Projects" / "Demo"
+            sub.mkdir(parents=True)
+            with mock.patch.object(file_controller, "_is_safe_path", return_value=True), \
+                 mock.patch("os.startfile", create=True) as m_start:
+                res_open_sub = file_controller.file_controller({"action": "open", "path": td, "name": "Demo"})
+                self.assertIn("Opened:", res_open_sub)
+                m_start.assert_called_once()
+
+        with mock.patch.object(app_adapters._CHROME, "close_tab_desktop", return_value={"ok": True, "closed_tab": "YouTube", "title": "Google", "verified": True}) as m_ctab:
+            res_close_tab = browser_control.browser_control({"action": "close", "target": "YouTube", "browser": "chrome"})
+        self.assertIn("status=done", res_close_tab)
+        m_ctab.assert_called_once_with(target="YouTube")
+
+        with mock.patch.object(app_adapters, "search_in_app", return_value={"ok": True, "app": "WhatsApp", "query": "Mom", "method": "uia_cursor_click"}) as m_sa:
+            res_sa = computer_control.computer_control({"action": "search_app", "app_name": "WhatsApp", "text": "Mom"})
+        self.assertIn("status=done", res_sa)
+        m_sa.assert_called_once()
+
+        with mock.patch.object(computer_control, "_press", return_value="Pressed: esc") as m_esc, \
+             mock.patch("core.screenview.look", side_effect=RuntimeError("no screen")):
+            res_dis = computer_control.computer_control({"action": "dismiss"})
+        self.assertIn("status=done", res_dis)
+        m_esc.assert_called_once_with("esc")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

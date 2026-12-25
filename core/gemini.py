@@ -170,10 +170,10 @@ _LADDERS = {
            "gemini-3.1-flash-lite", "gemini-3.5-flash",
            "gemini-3.6-flash", "gemini-3.8-flash", "gemini-flash-latest",
            "gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
-    SMART: (LIVE,
-            "gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.6-flash",
+    SMART: ("gemini-3.5-flash", "gemini-3.5-flash-lite", LIVE,
+            "gemini-3.8-flash", "gemini-3.6-flash",
             "gemini-flash-latest", "gemini-3.7-flash",
-            "gemini-3.5-flash-lite", "gemini-flash-lite-latest", "gemini-3.1-flash-lite",
+            "gemini-flash-lite-latest", "gemini-3.1-flash-lite",
             "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
     # Grounded search needs response.candidates[...].grounding_metadata, which a
     # Live turn does not produce. REST only, and it says so rather than silently
@@ -392,6 +392,22 @@ def api_key(refresh: bool = False) -> str:
                 _gone.clear()
         _cached_key = new_key
         return _cached_key
+
+
+def fallback_keys() -> list[str]:
+    """Return any distinct fallback Gemini keys configured in config/api_keys.json."""
+    try:
+        data = json.loads(_KEY_FILE.read_text(encoding="utf-8"))
+        primary = str(data.get("gemini_api_key") or "").strip()
+        raw = data.get("gemini_fallback_keys") or []
+        out: list[str] = []
+        for item in raw if isinstance(raw, list) else []:
+            k = str(item or "").strip()
+            if k and k != primary and k not in out:
+                out.append(k)
+        return out
+    except Exception:
+        return []
 
 
 def client(timeout_ms: int = DEFAULT_TIMEOUT_MS, key: str = ""):
@@ -779,44 +795,50 @@ def call(contents, tier: str = FAST, config=None,
             print("[Gemini] nothing on this ladder can read a recording")
             return None
 
-    cl = None
-    tried = usable_rungs(ladder)
-    key_refused = False
-    for model in tried:
-        if key_refused and not model.startswith(PROVIDER_PREFIX):
-            continue                     # same key, same answer — a provider does not use it
-        try:
-            if model == LIVE:
-                reply = _live_call(contents, config, timeout_ms, resolved_key)
-                if reply is not None:
-                    return reply
-                raise RuntimeError("the Live turn came back empty")
-            if model.startswith(PROVIDER_PREFIX):
-                return _provider_call(model, contents, config, timeout_ms)
-            if cl is None:
-                cl = client(timeout_ms=timeout_ms, key=resolved_key)
-            kwargs = {"model": model, "contents": contents}
-            if config is not None:
-                kwargs["config"] = config
-            return cl.models.generate_content(**kwargs)
-        except Exception as e:
-            msg = str(e)
-            if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):
-                key_refused = True
-                print(f"[Gemini] the API key was refused — {msg[:120]}")
-            elif is_quota_error(msg):
-                _cool(model)
-                print(f"[Gemini] {model}: out of quota — skipping it for "
-                      f"{_COOLDOWN_SECONDS // 60} minutes")
-            elif is_gone_error(msg):
-                _cool(model, _GONE_SECONDS)
-                print(f"[Gemini] {model}: unavailable to this key — set aside")
-            elif is_unavailable_error(msg):
-                _cool(model, _UNAVAILABLE_SECONDS)
-                print(f"[Gemini] {model}: not answering — resting it for "
-                      f"{_UNAVAILABLE_SECONDS // 60} minutes")
-            else:
-                print(f"[Gemini] {model}: {type(e).__name__}: {msg[:140]}")
+    keys_to_try = [resolved_key] if key else ([resolved_key] + fallback_keys() if resolved_key else [])
+    for idx_k, active_key in enumerate(keys_to_try or [""]):
+        cl = None
+        tried = usable_rungs(ladder)
+        key_refused = False
+        quota_exhausted_all = False
+        for model in tried:
+            if key_refused and not model.startswith(PROVIDER_PREFIX):
+                continue                     # same key, same answer — a provider does not use it
+            try:
+                if model == LIVE:
+                    reply = _live_call(contents, config, timeout_ms, active_key)
+                    if reply is not None:
+                        return reply
+                    raise RuntimeError("the Live turn came back empty")
+                if model.startswith(PROVIDER_PREFIX):
+                    return _provider_call(model, contents, config, timeout_ms)
+                if cl is None:
+                    cl = client(timeout_ms=timeout_ms, key=active_key)
+                kwargs = {"model": model, "contents": contents}
+                if config is not None:
+                    kwargs["config"] = config
+                return cl.models.generate_content(**kwargs)
+            except Exception as e:
+                msg = str(e)
+                if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):
+                    key_refused = True
+                    print(f"[Gemini] the API key was refused — {msg[:120]}")
+                elif is_quota_error(msg):
+                    _cool(model)
+                    quota_exhausted_all = True
+                    print(f"[Gemini] {model}: out of quota — skipping it for "
+                          f"{_COOLDOWN_SECONDS // 60} minutes")
+                elif is_gone_error(msg):
+                    _cool(model, _GONE_SECONDS)
+                    print(f"[Gemini] {model}: unavailable to this key — set aside")
+                elif is_unavailable_error(msg):
+                    _cool(model, _UNAVAILABLE_SECONDS)
+                    print(f"[Gemini] {model}: not answering — resting it for "
+                          f"{_UNAVAILABLE_SECONDS // 60} minutes")
+                else:
+                    print(f"[Gemini] {model}: {type(e).__name__}: {msg[:140]}")
+        if not (key_refused or quota_exhausted_all) or idx_k + 1 >= len(keys_to_try):
+            break
     return None
 
 

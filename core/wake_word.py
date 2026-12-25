@@ -30,6 +30,7 @@ WAKE_MODEL = "hey_jarvis"
 DEFAULT_THRESHOLD = 0.5
 # Mic frames arrive at 16 kHz int16; this is just the detector's input rate.
 SAMPLE_RATE = 16000
+_IMPORT_LOCK = threading.Lock()
 
 
 def is_installed() -> bool:
@@ -52,8 +53,15 @@ def is_ready() -> bool:
     if not is_installed():
         return False
     try:
-        import openwakeword
-        models_dir = Path(openwakeword.__file__).resolve().parent / "resources" / "models"
+        import importlib.util
+        spec = importlib.util.find_spec("openwakeword")
+        if spec is None:
+            return False
+        locs = list(getattr(spec, "submodule_search_locations", None) or [])
+        pkg_dir = Path(locs[0]) if locs else (Path(spec.origin).resolve().parent if spec.origin else None)
+        if pkg_dir is None:
+            return False
+        models_dir = pkg_dir / "resources" / "models"
         if not models_dir.is_dir():
             return False
         has_wake = (any(models_dir.glob(f"{WAKE_MODEL}*.onnx"))
@@ -90,7 +98,9 @@ def install_and_download(logger: Callable[[str], None] = print,
         logger("Wake word: downloading models…")
         _tell("Wake word: downloading models…")
         try:
-            import openwakeword.utils as _u
+            with _IMPORT_LOCK:
+                import openwakeword  # noqa: F401
+                import openwakeword.utils as _u
             try:
                 _u.download_models([WAKE_MODEL])
             except TypeError:
@@ -136,7 +146,10 @@ class WakeWordDetector:
         if self._running:
             return True
         try:
-            from openwakeword.model import Model
+            with _IMPORT_LOCK:
+                import openwakeword  # noqa: F401
+                import openwakeword.utils  # noqa: F401
+                from openwakeword.model import Model
             self._model = Model(wakeword_models=[WAKE_MODEL], inference_framework="onnx")
         except Exception as e:
             self._logger(f"Wake word: could not load model — {e}")
