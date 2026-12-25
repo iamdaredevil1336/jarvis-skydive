@@ -84,12 +84,12 @@ _HEAD_MULT = 1.15     # ...with this much headroom above it
 # so a level test can never be passed. Time can: echo wobbles around its median
 # while a person talking holds above it, so such rooms hold the evidence longer.
 _UNRELIABLE_FLOOR = 0.22
-_BLOCKS_NORMAL = 5    # ~320 ms of sustained evidence
-_BLOCKS_NOISY = 12    # ~770 ms when the room is this hard
+_BLOCKS_NORMAL = 3    # ~190 ms of sustained speech to barge in fast on "Jarvis"
+_BLOCKS_NOISY = 5     # ~320 ms in reverberant/noisy rooms
 
 _FLOOR_WINDOW = 60    # blocks kept to characterise the room's echo
 _FLOOR_Q = 35         # percentile taken as "typical echo here"
-_WARMUP = 16          # blocks (~1 s) of listening before judging anyone
+_WARMUP = 6           # ~380 ms calibration so early "Jarvis" barge-in is never blocked
 _RELEARN_RUN = 28     # a 'voice' lasting this long means the room changed
 
 

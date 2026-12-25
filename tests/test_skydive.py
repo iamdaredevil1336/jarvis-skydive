@@ -3120,6 +3120,12 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertIn("status=done", res_wa_ok)
             self.assertIn("verified=true", res_wa_ok)
 
+        # 9) Fast "Jarvis" Voice Barge-In Thresholds
+        from core import echo as _echo_mod
+        self.assertLessEqual(_echo_mod._WARMUP, 6)
+        self.assertLessEqual(_echo_mod._BLOCKS_NORMAL, 3)
+        self.assertLessEqual(_echo_mod._BLOCKS_NOISY, 5)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

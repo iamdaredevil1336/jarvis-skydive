@@ -2417,6 +2417,15 @@ class JarvisLive:
                                 in_buf.append(txt)
                                 self._last_user_speech = time.monotonic()
                                 partial_in = " ".join(in_buf).strip()
+                                low_partial = partial_in.lower()
+                                asst_kw = (getattr(self, "_asst_name", "jarvis") or "jarvis").strip().lower()
+                                with self._speaking_lock:
+                                    currently_speaking = self._is_speaking
+                                if currently_speaking and (
+                                    asst_kw in low_partial
+                                    or any(w in low_partial.split() for w in ("stop", "wait", "quiet", "ruko", "cancel"))
+                                ):
+                                    self.interrupt()
                                 self._skydive.set_transcript(partial_in)
                                 route = self._speech_router.on_partial(
                                     partial_in,
