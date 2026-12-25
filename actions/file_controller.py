@@ -588,6 +588,36 @@ def open_folder(path: str, name: str = "") -> str:
         return f"Failed to open '{target}': {e}"
 
 
+def close_folder(name: str = "") -> str:
+    """Safely close open File Explorer folder window(s) without killing explorer.exe."""
+    if _OS != "Windows":
+        return "Closing individual folder windows is supported on Windows only."
+    target = (name or "").strip().lower()
+    closed: list[str] = []
+    try:
+        import win32con
+        import win32gui
+
+        def _enum_cb(hwnd, _extra):
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            if win32gui.GetClassName(hwnd) != "CabinetWClass":
+                return True
+            title = (win32gui.GetWindowText(hwnd) or "").strip()
+            if not target or target in title.lower():
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+                closed.append(title or "File Explorer")
+            return True
+
+        win32gui.EnumWindows(_enum_cb, None)
+    except Exception as e:
+        return f"Failed to close File Explorer window: {e}"
+
+    if not closed:
+        return f"No open File Explorer window matched '{name}'." if target else "No open File Explorer windows found."
+    return f"Closed File Explorer window(s): {', '.join(closed)}"
+
+
 def organize_desktop() -> str:
     type_map = {
         "Images":    {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".ico", ".heic"},
@@ -761,6 +791,9 @@ def file_controller(
         elif action in ("open", "open_folder"):
             return open_folder(path, name=name)
 
+        elif action in ("close", "close_folder"):
+            return close_folder(name=name or path)
+
         elif action == "organize_desktop":
             return organize_desktop()
 
@@ -777,13 +810,13 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages and OPENS files, folders, and subfolders: open, open_folder, list, create, delete, move, copy, rename, read, write, find, disk usage. Always use this (not open_app) when opening a folder or subfolder.",
+    "description": "Manages, OPENS, and CLOSES files, folders, and subfolders: open, close, open_folder, close_folder, list, create, delete, move, copy, rename, read, write, find, disk usage. Always use this (not open_app/close_app) when opening or closing a File Explorer folder or subfolder.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "open | open_folder | list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
+                "description": "open | close | open_folder | close_folder | list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
             },
             "path": {
                 "type": "STRING",

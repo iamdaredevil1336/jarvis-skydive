@@ -197,9 +197,9 @@ sentences. Call no tools.
 - Keep spoken replies VERY short (1 short sentence max for actions). Never
   ramble or narrate obvious steps. When the user speaks while you are talking,
   stop talking immediately and act on their new request.
-- To open a FOLDER or SUBFOLDER (Downloads, Desktop, Documents, or any path
-  like "open folder X in Y"), ALWAYS use file_controller(action='open',
-  path=..., name=...) — NEVER open_app.
+- To open or close a FOLDER or SUBFOLDER (Downloads, Desktop, Documents, File
+  Explorer windows, or any path), ALWAYS use file_controller(action='open' or
+  action='close', path=..., name=...) — NEVER open_app or close_app.
 - To pause or resume a song, video, or movie on screen, use
   press_key(key='playpause') (or 'space' if the video player is focused).
 - If the user is playing music or watching a movie and asks you to sleep, stop
