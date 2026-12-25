@@ -354,8 +354,51 @@ def find_best_move(fen: str, *, max_time_s: float = 1.6, max_depth: int = 4) -> 
     }
 
 
-def normalize_fen_board(fen_or_board: str, *, turn: str = "w") -> chess.Board | None:
-    """Repair common LLM FEN glitches and validate with python-chess."""
+def _normalize_dot_rows(rows: list[str]) -> str | None:
+    """Convert 8 visual rows of `.`/piece chars (e.g. 'r..k..r.') into clean FEN placement."""
+    if not isinstance(rows, list) or len(rows) != 8:
+        return None
+    fen_ranks: list[str] = []
+    for row in rows:
+        s = str(row or "").strip().replace(" ", "")
+        # Expand any digits inside row if model mixed FEN digits with dots
+        expanded: list[str] = []
+        for ch in s:
+            if ch in "12345678":
+                expanded.extend(["."] * int(ch))
+            elif ch in "pnbrqkPNBRQK":
+                expanded.append(ch)
+            else:
+                expanded.append(".")
+        if len(expanded) < 8:
+            expanded.extend(["."] * (8 - len(expanded)))
+        elif len(expanded) > 8:
+            expanded = expanded[:8]
+        out = ""
+        empty = 0
+        for cell in expanded:
+            if cell == ".":
+                empty += 1
+            else:
+                if empty:
+                    out += str(empty)
+                    empty = 0
+                out += cell
+        if empty:
+            out += str(empty)
+        fen_ranks.append(out)
+    return "/".join(fen_ranks)
+
+
+def normalize_fen_board(fen_or_board: Any, *, turn: str = "w", rows: list[str] | None = None) -> chess.Board | None:
+    """Repair common LLM FEN or 8x8 dot-row glitches and validate with python-chess."""
+    if rows:
+        grid_fen = _normalize_dot_rows(rows)
+        if grid_fen:
+            b_grid = normalize_fen_board(grid_fen, turn=turn)
+            if b_grid is not None:
+                return b_grid
+
     raw = str(fen_or_board or "").strip()
     if not raw:
         return None
@@ -381,6 +424,9 @@ def normalize_fen_board(fen_or_board: str, *, turn: str = "w") -> chess.Board | 
                     ones = 0
                 buf += ch
                 total += 1
+            elif ch in ".xX_H":  # occasional empty-square hallucination char
+                total += 1
+                ones += 1
         if ones > 0:
             buf += str(ones)
         if total != 8:
@@ -442,50 +488,79 @@ def _check_checkerboard_parity(gray: np.ndarray, cx: int, cy: int, size: int) ->
 
 
 def _detect_board_periodic_scan(gray: np.ndarray, gx: np.ndarray, gy: np.ndarray) -> tuple[int, int, int, int] | None:
-    """Contourless 1D periodic 8-interval comb detector for borderless chess boards."""
+    """Fast 9-line periodic lattice detector (handles real Chess.com/Lichess boards in ~40ms)."""
+    from scipy.ndimage import maximum_filter1d
+
     h, w = gray.shape[:2]
-    # Work at 0.5x scale for speed (<30 ms)
-    ds = 2 if min(w, h) >= 600 else 1
-    gxs = gx[::ds, ::ds].mean(axis=0)
-    gys = gy[::ds, ::ds].mean(axis=1)
-    ws, hs = len(gxs), len(gys)
-    min_side = max(120, int(min(ws, hs) * 0.28))
-    max_side = int(min(ws, hs) * 0.96)
-    if max_side <= min_side:
+    if h < 180 or w < 180:
         return None
 
-    # Find strong periodic X and Y grid alignments over candidate board sizes
-    best_x_cand: list[tuple[float, int, int]] = []
-    step_s = max(6, (max_side - min_side) // 28)
-    for side in range(min_side, max_side + 1, step_s):
-        offsets = np.round(np.arange(0, 9) * (side / 8.0)).astype(int)
-        # Comb score across all starting positions in 4px strides
-        bx_score = -1.0
-        bx_pos = 0
-        for x0 in range(0, ws - side, 4):
-            sc = float(gxs[x0 + offsets].sum())
-            if sc > bx_score:
-                bx_score = sc
-                bx_pos = x0
-        by_score = -1.0
-        by_pos = 0
-        for y0 in range(0, hs - side, 4):
-            sc = float(gys[y0 + offsets].sum())
-            if sc > by_score:
-                by_score = sc
-                by_pos = y0
-        best_x_cand.append((bx_score + by_score, bx_pos, by_pos, side))
+    dh = np.abs(np.diff(gray.astype(np.int16), axis=1))
+    dv = np.abs(np.diff(gray.astype(np.int16), axis=0))
+    chits = (dh > 14).sum(axis=0).astype(np.float32)
+    rhits = (dv > 14).sum(axis=1).astype(np.float32)
 
-    best_x_cand.sort(key=lambda t: -t[0])
-    top_rect: tuple[int, int, int, int] | None = None
-    top_parity = 12.0  # minimum light/dark square corner contrast
-    for _sc, x0s, y0s, sides in best_x_cand[:8]:
-        rx, ry, rs = x0s * ds, y0s * ds, sides * ds
-        parity = _check_checkerboard_parity(gray, rx, ry, rs)
-        if parity > top_parity:
-            top_parity = parity
-            top_rect = (rx, ry, rs, rs)
-    return top_rect
+    c_max = maximum_filter1d(chits, size=5)
+    r_max = maximum_filter1d(rhits, size=5)
+
+    c_peaks_all = np.where((chits == c_max) & (chits > h * 0.13))[0]
+    r_peaks_all = np.where((rhits == r_max) & (rhits > w * 0.09))[0]
+
+    # Keep top ~26 strongest peaks sorted by x/y coordinate for O(1) speed
+    if len(c_peaks_all) > 26:
+        idx = np.argsort(chits[c_peaks_all])[-26:]
+        c_peaks = np.sort(c_peaks_all[idx])
+    else:
+        c_peaks = c_peaks_all
+    if len(r_peaks_all) > 28:
+        idx = np.argsort(rhits[r_peaks_all])[-28:]
+        r_peaks = np.sort(r_peaks_all[idx])
+    else:
+        r_peaks = r_peaks_all
+
+    if len(c_peaks) < 6 or len(r_peaks) < 6:
+        return None
+
+    best: tuple[int, int, int, int] | None = None
+    best_sc = -1.0
+    max_step = min(w, h) / 7.6
+
+    for i in range(len(c_peaks)):
+        for j in range(i + 1, min(len(c_peaks), i + 8)):
+            step = float(c_peaks[j] - c_peaks[i])
+            if step < 26 or step > max_step:
+                continue
+            board_s = int(round(step * 8))
+            for shift in (0, 1):
+                x0 = int(round(c_peaks[i] - shift * step))
+                if x0 < -4 or x0 + board_s > w + 4:
+                    continue
+                pts_x = [int(round(x0 + m * step)) for m in range(9)]
+                cx_hits = sum(1 for px in pts_x if 0 <= px < w - 1 and c_max[px] > h * 0.12)
+                if cx_hits < 6:
+                    continue
+                cx_sc = sum(float(c_max[min(w - 2, max(0, px))]) for px in pts_x[1:8])
+
+                # Find matching top edge y0 among r_peaks matching this exact step
+                for ri in range(len(r_peaks)):
+                    for r_shift in (0, 1, 2):
+                        y0 = int(round(r_peaks[ri] - r_shift * step))
+                        if y0 < -4 or y0 + board_s > h + 4:
+                            continue
+                        pts_y = [int(round(y0 + m * step)) for m in range(9)]
+                        ry_hits = sum(1 for py in pts_y if 0 <= py < h - 1 and r_max[py] > w * 0.09)
+                        if ry_hits < 6:
+                            continue
+                        ry_sc = sum(float(r_max[min(h - 2, max(0, py))]) for py in pts_y[1:8])
+                        sc = cx_sc + ry_sc
+                        if sc > best_sc:
+                            rx = max(0, min(w - board_s, x0))
+                            ry = max(0, min(h - board_s, y0))
+                            parity = _check_checkerboard_parity(gray, rx, ry, board_s)
+                            if parity >= 10.0:
+                                best_sc = sc
+                                best = (rx, ry, board_s, board_s)
+    return best
 
 
 def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
@@ -502,10 +577,15 @@ def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
         if h < 180 or w < 180:
             return None
 
+        # Pass 1: fast 9-line periodic lattice detector (handles real Chess.com/Lichess cleanly)
+        lattice = _detect_board_periodic_scan(gray, None, None)
+        if lattice is not None:
+            return lattice
+
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
-        # Pass 1: contour candidates verified by 9-line spacing + checkerboard parity
+        # Pass 2: contour fallback for isolated/simple rendered boards
         edges = np.clip((gx + gy) * 0.5, 0, 255).astype(np.uint8)
         _, bw = cv2.threshold(edges, 26, 255, cv2.THRESH_BINARY)
         contours, _ = cv2.findContours(bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
@@ -558,11 +638,7 @@ def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
                         best_score = score
                         best_rect = (cx, cy, rcw, rch)
 
-        if best_rect is not None:
-            return best_rect
-
-        # Pass 2: contourless comb-filter scan (handles borderless / rounded-edge boards)
-        return _detect_board_periodic_scan(gray, gx, gy)
+        return best_rect
     except Exception:
         return None
 

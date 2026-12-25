@@ -320,7 +320,8 @@ _MODE_ALIASES = {
 
 
 def normalize_skydive_mode(mode: str | None) -> str:
-    raw = str(mode or "off").strip().lower().replace(" ", "_")
+    raw = str(mode or "off").strip().lower()
+    raw = re.sub(r"^mode\s*[:=]\s*", "", raw).replace(" ", "_")
     raw = _MODE_ALIASES.get(raw, raw)
     return raw if raw in SKYDIVE_MODES else "off"
 

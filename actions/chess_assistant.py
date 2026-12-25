@@ -277,8 +277,24 @@ def _detect_board_bounds_vision(img: Any, mon_log: tuple[int, int, int, int]) ->
     return (lx, ly, lw, lh), side
 
 
+def _focus_open_chess_window() -> bool:
+    """If a Chrome or desktop window with 'chess'/'lichess' is open behind other windows, bring it forward."""
+    try:
+        from core import app_adapters, screenact
+        wins = app_adapters._find_chrome_windows() if hasattr(app_adapters, "_find_chrome_windows") else []
+        for hwnd, title, _rect in wins:
+            tl = (title or "").lower()
+            if any(k in tl for k in ("chess.com", "lichess", "play chess", "chess")):
+                if hasattr(screenact, "_win_focus_hwnd") and screenact._win_focus_hwnd(int(hwnd)):
+                    time.sleep(0.22)
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def _get_or_detect_board(*, force: bool = False, bottom_override: str = "", img_ctx=None) -> tuple[tuple[int, int, int, int] | None, str, str]:
-    """Return `(rect, bottom_side, error)` using CDP -> cache -> OpenCV (0 API calls!) -> Vision fallback."""
+    """Return `(rect, bottom_side, error)` using CDP -> cache -> OpenCV (0 API calls!) -> Chess-window focus -> Vision fallback."""
     cdp = _detect_board_via_cdp()
     if cdp is not None:
         rect = cdp["rect"]
@@ -293,6 +309,9 @@ def _get_or_detect_board(*, force: bool = False, bottom_override: str = "", img_
 
     img, _pm, mon_log = img_ctx or _capture_screen_pil()
     cv_rect = chess_engine.detect_board_opencv(img)
+    if cv_rect is None and _focus_open_chess_window():
+        img, _pm, mon_log = _capture_screen_pil()
+        cv_rect = chess_engine.detect_board_opencv(img)
     if cv_rect is not None:
         log_rect = _phys_rect_to_logical(cv_rect, img.size, mon_log)
         if bottom_override:
@@ -347,11 +366,12 @@ def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: b
         labeled = chess_engine.annotate_board_crop(crop, bottom_side=side)
 
         prompt = (
-            f"Read this chess board image carefully (rim shows files & ranks; current assumption bottom_side={side}).\n"
-            "1) Verify whether White pieces or Black pieces are at the bottom ('bottom_side').\n"
-            "2) Transcribe all 8 ranks from rank 8 down to rank 1 into 'fen_board' (White=PNBRQK, Black=pnbrqk, digits 1-8 for empty squares).\n"
-            "3) Also give your best move ('best_from', 'best_to', 'san', 'reason') for the player at the bottom.\n"
-            'Return ONLY valid JSON: {"bottom_side": "white"|"black", "turn": "w"|"b", "fen_board": "...", '
+            f"Read this sharp chess board image carefully (rim labels show files & ranks; bottom_side={side}).\n"
+            "Return 'rows': an array of EXACTLY 8 strings from rank 8 down to rank 1, where each string has EXACTLY 8 characters "
+            "(White=PNBRQK uppercase, Black=pnbrqk lowercase, '.'=empty square — e.g. 'rnbqkbnr', '........', 'R..QRK..').\n"
+            "CRITICAL: Verify EVERY piece including BOTH Kings: there MUST be 1 White King ('K') and 1 Black King ('k'). Do not confuse a King with a Queen or Rook.\n"
+            "Also include your best move ('best_from', 'best_to', 'san', 'reason') for the player at the bottom.\n"
+            'Return ONLY valid JSON: {"bottom_side": "white"|"black", "turn": "w"|"b", "rows": ["...", ...], '
             '"best_from": "e2", "best_to": "e4", "san": "e4", "reason": "one short sentence"}'
         )
         resp = gemini.call([prompt, labeled], tier=gemini.FAST, timeout_ms=16_000)
@@ -367,7 +387,11 @@ def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: b
             turn_char = "b" if side == "black" else "w"
         _BOARD_CACHE["bottom_side"] = side
 
-        board_obj = chess_engine.normalize_fen_board(str(data.get("fen_board") or ""), turn=turn_char)
+        board_obj = chess_engine.normalize_fen_board(
+            str(data.get("fen_board") or ""),
+            turn=turn_char,
+            rows=data.get("rows") if isinstance(data.get("rows"), list) else None,
+        )
 
     if board_obj is not None:
         _BOARD_CACHE["last_fen"] = board_obj.fen()
@@ -431,6 +455,21 @@ def _resolve_squares_smart(move: str = "", from_sq: str = "", to_sq: str = "", *
     return None
 
 
+def _focus_board_window(cx: int, cy: int) -> None:
+    """Bring the window under `(cx, cy)` (e.g. Chrome or desktop Chess app) to foreground before clicking."""
+    try:
+        from core import screenact, screenview
+        pid = screenview.window_pid_at(int(cx), int(cy))
+        if pid and not screenview.is_own_pid(pid):
+            hwnd = screenact._win_root_hwnd_at(int(cx), int(cy)) if hasattr(screenact, "_win_root_hwnd_at") else 0
+            fg, _ = screenact._win_fg_state() if hasattr(screenact, "_win_fg_state") else (0, "")
+            if hwnd and hwnd != fg:
+                screenact._win_focus_hwnd(hwnd)
+                time.sleep(0.14)
+    except Exception:
+        pass
+
+
 def move_piece(
     from_square: str,
     to_square: str,
@@ -440,7 +479,7 @@ def move_piece(
     force_redetect: bool = False,
     promotion: str = "q",
 ) -> dict[str, Any]:
-    """Move a chess piece accurately on screen using pixel-verified click -> auto-drag fallback."""
+    """Move a chess piece accurately on screen using foreground focus + pixel-verified click -> auto-drag fallback."""
     from core import action_logger, screenact
 
     pair = parse_move_squares(from_sq=from_square, to_sq=to_square)
@@ -454,6 +493,7 @@ def move_piece(
 
     fx, fy = square_to_point(f_sq, rect, bottom_side=side)
     tx, ty = square_to_point(t_sq, rect, bottom_side=side)
+    _focus_board_window(fx, fy)
     sq_rad = max(12, min(28, int(min(rect[2], rect[3]) // 18)))
 
     ctrl = None

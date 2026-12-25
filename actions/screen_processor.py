@@ -69,9 +69,9 @@ def _get_os() -> str:
     return _load_config().get("os_system", "windows").lower()
 
 
-_IMG_MAX_W = 1280
-_IMG_MAX_H = 720
-_JPEG_Q    = 82
+_IMG_MAX_W = 1600
+_IMG_MAX_H = 1000
+_JPEG_Q    = 86
 
 
 def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]:
@@ -80,7 +80,7 @@ def _compress(img_bytes: bytes, source_format: str = "PNG") -> tuple[bytes, str]
 
     try:
         img = PIL.Image.open(io.BytesIO(img_bytes)).convert("RGB")
-        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.BILINEAR)
+        img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.Resampling.LANCZOS)
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
         return buf.getvalue(), "image/jpeg"
@@ -94,11 +94,32 @@ def _capture_screen() -> tuple[bytes, str]:
     if not _MSS:
         raise RuntimeError("mss is not installed. Run: pip install mss")
 
+    try:
+        from core import platform_support, screenview
+        from core.skydive import primary_logical_rect
+        from core.skydive_planner import mask_own_windows
+        platform_support.ensure_dpi_awareness()
+    except Exception:
+        mask_own_windows = None
+
     with mss.mss() as sct:
         monitors = sct.monitors          # [0] = all combined, [1..n] = real screens
         target   = monitors[1] if len(monitors) > 1 else monitors[0]
         shot     = sct.grab(target)
-        png      = mss.tools.to_png(shot.rgb, shot.size)
+        if _PIL and mask_own_windows is not None:
+            try:
+                img = PIL.Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                mon_log = primary_logical_rect()
+                px_per_log = float(shot.size[0]) / float(max(1, mon_log[2]))
+                mon_d = {"left": mon_log[0], "top": mon_log[1], "width": mon_log[2], "height": mon_log[3]}
+                img, _ = mask_own_windows(img, mon_d, px_per_logical=px_per_log, own_rects=screenview.own_window_rects())
+                img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)
+                return buf.getvalue(), "image/jpeg"
+            except Exception:
+                pass
+        png = mss.tools.to_png(shot.rgb, shot.size)
 
     return _compress(png, "PNG")
 

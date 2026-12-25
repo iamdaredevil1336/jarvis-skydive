@@ -1952,11 +1952,14 @@ class JarvisLive:
             elif name == "screen_process":
                 import time as _t_mod
                 _now = _t_mod.monotonic()
-                _cooldown = 4.0  # seconds — covers echo window after speaking ends
+                _cooldown = 1.2
+                # Auto-reset stuck _vision_busy after 8s so screen seeing never deadlocks
+                if self._vision_busy and (_now - self._vision_last_time) > 8.0:
+                    self._vision_busy = False
                 if self._vision_busy or (_now - self._vision_last_time) < _cooldown:
                     _wait = max(0, _cooldown - (_now - self._vision_last_time))
                     print(f"[Vision] ⏳ Cooldown active ({_wait:.1f}s remaining) — ignoring duplicate call")
-                    result = "Vision is still processing the previous request. I will not call this again."
+                    result = "Vision is still processing the previous request. Wait a moment."
                 else:
                     self._vision_busy      = True
                     self._vision_last_time = _now
@@ -1970,14 +1973,22 @@ class JarvisLive:
                         _stall = "camera"
                     else:
                         img_b, mime_t = await loop.run_in_executor(None, _capture_screen)
+                        screen_ctx = ""
+                        try:
+                            from core import perception
+                            info = await loop.run_in_executor(None, lambda: perception.read_screen_text(max_lines=25, allow_ocr=False))
+                            if info.get("app") or info.get("title"):
+                                screen_ctx = f"\n[ACTIVE WINDOW: {info.get('app','')} | {info.get('title','')}]"
+                                lines_txt = "\n".join(str(x) for x in (info.get("lines") or [])[:15])
+                                if lines_txt:
+                                    screen_ctx += f"\n[VISIBLE UI TEXT]:\n{lines_txt}"
+                        except Exception:
+                            pass
+                        if screen_ctx:
+                            user_text = f"{user_text}{screen_ctx}"
                         print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
                         _stall = "screen"
                     self._pending_vision = (img_b, mime_t, user_text, angle)
-                    # The image is attached to this same exchange, so there is
-                    # nothing to stall for and nothing to announce. Asking for an
-                    # acknowledgement here is what produced two spoken answers —
-                    # the model filled that turn by answering the question from
-                    # imagination, then answered it again once it could see.
                     result = (
                         f"[VISION_ACTIVE] {_stall.capitalize()} captured and attached to this "
                         f"same exchange. Do not acknowledge and do not answer yet — the image "
@@ -2061,7 +2072,8 @@ class JarvisLive:
                         "response": None, "session_memory": None}
                 _screen_task_tools = {
                     "skydive_control", "computer_control", "browser_control",
-                    "open_app", "youtube_video", "move", "click",
+                    "open_app", "youtube_video", "chess_assistant", "window_manager",
+                    "file_controller", "move", "click",
                     "double_click", "drag", "scroll", "type_text",
                     "press_key", "read_screen",
                 }

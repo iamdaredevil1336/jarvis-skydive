@@ -3178,6 +3178,10 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertEqual(mv_e4.uci(), "e2e4")
         self.assertEqual(mv_nf3.uci(), "g1f3")
 
+        from core.skydive import normalize_skydive_mode
+        self.assertEqual(normalize_skydive_mode("mode:auto"), "auto")
+        self.assertEqual(normalize_skydive_mode("mode=drive"), "act")
+
         from PIL import Image, ImageDraw
         c_img = Image.new("RGB", (900, 620), (45, 43, 40))
         d_img = ImageDraw.Draw(c_img)
