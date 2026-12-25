@@ -538,6 +538,56 @@ def get_disk_usage(path: str = "home") -> str:
         return f"Could not get disk usage: {e}"
 
 
+def open_folder(path: str, name: str = "") -> str:
+    """Open a folder, subfolder, or file in the OS file manager."""
+    target = _resolve_path(path)
+    if name:
+        candidate = target / name
+        if candidate.exists():
+            target = candidate
+        elif target.is_dir():
+            # Case-insensitive direct subfolder match
+            low = name.strip().lower()
+            for child in target.iterdir():
+                if child.name.lower() == low:
+                    target = child
+                    break
+            else:
+                # Search up to 2 levels deep for a matching subfolder
+                found = None
+                for root_dir, dirs, _files in os.walk(target):
+                    depth = Path(root_dir).relative_to(target).parts
+                    if len(depth) >= 2:
+                        dirs[:] = []
+                        continue
+                    for d in dirs:
+                        if d.lower() == low:
+                            found = Path(root_dir) / d
+                            break
+                    if found:
+                        break
+                if found is not None:
+                    target = found
+                else:
+                    return f"Folder not found: '{name}' in {target}"
+    if not _is_safe_path(target):
+        return f"Access denied outside home directory: {target}"
+    if not target.exists():
+        return f"Path does not exist: {target}"
+    try:
+        if _OS == "Windows":
+            os.startfile(str(target))
+        elif _OS == "Darwin":
+            import subprocess
+            subprocess.Popen(["open", str(target)])
+        else:
+            import subprocess
+            subprocess.Popen(["xdg-open", str(target)])
+        return f"Opened: {target}"
+    except Exception as e:
+        return f"Failed to open '{target}': {e}"
+
+
 def organize_desktop() -> str:
     type_map = {
         "Images":    {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".svg", ".ico", ".heic"},
@@ -708,6 +758,9 @@ def file_controller(
         elif action == "disk_usage":
             return get_disk_usage(path)
 
+        elif action in ("open", "open_folder"):
+            return open_folder(path, name=name)
+
         elif action == "organize_desktop":
             return organize_desktop()
 
@@ -724,13 +777,13 @@ def file_controller(
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "file_controller",
-    "description": "Manages files and folders: list, create, delete, move, copy, rename, read, write, find, disk usage.",
+    "description": "Manages and OPENS files, folders, and subfolders: open, open_folder, list, create, delete, move, copy, rename, read, write, find, disk usage. Always use this (not open_app) when opening a folder or subfolder.",
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
+                "description": "open | open_folder | list | create_file | create_folder | delete | move | copy | rename | read | write | find | largest | disk_usage | organize_desktop | info"
             },
             "path": {
                 "type": "STRING",
