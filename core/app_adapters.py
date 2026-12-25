@@ -1614,17 +1614,208 @@ class UnknownAppAdapter(BaseDesktopAdapter):
     app_query = ""
 
 
+class WhatsAppAdapter(BaseDesktopAdapter):
+    name = "whatsapp"
+    app_query = "whatsapp"
+
+    def search(self, query: str, *, submit: bool = True, clear_first: bool = True) -> dict[str, Any]:
+        return search_in_app(query=query, app_name="WhatsApp", submit=submit, clear_first=clear_first)
+
+
+# Data-driven universal desktop app search profiles: UIA labels + fallback shortcuts.
+_APP_SEARCH_PROFILES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (
+    (("whatsapp",), ("Search or start new chat", "Search or start a new chat", "Search", "Filter chats"), ("ctrl+f", "ctrl+k")),
+    (("telegram",), ("Search", "Filter"), ("ctrl+f", "ctrl+k")),
+    (("discord",), ("Find or start a conversation", "Search", "Quick Switcher"), ("ctrl+k", "ctrl+f")),
+    (("slack", "teams"), ("Search", "Jump to", "Find"), ("ctrl+k", "ctrl+g", "ctrl+f")),
+    (("spotify", "music"), ("What do you want to play?", "Search", "Filter"), ("ctrl+k", "ctrl+l", "ctrl+f")),
+    (("explorer", "cabinet", "file manager"), ("Search", "Search Home", "Search Downloads", "Search This PC"), ("ctrl+f", "ctrl+e")),
+    (("vscode", "vs code", "code.exe", "visual studio code"), ("Search", "Type the name of a file"), ("ctrl+shift+f", "ctrl+p")),
+    (("setting", "systemsettings", "ms-settings"), ("Find a setting", "Search"), ("ctrl+f",)),
+    (("notepad",), ("Find", "Search"), ("ctrl+f",)),
+)
+
+
+def _rect_of_active_window() -> tuple[int, int, int, int] | None:
+    if platform.system() != "Windows":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+        from core import platform_support, screenview
+
+        platform_support.ensure_dpi_awareness()
+        scale = float(screenview._physical_to_logical() or 1.0)
+        u32 = ctypes.WinDLL("user32", use_last_error=False)
+        hwnd = int(u32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return None
+        rc = wintypes.RECT()
+        if not u32.GetWindowRect(hwnd, ctypes.byref(rc)):
+            return None
+        return (
+            int(round(rc.left * scale)),
+            int(round(rc.top * scale)),
+            int(round(rc.right * scale)),
+            int(round(rc.bottom * scale)),
+        )
+    except Exception:
+        return None
+
+
+def search_in_app(
+    query: str,
+    *,
+    app_name: str = "",
+    submit: bool = True,
+    clear_first: bool = True,
+) -> dict[str, Any]:
+    """Universal desktop search across WhatsApp and any Windows app via UIA + shortcuts."""
+    from core import action_logger, screenact, screenview
+
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": False, "error": "Search query is empty."}
+
+    target_app = str(app_name or "").strip()
+    low_app = target_app.lower()
+
+    # Delegate Chrome / YouTube to ChromeAdapter / YouTubeAdapter for highest reliability.
+    if "youtube" in low_app:
+        res = _YOUTUBE.search_results(q)
+        return {"ok": bool(res.get("ok")), "app": "YouTube", "method": "youtube_adapter", **res}
+    if any(k in low_app for k in ("chrome", "google chrome")):
+        res = _CHROME.search_desktop(q)
+        return {"ok": bool(res.get("ok")), "app": "Chrome", "method": "chrome_desktop", **res}
+
+    if target_app:
+        screenact.focus_app(target_app)
+        time.sleep(0.22)
+
+    view = None
+    try:
+        view = screenview.look(budget_s=1.4, allow_ocr=True, fuse_ocr=True)
+    except TypeError:
+        view = screenview.look(budget_s=1.4, allow_ocr=True)
+    except Exception:
+        view = None
+
+    active_app = target_app or (getattr(view, "app", "") if view is not None else "") or ""
+    active_title = (getattr(view, "title", "") if view is not None else "") or ""
+    combo = f"{low_app} {active_app} {active_title}".lower()
+
+    hints: list[str] = []
+    shortcuts: list[str] = []
+    for keys, h_list, s_list in _APP_SEARCH_PROFILES:
+        if any(k in combo for k in keys):
+            hints.extend(h_list)
+            shortcuts.extend(s_list)
+            break
+    hints.extend(["Search", "Find", "Filter", "Search or start", "Type to search"])
+    for sc in ("ctrl+f", "ctrl+k"):
+        if sc not in shortcuts:
+            shortcuts.append(sc)
+
+    win_rect = _rect_of_active_window()
+
+    # 1) Try locating an editable UIA / OCR search input cleanly with the AI cursor.
+    chosen = None
+    if view is not None:
+        seen_h: set[str] = set()
+        for h in hints:
+            hl = h.lower()
+            if hl in seen_h:
+                continue
+            seen_h.add(hl)
+            hits = (
+                view.find(h, roles=("textbox", "searchbox", "combobox"), limit=6)
+                or view.find(h, interactable_only=True, limit=4)
+            )
+            in_win = [e for e in hits if _rect_contains(win_rect, *_el_center(e))]
+            if in_win:
+                chosen = in_win[0]
+                break
+
+        # Top-bar fallback edit control inside the active window (common across desktop apps).
+        if chosen is None:
+            top_limit = (win_rect[1] + 240) if win_rect else 260
+            for el in getattr(view, "elements", []) or []:
+                role = str(getattr(el, "role", "") or "").lower()
+                if role not in ("textbox", "searchbox", "combobox"):
+                    continue
+                if getattr(el, "protected", False):
+                    continue
+                cx, cy = _el_center(el)
+                if _rect_contains(win_rect, cx, cy) and cy <= top_limit and getattr(el, "width", 0) >= 80:
+                    chosen = el
+                    break
+
+    ctrl = _ctrl_begin(settle_s=0.8)
+    try:
+        if chosen is not None:
+            cx, cy = _el_center(chosen)
+            _notify_ai_cursor(cx, cy, label=f"Search: {q[:18]}", duration_ms=260)
+            res = screenact.type_text(q, target=chosen, clear_first=clear_first)
+            if getattr(res, "ok", False):
+                if submit:
+                    time.sleep(0.08)
+                    screenact.press("enter")
+                action_logger.log_action(
+                    "search_in_app", x=cx, y=cy, origin="uia", target=f"{active_app}:{q}",
+                    ok=True, verified=True, detail=f"hint={getattr(chosen, 'name', '')!r}",
+                )
+                return {
+                    "ok": True,
+                    "app": active_app or target_app or "active",
+                    "query": q,
+                    "method": "uia_cursor_click",
+                    "point": (cx, cy),
+                }
+
+        # 2) Fallback: trigger standard app search shortcut (e.g. Ctrl+F / Ctrl+K) and verify editable focus.
+        for sc in shortcuts:
+            screenact.press(sc)
+            time.sleep(0.18)
+            editable = screenact._focused_is_editable() if hasattr(screenact, "_focused_is_editable") else None
+            if editable is False:
+                continue
+            if clear_first:
+                screenact.press("ctrl+a")
+                screenact.press("delete")
+            if win_rect:
+                _notify_ai_cursor(win_rect[0] + 220, win_rect[1] + 100, label=f"Search: {q[:18]}", duration_ms=240)
+            r = screenact.type_text(q)
+            if getattr(r, "ok", False):
+                if submit:
+                    time.sleep(0.08)
+                    screenact.press("enter")
+                action_logger.log_action(
+                    "search_in_app", origin=f"shortcut:{sc}", target=f"{active_app}:{q}",
+                    ok=True, verified=(editable is True), detail=f"shortcut={sc}",
+                )
+                return {
+                    "ok": True,
+                    "app": active_app or target_app or "active",
+                    "query": q,
+                    "method": f"shortcut:{sc}",
+                }
+        return {"ok": False, "error": f"Could not find or focus search bar in {active_app or 'active app'}."}
+    finally:
+        _ctrl_end(ctrl)
+
+
 _EXPLORER = FileExplorerAdapter()
 _VSCODE = VSCodeAdapter()
 _SETTINGS = WindowsSettingsAdapter()
 _NOTEPAD = NotepadAdapter()
 _WORD = MicrosoftWordAdapter()
 _TASKMGR = TaskManagerAdapter()
+_WHATSAPP = WhatsAppAdapter()
 _UNKNOWN = UnknownAppAdapter()
 
 
 def list_adapters() -> list[str]:
-    return ["chrome", "youtube", "explorer", "vscode", "settings", "notepad", "word", "taskmgr", "unknown"]
+    return ["chrome", "youtube", "whatsapp", "explorer", "vscode", "settings", "notepad", "word", "taskmgr", "unknown"]
 
 
 def get_adapter(name_or_app: str) -> Any:
@@ -1633,6 +1824,8 @@ def get_adapter(name_or_app: str) -> Any:
         return _YOUTUBE
     if "chrome" in key:
         return _CHROME
+    if any(k in key for k in ("whatsapp", "wapp")):
+        return _WHATSAPP
     if any(k in key for k in ("explorer", "cabinet", "file manager", "this pc")):
         return _EXPLORER
     if any(k in key for k in ("vscode", "vs code", "code.exe", "visual studio code")):

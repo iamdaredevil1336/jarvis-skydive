@@ -245,6 +245,7 @@ class SkydiveAnnotationOverlay(QWidget):
             except Exception:
                 dl, dt, dw, dh = self._desktop_rect
                 sx, sy = float(dl + dw // 2), float(dt + 24)
+        lbl = str(payload.get("label") or "").strip()[:36]
         self._ai_cursor = {
             "from_x": sx,
             "from_y": sy,
@@ -256,8 +257,9 @@ class SkydiveAnnotationOverlay(QWidget):
             "dur_s": dur_s,
             "expires": float("inf") if persistent else (now + dur_s + ttl_s),
             "persistent": persistent,
-            "label": str(payload.get("label") or "").strip()[:36],
+            "label": lbl,
             "color": str(payload.get("color") or "green"),
+            "pulse_until": (now + dur_s + 0.04) if lbl.upper() not in ("", "DRIVE", "ACT", "AUTO", "BACKGROUND") else 0.0,
         }
         self._sync_geometry()
         if not self.isVisible():
@@ -376,7 +378,8 @@ class SkydiveAnnotationOverlay(QWidget):
             if not self._ai_cursor.get("persistent", False) and self._ai_cursor["expires"] <= now:
                 self._ai_cursor = None
             else:
-                cursor_flying = now < (self._ai_cursor["start"] + self._ai_cursor["dur_s"] + 0.05)
+                pulse_end = float(self._ai_cursor.get("pulse_until") or 0.0)
+                cursor_flying = now < max(self._ai_cursor["start"] + self._ai_cursor["dur_s"] + 0.05, pulse_end)
         want_ms = 30 if cursor_flying else 200
         if self._tick.interval() != want_ms:
             self._tick.setInterval(want_ms)
@@ -480,6 +483,14 @@ class SkydiveAnnotationOverlay(QWidget):
             p.setPen(QPen(with_alpha(ccol, 0.92 * pulse), 2.2))
             p.setBrush(with_alpha(ccol, 0.16))
             p.drawEllipse(QPoint(int(px_pos), int(py_pos)), 17, 17)
+            pulse_until = float(cur.get("pulse_until") or 0.0)
+            arrive_t = cur["start"] + cur["dur_s"]
+            if arrive_t <= now <= pulse_until:
+                prog = (now - arrive_t) / max(0.02, pulse_until - arrive_t)
+                rad = int(14 + 20 * prog)
+                p.setPen(QPen(with_alpha(ccol, max(0.10, 0.85 * (1.0 - prog))), 2.4))
+                p.setBrush(Qt.BrushStyle.NoBrush)
+                p.drawEllipse(QPoint(int(px_pos), int(py_pos)), rad, rad)
 
             arrow = QPolygonF([
                 QPointF(px_pos, py_pos),

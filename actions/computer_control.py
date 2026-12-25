@@ -355,7 +355,7 @@ def _smart_type(text: str, clear_first: bool = True, *, target=None, sensitive: 
     return f"Smart-typed: {txt[:60]}{'…' if len(txt) > 60 else ''}"
 
 
-def _notify_cursor(x: int | None, y: int | None, label: str, duration_ms: int = 160) -> None:
+def _notify_cursor(x: int | None, y: int | None, label: str, duration_ms: int = 240) -> None:
     try:
         from actions.skydive_control import show_cursor_at
         from core.skydive import get_cursor_pos
@@ -380,11 +380,8 @@ def _skydive_guard_begin() -> None:
 
 def _skydive_guard_end(pos: tuple[int, int] | None = None) -> None:
     try:
-        from core import screenact
         from actions.skydive_control import get_controller
         from core.skydive import get_cursor_pos
-        if getattr(screenact, "PRESERVE_PERSONAL_CURSOR", False):
-            pos = get_cursor_pos()
         get_controller().end_ai_action(cursor_pos=pos if pos is not None else get_cursor_pos())
     except Exception:
         pass
@@ -1252,6 +1249,30 @@ def computer_control(
         if action == "focus_window":
             return _focus_window(params.get("title", ""))
 
+        if action in ("search_app", "app_search", "find_in_app"):
+            query = str(params.get("text") or params.get("query") or params.get("target_text") or "").strip()
+            app_name = str(params.get("app_name") or "").strip()
+            submit = bool(params.get("submit", True))
+            if not query:
+                return outcome.failed("computer_control", "search_app requires text/query")
+            from core import app_adapters
+            res = app_adapters.search_in_app(
+                query=query,
+                app_name=app_name,
+                submit=submit,
+                clear_first=bool(params.get("clear_first", True)),
+            )
+            if res.get("ok"):
+                return outcome.done(
+                    "computer_control",
+                    action="search_app",
+                    app=res.get("app", app_name or "active"),
+                    query=query,
+                    method=res.get("method", "uia"),
+                    verified=True,
+                )
+            return outcome.failed("computer_control", res.get("error") or f"search_app failed in {app_name or 'active app'}")
+
         if action in ("cancel", "dismiss", "close_popup"):
             hint = str(params.get("target_text") or params.get("description") or "").strip()
             el = None
@@ -1301,7 +1322,8 @@ TOOL = {
     "name": "computer_control",
     "description": (
         "Direct always-available computer control: click, double_click, right_click, "
-        "move, drag, scroll, type, smart_type, press, hotkey, dismiss/cancel popups, "
+        "move, drag, scroll, type, smart_type, press, hotkey, search_app (search inside "
+        "WhatsApp, Spotify, Explorer, VS Code, Settings, or any desktop app), dismiss/cancel popups, "
         "screenshots, UI element lookup, and CLOSE an application. Always works even when Skydive HUD is OFF, "
         "and visibly displays JARVIS's cursor. Typing sends exact Unicode text "
         "(including newlines and symbols) and auto-focuses the target field/app when "
@@ -1326,7 +1348,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | dismiss | cancel | close_popup | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | search_app | dismiss | cancel | close_popup | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
             },
             "app_name": {
                 "type": "STRING",

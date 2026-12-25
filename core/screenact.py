@@ -97,9 +97,9 @@ pyperclip = LazyModule("pyperclip")
 # waits that the input stack itself needs, and making them generous here would
 # be paying twice.
 # ---------------------------------------------------------------------------
-MOVE_S = 0.10          # cursor travel, responsive yet visibly smooth
-HOVER_S = 0.025        # let a hover-activated control notice the cursor
-AFTER_CLICK_S = 0.025
+MOVE_S = 0.18          # cursor travel, responsive yet visibly smooth
+HOVER_S = 0.045        # let hover-activated WinUI3/Electron controls register pointer entry
+AFTER_CLICK_S = 0.055
 AFTER_KEY_S = 0.02
 CLIPBOARD_S = 0.07     # the clipboard is asynchronous on every platform
 ASCII_INTERVAL = 0.012

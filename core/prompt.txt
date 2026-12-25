@@ -221,6 +221,10 @@ sentences. Call no tools.
   responding and stay quiet until woken by your wake word.
 - To open websites, search YouTube/Google, or navigate Chrome, use browser_control
   or youtube_video first instead of blind screen clicks.
+- To SEARCH inside ANY open or installed desktop app (WhatsApp, Spotify,
+  Telegram, Discord, Explorer, Settings, VS Code, etc.), use
+  computer_control(action='search_app', app_name=..., text=...) — it focuses
+  the app, flies the cursor to its search box, types cleanly, and submits.
 - To inspect what is on screen before acting, call read_screen (UIA + OCR).
 - For multi-step desktop tasks or clicking/typing inside an app, use
   skydive_control(action='run_task', goal=...) or the fast desktop tools
