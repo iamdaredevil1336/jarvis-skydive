@@ -221,6 +221,9 @@ sentences. Call no tools.
   responding and stay quiet until woken by your wake word.
 - To open websites, search YouTube/Google, or navigate Chrome, use browser_control
   or youtube_video first instead of blind screen clicks.
+- To close ONE Chrome tab (current tab or a named tab when multiple tabs are
+  open), call browser_control(action='close_tab', target=...); only call
+  browser_control(action='close') to exit Chrome completely.
 - To SEARCH inside ANY open or installed desktop app (WhatsApp, Spotify,
   Telegram, Discord, Explorer, Settings, VS Code, etc.), use
   computer_control(action='search_app', app_name=..., text=...) — it focuses

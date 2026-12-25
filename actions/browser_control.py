@@ -1327,15 +1327,43 @@ class _BrowserSession:
             return await self.go_to(url)
         return "New tab opened."
 
-    async def close_tab(self) -> str:
+    async def close_tab(self, target: Any = "") -> str:
         page = self._page
-        if page and not page.is_closed():
-            ctx   = page.context
-            await page.close()
-            pages = ctx.pages
-            self._page = pages[-1] if pages else None
-            return "Tab closed."
-        return "No active tab to close."
+        if not page or page.is_closed():
+            return "No active tab to close."
+        ctx = page.context
+        pages = list(ctx.pages)
+        tgt = str(target or "").strip()
+        victim = page
+        if tgt:
+            victim = None
+            if tgt.isdigit():
+                idx = int(tgt) - 1
+                if 0 <= idx < len(pages):
+                    victim = pages[idx]
+            else:
+                low = tgt.lower()
+                for pg in pages:
+                    try:
+                        t = (await pg.title() or "").lower()
+                    except Exception:
+                        t = ""
+                    u = (pg.url or "").lower()
+                    if low in t or low in u:
+                        victim = pg
+                        break
+            if victim is None:
+                return outcome.failed("browser_control", f"No Chrome tab matching {tgt!r} to close.")
+        await victim.close()
+        rem = ctx.pages
+        if victim is page or page.is_closed():
+            self._page = rem[-1] if rem else None
+        elif self._page and not self._page.is_closed():
+            try:
+                await self._page.bring_to_front()
+            except Exception:
+                pass
+        return outcome.done("browser_control", action="close_tab", remaining_tabs=len(rem), verified=True)
 
     async def screenshot(self, path: str = None) -> str:
         page = await self._get_page()
@@ -1549,37 +1577,41 @@ def browser_control(
         return result
 
     if action == "close":
-        target = browser or _registry._active_browser or "chrome"
-        if _registry.has(target):
-            result = _registry.close_one(target)
+        tab_hint = str(params.get("target") or params.get("text") or "").strip()
+        if tab_hint:
+            action = "close_tab"
         else:
-            result = ""
-        if target in ("chrome", None):
-            try:
-                from core.app_adapters import _CHROME
-                dres = _CHROME.close_desktop()
-                if dres.get("ok"):
-                    result = outcome.done(
-                        "browser_control",
-                        action="close",
-                        browser="chrome",
-                        backend="chrome_desktop",
-                        closed_windows=dres.get("closed_windows", 1),
-                        verified=True,
-                    )
-                elif not result:
-                    result = outcome.failed(
-                        "browser_control",
-                        str(dres.get("error") or "Google Chrome is not open or could not be closed."),
-                        browser="chrome",
-                    )
-            except Exception as e:
-                if not result:
-                    result = outcome.failed("browser_control", f"Failed to close Chrome: {e}")
-        elif not result:
-            result = _registry.close_one(target)
-        _log(player, result)
-        return result
+            target = browser or _registry._active_browser or "chrome"
+            if _registry.has(target):
+                result = _registry.close_one(target)
+            else:
+                result = ""
+            if target in ("chrome", None):
+                try:
+                    from core.app_adapters import _CHROME
+                    dres = _CHROME.close_desktop()
+                    if dres.get("ok"):
+                        result = outcome.done(
+                            "browser_control",
+                            action="close",
+                            browser="chrome",
+                            backend="chrome_desktop",
+                            closed_windows=dres.get("closed_windows", 1),
+                            verified=True,
+                        )
+                    elif not result:
+                        result = outcome.failed(
+                            "browser_control",
+                            str(dres.get("error") or "Google Chrome is not open or could not be closed."),
+                            browser="chrome",
+                        )
+                except Exception as e:
+                    if not result:
+                        result = outcome.failed("browser_control", f"Failed to close Chrome: {e}")
+            elif not result:
+                result = _registry.close_one(target)
+            _log(player, result)
+            return result
 
     # ── Navigation ──────────────────────────────────────────────────────────
     # If an automation session is already open OR Normal Chrome has CDP enabled
@@ -1726,7 +1758,8 @@ def browser_control(
         elif action == "press":
             result = sess.run(sess.press(params.get("key", "Enter")))
         elif action == "close_tab":
-            result = sess.run(sess.close_tab())
+            target = params.get("target") if params.get("target") is not None else params.get("text", "")
+            result = sess.run(sess.close_tab(target))
         elif action == "screenshot":
             result = sess.run(sess.screenshot(params.get("path")))
         elif action == "back":
@@ -1825,8 +1858,9 @@ def _desktop_chrome_interactive(action: str, params: dict) -> str:
         return outcome.done("browser_control", backend="chrome_desktop", action=action, title=res.get("title", "")) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or f"{action} failed."))
 
     if action == "close_tab":
-        res = _CHROME.close_tab_desktop()
-        return outcome.done("browser_control", backend="chrome_desktop", title=res.get("title", "")) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or "close_tab failed."))
+        target = params.get("target") if params.get("target") is not None else params.get("text", "")
+        res = _CHROME.close_tab_desktop(target=target)
+        return outcome.done("browser_control", backend="chrome_desktop", closed_tab=res.get("closed_tab", ""), title=res.get("title", ""), verified=bool(res.get("verified", True))) if res.get("ok") else outcome.failed("browser_control", str(res.get("error") or "close_tab failed."))
 
     if action == "screenshot":
         from actions import computer_control

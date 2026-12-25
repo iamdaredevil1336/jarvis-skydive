@@ -397,19 +397,34 @@ class ChromeAdapter:
             return self.open_url_desktop(url)
         return {"ok": True, "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
 
-    def close_tab_desktop(self) -> dict[str, Any]:
+    def close_tab_desktop(self, target: Any = "") -> dict[str, Any]:
         from core import screenact
 
         foc = self.focus_or_launch(launch_if_closed=False)
         if not foc.get("ok"):
             return foc
+        hwnd = int(foc.get("hwnd") or 0)
+        tgt = str(target or "").strip()
+        if tgt:
+            sw = self.switch_tab(tgt)
+            if not sw.get("ok"):
+                return {"ok": False, "backend": "chrome_desktop", "error": sw.get("error") or f"Could not find Chrome tab matching {tgt!r}."}
+            time.sleep(0.12)
+        pre_title = _chrome_title(hwnd)
         ctrl = _ctrl_begin(settle_s=0.5)
         try:
             r = screenact.press("ctrl+w")
-            time.sleep(0.25)
+            time.sleep(0.28)
         finally:
             _ctrl_end(ctrl)
-        return {"ok": bool(getattr(r, "ok", False)), "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
+        post_title = _chrome_title(hwnd)
+        return {
+            "ok": bool(getattr(r, "ok", False)),
+            "backend": "chrome_desktop",
+            "closed_tab": tgt or pre_title,
+            "title": post_title,
+            "verified": bool(not pre_title or post_title != pre_title),
+        }
 
     def nav_shortcut_desktop(self, cmd: str) -> dict[str, Any]:
         from core import screenact
@@ -700,6 +715,31 @@ class ChromeAdapter:
                     _ctrl_end(ctrl)
                 return {"ok": True, "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
         if raw:
+            try:
+                from core import screenview
+                view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+                rect = foc.get("rect")
+                tab_top = rect[1] if rect else 0
+                tab_bot = (tab_top + 68) if rect else 68
+                candidates = view.find(raw, roles=("tab", "button", "text"), limit=8) or view.find(raw, interactable_only=False, limit=8)
+                tab_hits = [
+                    e for e in candidates
+                    if _rect_contains(rect, *_el_center(e)) and tab_top <= _el_center(e)[1] <= tab_bot
+                ]
+                if tab_hits:
+                    chosen = tab_hits[0]
+                    tx, ty = _el_center(chosen)
+                    _notify_ai_cursor(tx, ty, label=f"Tab: {raw[:18]}", duration_ms=200)
+                    ctrl = _ctrl_begin(settle_s=0.4)
+                    try:
+                        r = screenact.click(chosen, verify=False, expect_process="chrome.exe")
+                        time.sleep(0.18)
+                    finally:
+                        _ctrl_end(ctrl, (tx, ty))
+                    if getattr(r, "ok", False):
+                        return {"ok": True, "backend": "chrome_desktop", "tab": raw, "title": _chrome_title(int(foc.get("hwnd") or 0))}
+            except Exception:
+                pass
             res = self.smart_click_desktop(raw, content_only=False)
             if res.get("ok"):
                 return res
