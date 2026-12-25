@@ -127,7 +127,7 @@ TOOLS = [
         "name": "click",
         "tier": "core",
         "brief": "Click UI element by target_text or x,y coordinates.",
-        "description": "Click a button, link, or control by visible target_text (UIA+OCR) or coordinates. Asks confirmation before send/delete/pay.",
+        "description": "Click a button, link, video, or control by visible target_text (UIA+OCR) or coordinates — or call with no coordinates for 'open this' at cursor. Try this first for clickable items on screen. Asks confirmation before send/delete/pay.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
@@ -141,7 +141,7 @@ TOOLS = [
         "name": "double_click",
         "tier": "core",
         "brief": "Double-click UI element by target_text or x,y.",
-        "description": "Double-click an item, file, icon, or entry by target_text or coordinates.",
+        "description": "Double-click an item, file, folder, icon, or entry by target_text or coordinates (or no args at cursor). Try this first when opening items/folders visible on screen.",
         "parameters": {"type": "OBJECT", "properties": dict(_COORD_PROPS)},
         "handler": _act_double_click,
     },
