@@ -3126,6 +3126,26 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertLessEqual(_echo_mod._BLOCKS_NORMAL, 3)
         self.assertLessEqual(_echo_mod._BLOCKS_NOISY, 5)
 
+        # 10) Chess Assistant (board square geometry, click piece movement, suggest/play best move)
+        from actions import chess_assistant
+
+        self.assertEqual(chess_assistant.parse_move_squares(move="e2 to e4"), ("e2", "e4"))
+        self.assertEqual(chess_assistant.parse_move_squares(move="g1f3"), ("g1", "f3"))
+        board_rect = (100, 100, 800, 800)  # each square 100x100
+        # White at bottom: a8 = top-left square center (150, 150), h1 = bottom-right (850, 850)
+        self.assertEqual(chess_assistant.square_to_point("a8", board_rect, bottom_side="white"), (150, 150))
+        self.assertEqual(chess_assistant.square_to_point("h1", board_rect, bottom_side="white"), (850, 850))
+        # Black at bottom: h1 = top-left (150, 150), a8 = bottom-right (850, 850)
+        self.assertEqual(chess_assistant.square_to_point("h1", board_rect, bottom_side="black"), (150, 150))
+
+        clicked_pts = []
+        with mock.patch.object(chess_assistant, "_get_or_detect_board", return_value=(board_rect, "white", "")), \
+             mock.patch("core.screenact.click", side_effect=lambda pt, **kw: (clicked_pts.append((pt.x, pt.y)), screenact.Act(ok=True, action="click"))[1]), \
+             mock.patch("core.action_logger.log_action"):
+            res_mv = chess_assistant.chess_assistant({"action": "move_piece", "move": "e2 to e4"})
+            self.assertIn("status=done", res_mv)
+            self.assertEqual(clicked_pts, [(550, 750), (550, 550)])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
