@@ -97,9 +97,9 @@ pyperclip = LazyModule("pyperclip")
 # waits that the input stack itself needs, and making them generous here would
 # be paying twice.
 # ---------------------------------------------------------------------------
-MOVE_S = 0.18          # cursor travel, responsive yet visibly smooth
-HOVER_S = 0.045        # let hover-activated WinUI3/Electron controls register pointer entry
-AFTER_CLICK_S = 0.055
+MOVE_S = 0.06          # crisp fast pointer travel (green overlay animates smoothly in parallel)
+HOVER_S = 0.015        # brief hover dwell so WinUI3/WebView2 register pointer entry
+AFTER_CLICK_S = 0.025
 AFTER_KEY_S = 0.02
 CLIPBOARD_S = 0.07     # the clipboard is asynchronous on every platform
 ASCII_INTERVAL = 0.012
@@ -645,7 +645,7 @@ def _focused_is_editable(target: Optional[Target] = None) -> bool | None:
 
 def click(target: Target, *, button: str = "left", clicks: int = 1,
           expect_process: str = "", move_duration: Optional[float] = None,
-          verify: bool = True, max_retries: int = 2,
+          verify: bool = True, max_retries: int = 1,
           focus_on_retry: bool = True,
           restore_cursor: Optional[bool] = None) -> Act:
     """Click a control accurately and verify the click landed/registered.
@@ -1290,7 +1290,7 @@ def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
             if not ok_send:
                 return False
         else:
-            steps = max(6, min(16, int(round(dur / 0.010)))) if dist >= 8.0 else 1
+            steps = max(3, min(8, int(round(dur / 0.010)))) if dist >= 8.0 else 1
             step_sleep = (dur / steps) if steps > 1 else 0.0
             for idx in range(1, steps + 1):
                 if idx == steps:
@@ -1308,18 +1308,12 @@ def _move_windows(x: int, y: int, *, duration: float = 0.0) -> bool:
                     return False
                 if idx < steps and step_sleep > 0.002:
                     time.sleep(step_sleep)
-        # Verify final arrival coordinate; correct minor SendInput rounding drift.
+        # Verify final arrival coordinate using tagged SendInput only (never untagged SetCursorPos,
+        # which would falsely trip WH_MOUSE_LL physical user takeover detection).
         cur_x, cur_y = _win_cursor_pos()
         if ((cur_x - int(x)) ** 2 + (cur_y - int(y)) ** 2) ** 0.5 > 3.0:
             _win_send_inputs([_win_make_mouse_input(dest[0], dest[1], 0, FLAGS_ABS_MOVE)], pause_s=0.0)
-            time.sleep(0.005)
-            cur_x, cur_y = _win_cursor_pos()
-            if ((cur_x - int(x)) ** 2 + (cur_y - int(y)) ** 2) ** 0.5 > 4.0:
-                try:
-                    import ctypes
-                    ctypes.WinDLL("user32", use_last_error=False).SetCursorPos(int(x), int(y))
-                except Exception:
-                    pass
+            time.sleep(0.004)
         return True
     except Exception:
         return False

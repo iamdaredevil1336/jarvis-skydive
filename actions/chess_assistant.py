@@ -497,11 +497,14 @@ def move_piece(
     sq_rad = max(12, min(28, int(min(rect[2], rect[3]) // 18)))
 
     ctrl = None
+    orig_user_pos = None
     try:
         from actions import skydive_control
+        from core.skydive import get_cursor_pos
+        orig_user_pos = get_cursor_pos()
         ctrl = getattr(skydive_control, "_CONTROLLER", None)
         if ctrl is not None and hasattr(ctrl, "begin_ai_action"):
-            ctrl.begin_ai_action(settle_s=0.9)
+            ctrl.begin_ai_action(settle_s=1.2)
     except Exception:
         ctrl = None
 
@@ -513,49 +516,57 @@ def move_piece(
         pre_to_patch = screenact._capture_patch_luma(tx, ty, radius=sq_rad) if hasattr(screenact, "_capture_patch_luma") else None
 
         if used_method == "drag":
-            _notify_cursor(fx, fy, f"Grab {f_sq.upper()}", duration_ms=220)
-            _notify_cursor(tx, ty, f"Drop {t_sq.upper()}", duration_ms=340)
+            _notify_cursor(fx, fy, f"Grab {f_sq.upper()}", duration_ms=160)
+            _notify_cursor(tx, ty, f"Drop {t_sq.upper()}", duration_ms=220)
             res = screenact.drag(
                 screenact.Point(fx, fy, origin="chess_board", label=f_sq),
                 screenact.Point(tx, ty, origin="chess_board", label=t_sq),
-                duration=0.38,
+                duration=0.26,
             )
             ok = bool(getattr(res, "ok", False))
             err_s = getattr(res, "error", "")
         else:
-            _notify_cursor(fx, fy, f"Piece {f_sq.upper()}", duration_ms=220)
+            _notify_cursor(fx, fy, f"Piece {f_sq.upper()}", duration_ms=160)
             r1 = screenact.click(
                 screenact.Point(fx, fy, origin="chess_board", label=f_sq),
                 verify=False,
-                restore_cursor=False,  # keep pointer steady on selected piece before clicking destination
+                restore_cursor=False,
             )
             if not getattr(r1, "ok", False):
                 return {"ok": False, "error": getattr(r1, "error", "") or f"Could not click {f_sq}."}
-            time.sleep(0.11)
-            _notify_cursor(tx, ty, f"Move → {t_sq.upper()}", duration_ms=240)
-            r2 = screenact.click(screenact.Point(tx, ty, origin="chess_board", label=t_sq), verify=False)
+            time.sleep(0.08)
+            _notify_cursor(tx, ty, f"Move → {t_sq.upper()}", duration_ms=170)
+            r2 = screenact.click(
+                screenact.Point(tx, ty, origin="chess_board", label=t_sq),
+                verify=False,
+                restore_cursor=False,
+            )
             ok = bool(getattr(r2, "ok", False))
             err_s = getattr(r2, "error", "")
 
             if ok and pre_to_patch is not None and hasattr(screenact, "_patch_diff_metrics"):
-                time.sleep(0.14)
+                time.sleep(0.11)
                 post_to_patch = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
                 mad, ratio = screenact._patch_diff_metrics(pre_to_patch, post_to_patch)
                 if mad < 0.35 and ratio < 0.015:
                     used_method = "auto_drag_fallback"
-                    _notify_cursor(fx, fy, f"Drag {f_sq.upper()}", duration_ms=200)
-                    _notify_cursor(tx, ty, f"Drop {t_sq.upper()}", duration_ms=340)
+                    _notify_cursor(fx, fy, f"Drag {f_sq.upper()}", duration_ms=150)
+                    _notify_cursor(tx, ty, f"Drop {t_sq.upper()}", duration_ms=220)
                     res_d = screenact.drag(
                         screenact.Point(fx, fy, origin="chess_board", label=f_sq),
                         screenact.Point(tx, ty, origin="chess_board", label=t_sq),
-                        duration=0.38,
+                        duration=0.26,
                     )
                     ok = bool(getattr(res_d, "ok", False))
                     err_s = getattr(res_d, "error", "")
 
         if ok and promotion and t_sq[1] in ("1", "8"):
-            time.sleep(0.24)
-            screenact.click(screenact.Point(tx, ty, origin="chess_board", label=f"{t_sq}-promote"), verify=False)
+            time.sleep(0.18)
+            screenact.click(
+                screenact.Point(tx, ty, origin="chess_board", label=f"{t_sq}-promote"),
+                verify=False,
+                restore_cursor=False,
+            )
 
         action_logger.log_action(
             "chess_move",
@@ -580,9 +591,15 @@ def move_piece(
             "to_pt": (tx, ty),
         }
     finally:
+        if orig_user_pos is not None and getattr(screenact, "PRESERVE_PERSONAL_CURSOR", False):
+            try:
+                screenact._restore_cursor_pos(orig_user_pos)
+            except Exception:
+                pass
         if ctrl is not None and hasattr(ctrl, "end_ai_action"):
             try:
-                ctrl.end_ai_action(cursor_pos=(tx, ty))
+                from core.skydive import get_cursor_pos
+                ctrl.end_ai_action(cursor_pos=get_cursor_pos())
             except Exception:
                 pass
 

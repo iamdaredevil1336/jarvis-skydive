@@ -380,9 +380,15 @@ def _skydive_guard_begin() -> None:
 
 def _skydive_guard_end(pos: tuple[int, int] | None = None) -> None:
     try:
+        from core import screenact
         from actions.skydive_control import get_controller
         from core.skydive import get_cursor_pos
-        get_controller().end_ai_action(cursor_pos=pos if pos is not None else get_cursor_pos())
+        # Always anchor physical override tracking at the actual current Windows pointer
+        # position (after any PRESERVE_PERSONAL_CURSOR restore) so restoring the user's
+        # pointer never triggers a false 'mouse_override' pause.
+        hw_pos = get_cursor_pos() if getattr(screenact, "PRESERVE_PERSONAL_CURSOR", False) else None
+        final_pos = hw_pos if hw_pos is not None else (pos if pos is not None else get_cursor_pos())
+        get_controller().end_ai_action(cursor_pos=final_pos)
     except Exception:
         pass
 
@@ -702,7 +708,7 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
     return f"Scrolled {direction} ×{amt}"
 
 
-def _move(x: int, y: int, duration: float = 0.3) -> str:
+def _move(x: int, y: int, duration: float = 0.08) -> str:
     ix, iy = int(x), int(y)
     _notify_cursor(ix, iy, "move", duration_ms=max(80, int(duration * 1000)))
     _skydive_guard_begin()

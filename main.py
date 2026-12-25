@@ -2470,6 +2470,12 @@ class JarvisLive:
 
                             full_in = " ".join(in_buf).strip()
                             if full_in:
+                                # Auto-resume transient mouse/keyboard override pause on a fresh spoken user command
+                                # (emergency stopped_locked remains strictly locked for explicit user unlock).
+                                snap_now = self._skydive.snapshot()
+                                if snap_now.get("paused") and not snap_now.get("stopped_locked"):
+                                    if snap_now.get("pause_reason") in ("mouse_override", "keyboard_override"):
+                                        self._skydive.resume(by_user=False)
                                 self._speech_router.on_final(full_in)
                                 vm_res = self._voice_modes.handle_utterance(full_in)
                                 self._last_out_logged = ""   # new exchange
