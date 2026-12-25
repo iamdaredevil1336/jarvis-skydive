@@ -166,8 +166,7 @@ PROVIDER_PREFIX = "prov:"
 # each before reaching one that answers. They stay on the ladder because keys
 # created before their retirement can still use them.
 _LADDERS = {
-    FAST: (LIVE,
-           "gemini-3.5-flash-lite", "gemini-flash-lite-latest",
+    FAST: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", LIVE,
            "gemini-3.1-flash-lite", "gemini-3.5-flash",
            "gemini-3.6-flash", "gemini-3.8-flash", "gemini-flash-latest",
            "gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
