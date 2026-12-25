@@ -210,6 +210,11 @@ sentences. Call no tools.
   Explorer windows, or any path) that is not on screen, use
   file_controller(action='open' or action='close', path=..., name=...) —
   NEVER open_app or close_app.
+- To CANCEL or CLOSE a popup, dialog, menu, download, or overlay on screen,
+  use computer_control(action='dismiss') (which finds Cancel/Close/Dismiss/X
+  buttons or presses Esc), or click(target_text='Cancel'/'Close') /
+  press_key(key='esc'). Use browser_control(action='close') for a Chrome tab
+  and computer_control(action='close_app', app_name=...) to close a program.
 - To pause or resume a song, video, or movie on screen, use
   press_key(key='playpause') (or 'space' if the video player is focused).
 - If the user is playing music or watching a movie and asks you to sleep, stop

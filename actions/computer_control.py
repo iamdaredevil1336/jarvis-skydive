@@ -412,6 +412,31 @@ def _convert_coords(
     return int(round(fx)), int(round(fy))
 
 
+_DISMISS_ALIASES: tuple[str, ...] = (
+    "Cancel", "Close", "Dismiss", "No thanks", "Not now", "Skip", "Got it", "✕", "×",
+)
+
+
+def _find_dismiss_target(view, *, extra_labels: tuple[str, ...] = ()):
+    """Find a safe close/cancel/dismiss control in a ScreenView."""
+    if view is None:
+        return None
+    seen: set[str] = set()
+    labels: list[str] = []
+    for raw in (*extra_labels, *_DISMISS_ALIASES):
+        low = str(raw or "").strip().lower()
+        if low and low not in seen:
+            seen.add(low)
+            labels.append(str(raw).strip())
+    for roles in (("button", "menuitem", "hyperlink"), ()):
+        for cand in labels:
+            matches = view.find(text=cand, roles=roles, limit=2) if roles else view.find(text=cand, limit=2)
+            for m in matches:
+                if not getattr(m, "protected", False):
+                    return m
+    return None
+
+
 def _resolve_target(params: dict, *, prefer_roles: tuple[str, ...] = ()) -> tuple[tuple[int, int] | None, Any]:
     """Resolve logical desktop `(x, y)` and optional UIA/OCR `Element` from params."""
     x = params.get("x")
@@ -456,6 +481,10 @@ def _resolve_target(params: dict, *, prefer_roles: tuple[str, ...] = ()) -> tupl
             matches2 = view2.find(text=label, limit=1)
             if matches2:
                 return matches2[0].center, matches2[0]
+        if label.lower() in {"cancel", "close", "dismiss", "skip", "no thanks", "not now", "got it"}:
+            syn = _find_dismiss_target(view2 or view, extra_labels=(label,))
+            if syn is not None:
+                return syn.center, syn
     except Exception:
         pass
     return _screen_find(label), None
@@ -1223,6 +1252,22 @@ def computer_control(
         if action == "focus_window":
             return _focus_window(params.get("title", ""))
 
+        if action in ("cancel", "dismiss", "close_popup"):
+            hint = str(params.get("target_text") or params.get("description") or "").strip()
+            el = None
+            try:
+                from core import screenview
+                view = screenview.look(budget_s=1.2, allow_ocr=True)
+                el = _find_dismiss_target(view, extra_labels=(hint,) if hint else ())
+            except Exception:
+                el = None
+            if el is not None:
+                lbl = str(getattr(el, "name", "") or hint or "Close").strip()
+                res = _click(el.center[0], el.center[1], "left", 1, target_label=lbl, target_el=el)
+                return outcome.done("computer_control", action=action, method="click", target=lbl, detail=res)
+            esc_res = _press("esc")
+            return outcome.done("computer_control", action=action, method="esc", detail=esc_res)
+
         if action in ("close_app", "close_application", "quit_app"):
             return _close_app(
                 params.get("app_name") or params.get("text") or "",
@@ -1256,8 +1301,8 @@ TOOL = {
     "name": "computer_control",
     "description": (
         "Direct always-available computer control: click, double_click, right_click, "
-        "move, drag, scroll, type, smart_type, press, hotkey, screenshots, UI element "
-        "lookup, and CLOSE an application. Always works even when Skydive HUD is OFF, "
+        "move, drag, scroll, type, smart_type, press, hotkey, dismiss/cancel popups, "
+        "screenshots, UI element lookup, and CLOSE an application. Always works even when Skydive HUD is OFF, "
         "and visibly displays JARVIS's cursor. Typing sends exact Unicode text "
         "(including newlines and symbols) and auto-focuses the target field/app when "
         "passed `target_text`, `x`/`y`, `app_name`, or `title`. "
@@ -1281,7 +1326,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | dismiss | cancel | close_popup | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
             },
             "app_name": {
                 "type": "STRING",
