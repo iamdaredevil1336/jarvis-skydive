@@ -3147,19 +3147,30 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertIn("status=done", res_mv)
             self.assertEqual(clicked_pts, [(550, 750), (550, 550)])
 
-        # Pixel-no-change triggers automatic drag fallback
+        # Pixel-no-change triggers automatic drag fallback; if board changes afterwards -> done
         import numpy as _np
         flat = _np.zeros((16, 16), dtype=_np.int16)
+        changed = _np.full((16, 16), 80, dtype=_np.int16)
         with mock.patch.object(chess_assistant, "_get_or_detect_board", return_value=(board_rect, "white", "")), \
              mock.patch("core.screenact.click", return_value=screenact.Act(ok=True, action="click")), \
-             mock.patch("core.screenact._capture_patch_luma", return_value=flat), \
-             mock.patch("core.screenact._patch_diff_metrics", return_value=(0.0, 0.0)), \
+             mock.patch("core.screenact._capture_patch_luma", side_effect=[flat, flat, changed]), \
+             mock.patch("core.screenact._patch_diff_metrics", side_effect=[(0.0, 0.0), (40.0, 0.9)]), \
              mock.patch("core.screenact.drag", return_value=screenact.Act(ok=True, action="drag")) as m_drag, \
              mock.patch("core.action_logger.log_action"):
             res_drag_fb = chess_assistant.chess_assistant({"action": "move_piece", "move": "g1 f3"})
             self.assertIn("status=done", res_drag_fb)
             self.assertIn("auto_drag_fallback", res_drag_fb)
             m_drag.assert_called_once()
+
+        # If square STILL did not change after drag fallback -> honest failure instead of false success
+        with mock.patch.object(chess_assistant, "_get_or_detect_board", return_value=(board_rect, "white", "")), \
+             mock.patch("core.screenact.click", return_value=screenact.Act(ok=True, action="click")), \
+             mock.patch("core.screenact._capture_patch_luma", return_value=flat), \
+             mock.patch("core.screenact._patch_diff_metrics", return_value=(0.0, 0.0)), \
+             mock.patch("core.screenact.drag", return_value=screenact.Act(ok=True, action="drag")), \
+             mock.patch("core.action_logger.log_action"):
+            res_no_chg = chess_assistant.chess_assistant({"action": "move_piece", "move": "g1 f3"})
+            self.assertIn("status=failed", res_no_chg)
 
         # Legal chess engine finds Mate-in-1 (Qxf7#) and fixes FEN glitches
         from core import chess_engine

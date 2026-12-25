@@ -552,7 +552,8 @@ def _detect_board_periodic_scan(gray: np.ndarray, gx: np.ndarray, gy: np.ndarray
                         if ry_hits < 6:
                             continue
                         ry_sc = sum(float(r_max[min(h - 2, max(0, py))]) for py in pts_y[1:8])
-                        sc = cx_sc + ry_sc
+                        size_weight = 1.6 if board_s >= 340 else 0.7
+                        sc = (cx_sc + ry_sc) * size_weight
                         if sc > best_sc:
                             rx = max(0, min(w - board_s, x0))
                             ry = max(0, min(h - board_s, y0))

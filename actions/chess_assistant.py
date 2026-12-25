@@ -555,10 +555,20 @@ def move_piece(
                     res_d = screenact.drag(
                         screenact.Point(fx, fy, origin="chess_board", label=f_sq),
                         screenact.Point(tx, ty, origin="chess_board", label=t_sq),
-                        duration=0.26,
+                        duration=0.30,
                     )
                     ok = bool(getattr(res_d, "ok", False))
                     err_s = getattr(res_d, "error", "")
+                    if ok:
+                        time.sleep(0.14)
+                        post_drag = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
+                        d_mad, d_ratio = screenact._patch_diff_metrics(pre_to_patch, post_drag)
+                        if d_mad < 0.35 and d_ratio < 0.015:
+                            ok = False
+                            err_s = (
+                                f"Square {t_sq} did not change after click and drag — "
+                                "check that the game has started (click Play), it is your turn, and the move is legal."
+                            )
 
         if ok and promotion and t_sq[1] in ("1", "8"):
             time.sleep(0.18)
