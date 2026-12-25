@@ -29,13 +29,23 @@ def _act_move(parameters: dict, player=None, **_ctx) -> str:
 def _act_click(parameters: dict, player=None, **_ctx) -> str:
     p = dict(parameters or {})
     p["action"] = "right_click" if str(p.get("button") or "").lower() == "right" else "click"
-    return computer_control.computer_control(p, player=player)
+    res = computer_control.computer_control(p, player=player)
+    if p.get("target_text") and isinstance(res, str) and "status=failed" in res.lower():
+        import time
+        time.sleep(0.15)
+        res = computer_control.computer_control(p, player=player)
+    return res
 
 
 def _act_double_click(parameters: dict, player=None, **_ctx) -> str:
     p = dict(parameters or {})
     p["action"] = "double_click"
-    return computer_control.computer_control(p, player=player)
+    res = computer_control.computer_control(p, player=player)
+    if p.get("target_text") and isinstance(res, str) and "status=failed" in res.lower():
+        import time
+        time.sleep(0.15)
+        res = computer_control.computer_control(p, player=player)
+    return res
 
 
 def _act_drag(parameters: dict, player=None, **_ctx) -> str:
