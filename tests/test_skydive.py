@@ -3171,6 +3171,25 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertEqual(best["uci"], "h5f7")
         self.assertEqual(best["mate_in"], 1)
 
+        # SAN & destination-only resolution ('Nf3', 'e4', 'castle') + borderless OpenCV scan
+        b_start = chess_engine.normalize_fen_board("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", turn="w")
+        mv_e4 = chess_engine.resolve_move_input(b_start, "e4")
+        mv_nf3 = chess_engine.resolve_move_input(b_start, "knight f3")
+        self.assertEqual(mv_e4.uci(), "e2e4")
+        self.assertEqual(mv_nf3.uci(), "g1f3")
+
+        from PIL import Image, ImageDraw
+        c_img = Image.new("RGB", (900, 620), (45, 43, 40))
+        d_img = ImageDraw.Draw(c_img)
+        for rr in range(8):
+            for cc in range(8):
+                col = (238, 238, 210) if (rr + cc) % 2 == 0 else (118, 150, 86)
+                d_img.rectangle((180 + cc * 50, 90 + rr * 50, 180 + (cc + 1) * 50 - 1, 90 + (rr + 1) * 50 - 1), fill=col)
+        det_box = chess_engine.detect_board_opencv(c_img)
+        self.assertIsNotNone(det_box)
+        self.assertAlmostEqual(det_box[0], 180, delta=6)
+        self.assertAlmostEqual(det_box[1], 90, delta=6)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

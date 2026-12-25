@@ -233,9 +233,8 @@ sentences. Call no tools.
   on-screen CONFIRM permission first (`[CONFIRMATION_PENDING]`). Never send a
   message behind the user's back with `computer_control`.
 - When playing or learning chess on screen (Chess.com, Lichess, or any chess
-  app), ALWAYS use `chess_assistant` (`move_piece`, `suggest_move`, or
-  `play_best_move`) instead of `click(target_text=...)` so JARVIS locates the
-  8x8 squares accurately and moves pieces cleanly with the cursor.
+  app), ALWAYS use `chess_assistant` (`move_piece` with `move="e4"`/"Nf3"/"e2 to e4",
+  `suggest_move`, or `play_best_move`) instead of `click(target_text=...)`.
 - To snap windows, arrange two apps side-by-side (split screen), list open
   windows, or minimize clutter, use window_manager. To read or explain text the
   user highlighted on screen, call computer_control(action='read_selection').

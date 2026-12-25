@@ -14,6 +14,7 @@ Zero Qt imports.
 """
 from __future__ import annotations
 
+import re
 import shutil
 import time
 from typing import Any
@@ -409,8 +410,86 @@ def normalize_fen_board(fen_or_board: str, *, turn: str = "w") -> chess.Board | 
     return b
 
 
+def _check_checkerboard_parity(gray: np.ndarray, cx: int, cy: int, size: int) -> float:
+    """Measure 8x8 checkerboard square-corner contrast (immune to centered pieces)."""
+    h, w = gray.shape[:2]
+    if cx < 0 or cy < 0 or cx + size > w or cy + size > h or size < 160:
+        return 0.0
+    step = size / 8.0
+    even_vals: list[float] = []
+    odd_vals: list[float] = []
+    ins = max(2, int(step * 0.14))
+    for r in range(8):
+        for c in range(8):
+            x0 = int(cx + c * step)
+            y0 = int(cy + r * step)
+            x1 = min(w - 1, int(cx + (c + 1) * step) - 1)
+            y1 = min(h - 1, int(cy + (r + 1) * step) - 1)
+            # Sample top-left & bottom-right corners inside each cell (pieces sit in middle)
+            tl = float(gray[min(h - 1, y0 + 2) : min(h, y0 + ins), min(w - 1, x0 + 2) : min(w, x0 + ins)].mean())
+            br = float(gray[max(0, y1 - ins) : y1, max(0, x1 - ins) : x1].mean())
+            val = 0.5 * (tl + br)
+            if (r + c) % 2 == 0:
+                even_vals.append(val)
+            else:
+                odd_vals.append(val)
+    e_med = float(np.median(even_vals))
+    o_med = float(np.median(odd_vals))
+    contrast = abs(e_med - o_med)
+    # Require consistent parity separation across squares, not just two halves
+    consistency = 1.0 - min(1.0, (float(np.std(even_vals)) + float(np.std(odd_vals))) / max(10.0, contrast * 2.0))
+    return contrast * max(0.2, consistency)
+
+
+def _detect_board_periodic_scan(gray: np.ndarray, gx: np.ndarray, gy: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Contourless 1D periodic 8-interval comb detector for borderless chess boards."""
+    h, w = gray.shape[:2]
+    # Work at 0.5x scale for speed (<30 ms)
+    ds = 2 if min(w, h) >= 600 else 1
+    gxs = gx[::ds, ::ds].mean(axis=0)
+    gys = gy[::ds, ::ds].mean(axis=1)
+    ws, hs = len(gxs), len(gys)
+    min_side = max(120, int(min(ws, hs) * 0.28))
+    max_side = int(min(ws, hs) * 0.96)
+    if max_side <= min_side:
+        return None
+
+    # Find strong periodic X and Y grid alignments over candidate board sizes
+    best_x_cand: list[tuple[float, int, int]] = []
+    step_s = max(6, (max_side - min_side) // 28)
+    for side in range(min_side, max_side + 1, step_s):
+        offsets = np.round(np.arange(0, 9) * (side / 8.0)).astype(int)
+        # Comb score across all starting positions in 4px strides
+        bx_score = -1.0
+        bx_pos = 0
+        for x0 in range(0, ws - side, 4):
+            sc = float(gxs[x0 + offsets].sum())
+            if sc > bx_score:
+                bx_score = sc
+                bx_pos = x0
+        by_score = -1.0
+        by_pos = 0
+        for y0 in range(0, hs - side, 4):
+            sc = float(gys[y0 + offsets].sum())
+            if sc > by_score:
+                by_score = sc
+                by_pos = y0
+        best_x_cand.append((bx_score + by_score, bx_pos, by_pos, side))
+
+    best_x_cand.sort(key=lambda t: -t[0])
+    top_rect: tuple[int, int, int, int] | None = None
+    top_parity = 12.0  # minimum light/dark square corner contrast
+    for _sc, x0s, y0s, sides in best_x_cand[:8]:
+        rx, ry, rs = x0s * ds, y0s * ds, sides * ds
+        parity = _check_checkerboard_parity(gray, rx, ry, rs)
+        if parity > top_parity:
+            top_parity = parity
+            top_rect = (rx, ry, rs, rs)
+    return top_rect
+
+
 def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
-    """Detect the pixel-exact square bounding box `(left, top, width, height)` of an 8x8 chess board."""
+    """Detect pixel-exact square bounding box `(left, top, width, height)` of any 8x8 chess board."""
     try:
         import cv2
 
@@ -423,17 +502,17 @@ def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
         if h < 180 or w < 180:
             return None
 
-        # Detect strong horizontal and vertical edge projections (square borders).
         gx = np.abs(cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3))
         gy = np.abs(cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3))
 
-        # Threshold into binary edges and detect square contours first.
+        # Pass 1: contour candidates verified by 9-line spacing + checkerboard parity
         edges = np.clip((gx + gy) * 0.5, 0, 255).astype(np.uint8)
-        _, bw = cv2.threshold(edges, 28, 255, cv2.THRESH_BINARY)
+        _, bw = cv2.threshold(edges, 26, 255, cv2.THRESH_BINARY)
         contours, _ = cv2.findContours(bw, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
 
         best_score = -1.0
         best_rect: tuple[int, int, int, int] | None = None
+        seen: list[tuple[int, int, int, int]] = []
 
         candidates: list[tuple[int, int, int, int]] = []
         for cnt in contours:
@@ -445,14 +524,11 @@ def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
                 side = int(round((cw + ch) * 0.5))
                 candidates.append((x, y, side, side))
 
-        # Deduplicate nearly identical candidates
-        seen: list[tuple[int, int, int, int]] = []
         for cx, cy, cw, ch in sorted(candidates, key=lambda r: -(r[2] * r[3])):
             if any(abs(cx - sx) < 12 and abs(cy - sy) < 12 and abs(cw - sw) < 16 for sx, sy, sw, sh in seen):
                 continue
             seen.append((cx, cy, cw, ch))
 
-            # Score by checking 9 evenly spaced horizontal & vertical grid lines (0..8).
             x2, y2 = min(w - 1, cx + cw), min(h - 1, cy + ch)
             rcw, rch = x2 - cx, y2 - cy
             if rcw < 180 or rch < 180:
@@ -469,21 +545,138 @@ def detect_board_opencv(img: Any) -> tuple[int, int, int, int] | None:
                 py = int(round(k * rch / 8.0))
                 px_peak = float(sub_gx[max(0, px - 2) : min(rcw, px + 3)].max())
                 py_peak = float(sub_gy[max(0, py - 2) : min(rch, py + 3)].max())
-                if px_peak > bg_x * 1.45:
+                if px_peak > bg_x * 1.35:
                     hits_x += px_peak / bg_x
-                if py_peak > bg_y * 1.45:
+                if py_peak > bg_y * 1.35:
                     hits_y += py_peak / bg_y
 
-            # Bonus if half-square offset lines (4/16..15/16) are weaker than true 8x8 lines.
             if hits_x >= 4.0 and hits_y >= 4.0:
-                score = (hits_x + hits_y) * (rcw / 400.0)
-                if score > best_score:
-                    best_score = score
-                    best_rect = (cx, cy, rcw, rch)
+                parity = _check_checkerboard_parity(gray, cx, cy, rcw)
+                if parity >= 12.0:
+                    score = (hits_x + hits_y) * parity * (rcw / 400.0)
+                    if score > best_score:
+                        best_score = score
+                        best_rect = (cx, cy, rcw, rch)
 
-        return best_rect
+        if best_rect is not None:
+            return best_rect
+
+        # Pass 2: contourless comb-filter scan (handles borderless / rounded-edge boards)
+        return _detect_board_periodic_scan(gray, gx, gy)
     except Exception:
         return None
+
+
+def infer_bottom_side_local(board_img: Any) -> str | None:
+    """Fast 0ms local guess ('white'|'black'|None) by comparing piece center luminance at top vs bottom ranks."""
+    try:
+        arr = np.asarray(board_img.convert("L"), dtype=np.float32)
+        h, w = arr.shape[:2]
+        if h < 120 or w < 120:
+            return None
+        top_centers: list[float] = []
+        bot_centers: list[float] = []
+        sq_w, sq_h = w / 8.0, h / 8.0
+        for r in (0, 1, 6, 7):
+            for c in range(8):
+                cx = int((c + 0.5) * sq_w)
+                cy = int((r + 0.5) * sq_h)
+                rad = max(4, int(sq_w * 0.18))
+                patch = arr[max(0, cy - rad) : min(h, cy + rad), max(0, cx - rad) : min(w, cx + rad)]
+                if patch.size == 0:
+                    continue
+                val = float(np.percentile(patch, 75) - np.percentile(patch, 25))
+                mean_l = float(patch.mean())
+                if val > 18.0:  # square likely occupied
+                    (top_centers if r < 2 else bot_centers).append(mean_l)
+        if top_centers and bot_centers:
+            top_m = float(np.mean(top_centers))
+            bot_m = float(np.mean(bot_centers))
+            if abs(bot_m - top_m) >= 12.0:
+                return "white" if bot_m > top_m else "black"
+    except Exception:
+        pass
+    return None
+
+
+def resolve_move_input(
+    board: chess.Board,
+    move_text: str = "",
+    from_sq: str = "",
+    to_sq: str = "",
+) -> chess.Move | None:
+    """Resolve SAN ('Nf3', 'e4', 'O-O'), UCI ('e2e4'), pair ('e2 to e4'), or single-dest hints against `board`."""
+    f = str(from_sq or "").strip().lower()
+    t = str(to_sq or "").strip().lower()
+    if f and t and len(f) == 2 and len(t) == 2:
+        try:
+            sq1 = chess.parse_square(f)
+            sq2 = chess.parse_square(t)
+            for mv in board.legal_moves:
+                if mv.from_square == sq1 and mv.to_square == sq2:
+                    if not mv.promotion or mv.promotion == chess.QUEEN:
+                        return mv
+        except Exception:
+            pass
+
+    raw = str(move_text or "").strip()
+    low = raw.lower()
+    if low in ("castle", "castle kingside", "short castle", "0-0", "o-o"):
+        raw = "O-O"
+    elif low in ("castle queenside", "long castle", "0-0-0", "o-o-o"):
+        raw = "O-O-O"
+
+    # Replace spoken piece words ('knight f3' -> 'Nf3', 'bishop to c4' -> 'Bc4')
+    spoken_map = (
+        ("knight", "N"), ("bishop", "B"), ("rook", "R"), ("queen", "Q"), ("king", "K"),
+    )
+    if not raw.startswith(("O-O", "o-o")):
+        cleaned = re.sub(r"\b(?:to|takes|captures|x|move|play)\b", " ", low).strip()
+        for word, sym in spoken_map:
+            if cleaned.startswith(word + " "):
+                rest = cleaned[len(word):].replace(" ", "")
+                cand = sym + rest
+                try:
+                    return board.parse_san(cand)
+                except Exception:
+                    pass
+
+    # Try standard SAN parsing directly ('Nf3', 'e4', 'Qxf7#', 'O-O')
+    if raw:
+        for cand in (raw, raw.replace(" ", "")):
+            try:
+                return board.parse_san(cand)
+            except Exception:
+                pass
+            # Case-insensitive fallback if e.g. 'nf3' passed lowercase
+            for mv in board.legal_moves:
+                if board.san(mv).lower() == cand.lower():
+                    return mv
+
+    # Try UCI ('e2e4')
+    if len(low) in (4, 5):
+        try:
+            mv = chess.Move.from_uci(low)
+            if mv in board.legal_moves:
+                return mv
+        except Exception:
+            pass
+
+    # Single destination square (e.g. from_sq='' and to_sq='e4' or move='e4') -> unambiguous legal move landing there
+    dest = t or (low if len(low) == 2 and low[0] in "abcdefgh" and low[1] in "12345678" else "")
+    if dest:
+        try:
+            sq2 = chess.parse_square(dest)
+            matches = [m for m in board.legal_moves if m.to_square == sq2]
+            if len(matches) == 1:
+                return matches[0]
+            # Prefer pawn move to dest if multiple pieces can reach it (e.g. user said 'e4')
+            pawn_moves = [m for m in matches if board.piece_type_at(m.from_square) == chess.PAWN]
+            if len(pawn_moves) == 1:
+                return pawn_moves[0]
+        except Exception:
+            pass
+    return None
 
 
 def annotate_board_crop(board_img: Any, *, bottom_side: str = "white") -> Any:

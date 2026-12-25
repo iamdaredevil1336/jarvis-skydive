@@ -1,12 +1,15 @@
 """
-actions/chess_assistant.py — Max-Precision Chess Board Detection, Legal Engine & Cursor Moving.
+actions/chess_assistant.py — Fast, Reliable Chess Board Detection, Legal Engine & Moving.
 
-Upgraded pipeline:
-  1. Board Detection: Chrome CDP DOM -> OpenCV 8x8 Grid Detector -> Gemini Vision named bounds.
-  2. Position Analysis: Lossless CDP FEN or sharp 640x640 rim-labeled board crop ->
-     `python-chess` validated FEN -> Stockfish / Alpha-Beta + Quiescence legal best move.
-  3. Piece Actuation: AI-cursor click-from -> click-to with pixel-delta check and
-     automatic smooth `screenact.drag` fallback + Queen promotion click.
+Pipeline:
+  1. Board Detection: Chrome CDP DOM -> OpenCV 8x8 Grid + Corner-Parity Detector ->
+     Gemini Vision named bounds (single call, own windows masked).
+  2. Position & Move Finder: Lossless CDP FEN or sharp 640x640 rim-labeled crop ->
+     `python-chess` validated FEN -> Stockfish / Alpha-Beta + Quiescence legal move
+     (with validated Vision backup so a single-square misread never dead-ends).
+  3. Piece Moving: Supports full pairs ('e2 to e4'), SAN ('Nf3', 'O-O', 'Qxf7'),
+     and destination-only ('e4', 'knight f3'). Uses smooth cursor click-from -> click-to
+     with pixel-delta check and automatic smooth `screenact.drag` fallback.
 
 Auto-discovered by core/action_loader.py. Zero Qt widget imports.
 """
@@ -25,6 +28,7 @@ _PAIR_RE = re.compile(r"\b([a-h][1-8])\b[\s\->to]*\b([a-h][1-8])\b", re.I)
 _BOARD_CACHE: dict[str, Any] = {
     "rect": None,          # (left, top, width, height) in desktop logical px
     "bottom_side": "white",
+    "last_fen": "",
     "updated_at": 0.0,
 }
 _CACHE_TTL_S = 120.0
@@ -39,7 +43,7 @@ def _notify_cursor(x: int, y: int, label: str, duration_ms: int = 240) -> None:
 
 
 def parse_move_squares(move: str = "", from_sq: str = "", to_sq: str = "") -> tuple[str, str] | None:
-    """Parse algebraic `(from_square, to_square)` from explicit args or strings like 'e2 to e4'."""
+    """Parse explicit algebraic `(from_square, to_square)` from args or strings like 'e2 to e4'."""
     f = str(from_sq or "").strip().lower()
     t = str(to_sq or "").strip().lower()
     if _SQUARE_RE.match(f) and _SQUARE_RE.match(t) and f != t:
@@ -86,10 +90,12 @@ def square_to_point(
 
 
 def _capture_screen_pil():
-    """Capture primary desktop monitor as `(PIL.Image, phys_mon, mon_logical_rect)`."""
+    """Capture primary desktop monitor with own windows masked, returning `(PIL.Image, phys_mon, mon_logical_rect)`."""
     import mss
     from PIL import Image
+    from core import screenview
     from core.skydive import primary_logical_rect
+    from core.skydive_planner import mask_own_windows
 
     mon_log = primary_logical_rect()
     with mss.mss() as sct:
@@ -97,11 +103,17 @@ def _capture_screen_pil():
         target = mons[1] if len(mons) > 1 else mons[0]
         shot = sct.grab(target)
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-        return img, target, mon_log
+
+    px_per_log = float(shot.size[0]) / float(max(1, mon_log[2]))
+    mon_dict = {"left": mon_log[0], "top": mon_log[1], "width": mon_log[2], "height": mon_log[3]}
+    try:
+        img, _ = mask_own_windows(img, mon_dict, px_per_logical=px_per_log, own_rects=screenview.own_window_rects())
+    except Exception:
+        pass
+    return img, target, mon_log
 
 
 def _phys_rect_to_logical(rect_px: tuple[int, int, int, int], img_size: tuple[int, int], mon_log: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """Convert raw screenshot pixel `(l, t, w, h)` cleanly to desktop logical px."""
     rx, ry, rw, rh = rect_px
     iw, ih = max(1, img_size[0]), max(1, img_size[1])
     ml, mt, mw, mh = mon_log
@@ -116,7 +128,6 @@ def _phys_rect_to_logical(rect_px: tuple[int, int, int, int], img_size: tuple[in
 
 
 def _logical_rect_to_phys(rect_log: tuple[int, int, int, int], img_size: tuple[int, int], mon_log: tuple[int, int, int, int]) -> tuple[int, int, int, int]:
-    """Convert desktop logical `(l, t, w, h)` back to raw screenshot pixels for exact cropping."""
     lx, ly, lw, lh = rect_log
     iw, ih = max(1, img_size[0]), max(1, img_size[1])
     ml, mt, mw, mh = mon_log
@@ -160,7 +171,6 @@ def _detect_board_via_cdp() -> dict[str, Any] | None:
                     const ch = Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0));
                     const cw = Math.max(0, (window.outerWidth || 0) - (window.innerWidth || 0));
 
-                    // Attempt lossless piece map from Chess.com DOM classes (.piece.wp.square-52)
                     let fenPlacement = '';
                     const pieces = boardEl.querySelectorAll('.piece');
                     if (pieces && pieces.length >= 2) {
@@ -232,7 +242,7 @@ def _extract_json_obj(text: str) -> dict[str, Any] | None:
 
 
 def _detect_board_bounds_vision(img: Any, mon_log: tuple[int, int, int, int]) -> tuple[tuple[int, int, int, int], str] | None:
-    """Ask Gemini Vision for named xmin/ymin/xmax/ymax bounds of the 8x8 board."""
+    """Single fast Gemini Vision fallback to find board bounds if OpenCV did not."""
     from core import gemini
     from core.skydive import normalized_to_logical
 
@@ -243,10 +253,10 @@ def _detect_board_bounds_vision(img: Any, mon_log: tuple[int, int, int, int]) ->
         scaled = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))))
 
     prompt = (
-        "Locate ONLY the playable 8x8 square chess board grid on screen (excluding sidebars, clocks, and outer rank/file borders). "
+        "Locate ONLY the playable 8x8 square chess board grid on screen (excluding sidebars, clocks, and outer borders). "
         'Return ONLY JSON: {"found": true/false, "xmin": 0..1000, "ymin": 0..1000, "xmax": 0..1000, "ymax": 0..1000, "bottom_side": "white"|"black"}'
     )
-    resp = gemini.call([prompt, scaled], tier=gemini.SMART, timeout_ms=20_000)
+    resp = gemini.call([prompt, scaled], tier=gemini.FAST, timeout_ms=14_000)
     data = _extract_json_obj(getattr(resp, "text", "") if resp is not None else "")
     if not data or not data.get("found"):
         return None
@@ -259,7 +269,6 @@ def _detect_board_bounds_vision(img: Any, mon_log: tuple[int, int, int, int]) ->
     lx, ly, lw, lh = normalized_to_logical(x0, y0, x1 - x0, y1 - y0, rect=mon_log, coord_space="normalized")
     if lw < 100 or lh < 100:
         return None
-    # Force square alignment around detected center if slightly rectangular from label bleed
     side_px = min(lw, lh)
     if abs(lw - lh) > side_px * 0.08:
         cx, cy = lx + lw // 2, ly + lh // 2
@@ -268,23 +277,8 @@ def _detect_board_bounds_vision(img: Any, mon_log: tuple[int, int, int, int]) ->
     return (lx, ly, lw, lh), side
 
 
-def _infer_bottom_side_via_vision(crop_img: Any) -> str:
-    """Quick check whether White or Black pieces sit at the bottom of a cropped board."""
-    from core import gemini
-
-    prompt = (
-        "Look at the bottom row (rank 1/8) of this cropped chess board image: are White pieces or Black pieces at the bottom? "
-        'Return ONLY JSON: {"bottom_side": "white"|"black"}'
-    )
-    resp = gemini.call([prompt, crop_img], tier=gemini.FAST, timeout_ms=12_000)
-    data = _extract_json_obj(getattr(resp, "text", "") if resp is not None else "")
-    if data and str(data.get("bottom_side") or "").strip().lower().startswith("b"):
-        return "black"
-    return "white"
-
-
-def _get_or_detect_board(*, force: bool = False, bottom_override: str = "") -> tuple[tuple[int, int, int, int] | None, str, str]:
-    """Return `(rect, bottom_side, error)` using CDP -> OpenCV 8x8 -> cache -> Vision."""
+def _get_or_detect_board(*, force: bool = False, bottom_override: str = "", img_ctx=None) -> tuple[tuple[int, int, int, int] | None, str, str]:
+    """Return `(rect, bottom_side, error)` using CDP -> cache -> OpenCV (0 API calls!) -> Vision fallback."""
     cdp = _detect_board_via_cdp()
     if cdp is not None:
         rect = cdp["rect"]
@@ -297,7 +291,7 @@ def _get_or_detect_board(*, force: bool = False, bottom_override: str = "") -> t
         side = ("black" if bottom_override.lower().startswith("b") else "white") if bottom_override else _BOARD_CACHE["bottom_side"]
         return _BOARD_CACHE["rect"], side, ""
 
-    img, _pm, mon_log = _capture_screen_pil()
+    img, _pm, mon_log = img_ctx or _capture_screen_pil()
     cv_rect = chess_engine.detect_board_opencv(img)
     if cv_rect is not None:
         log_rect = _phys_rect_to_logical(cv_rect, img.size, mon_log)
@@ -305,8 +299,8 @@ def _get_or_detect_board(*, force: bool = False, bottom_override: str = "") -> t
             side = "black" if bottom_override.lower().startswith("b") else "white"
         else:
             cx, cy, cw, ch = cv_rect
-            crop = img.crop((cx, cy, cx + cw, cy + ch))
-            side = _infer_bottom_side_via_vision(crop)
+            crop = img.crop((cx, cy, min(img.width, cx + cw), min(img.height, cy + ch)))
+            side = chess_engine.infer_bottom_side_local(crop) or _BOARD_CACHE.get("bottom_side") or "white"
         _BOARD_CACHE.update({"rect": log_rect, "bottom_side": side, "updated_at": time.monotonic()})
         return log_rect, side, ""
 
@@ -321,9 +315,10 @@ def _get_or_detect_board(*, force: bool = False, bottom_override: str = "") -> t
 
 
 def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: bool = False) -> dict[str, Any]:
-    """Read board geometry + exact FEN (CDP or sharp 640x640 rim-labeled crop) -> legal best move."""
+    """Read board geometry + exact FEN (CDP or sharp 640x640 rim-labeled crop in 1 fast call) -> legal best move."""
     from core import gemini
 
+    img_ctx = None
     cdp = _detect_board_via_cdp()
     rect: tuple[int, int, int, int] | None = None
     side = "white"
@@ -336,63 +331,104 @@ def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: b
         _BOARD_CACHE.update({"rect": rect, "bottom_side": side, "updated_at": time.monotonic()})
 
     if rect is None:
-        rect, side, err = _get_or_detect_board(force=force_redetect, bottom_override=bottom_override)
+        img_ctx = _capture_screen_pil()
+        rect, side, err = _get_or_detect_board(force=force_redetect, bottom_override=bottom_override, img_ctx=img_ctx)
         if rect is None:
             return {"ok": False, "error": err}
 
     turn_char = "b" if side == "black" else "w"
     board_obj = chess_engine.normalize_fen_board(fen_board, turn=turn_char) if fen_board else None
+    backup_data: dict[str, Any] = {}
 
     if board_obj is None:
-        img, _pm, mon_log = _capture_screen_pil()
+        img, _pm, mon_log = img_ctx or _capture_screen_pil()
         px_l, px_t, px_w, px_h = _logical_rect_to_phys(rect, img.size, mon_log)
         crop = img.crop((px_l, px_t, min(img.width, px_l + px_w), min(img.height, px_t + px_h)))
         labeled = chess_engine.annotate_board_crop(crop, bottom_side=side)
 
         prompt = (
-            f"You are viewing a sharp cropped chess board with file/rank labels (bottom_side={side}).\n"
-            "Carefully read every piece on all 8 ranks from rank 8 down to rank 1 (uppercase=White PNBRQK, lowercase=Black pnbrqk).\n"
-            f"Assume it is {'Black' if side == 'black' else 'White'}'s turn to move unless visibly clear otherwise.\n"
-            'Return ONLY valid JSON: {"fen_board": "<8 ranks separated by />", "turn": "w"|"b", '
-            '"bottom_side": "white"|"black", "fallback_from": "e2", "fallback_to": "e4", "fallback_san": "e4", "fallback_reason": "..."}'
+            f"Read this chess board image carefully (rim shows files & ranks; current assumption bottom_side={side}).\n"
+            "1) Verify whether White pieces or Black pieces are at the bottom ('bottom_side').\n"
+            "2) Transcribe all 8 ranks from rank 8 down to rank 1 into 'fen_board' (White=PNBRQK, Black=pnbrqk, digits 1-8 for empty squares).\n"
+            "3) Also give your best move ('best_from', 'best_to', 'san', 'reason') for the player at the bottom.\n"
+            'Return ONLY valid JSON: {"bottom_side": "white"|"black", "turn": "w"|"b", "fen_board": "...", '
+            '"best_from": "e2", "best_to": "e4", "san": "e4", "reason": "one short sentence"}'
         )
-        resp = gemini.call([prompt, labeled], tier=gemini.SMART, timeout_ms=25_000)
+        resp = gemini.call([prompt, labeled], tier=gemini.FAST, timeout_ms=16_000)
         data = _extract_json_obj(getattr(resp, "text", "") if resp is not None else "")
         if not data:
-            return {"ok": False, "error": "Could not read chess pieces from the board."}
+            return {"ok": False, "error": "Could not read chess board from screen right now."}
+        backup_data = data
 
         if not bottom_override and data.get("bottom_side"):
             side = "black" if str(data["bottom_side"]).lower().startswith("b") else "white"
-        turn_char = "b" if (bottom_override and side == "black") or str(data.get("turn") or turn_char).lower().startswith("b") else "w"
+        turn_char = "b" if (bottom_override and side == "black") or str(data.get("turn") or ("b" if side == "black" else "w")).lower().startswith("b") else "w"
         if bottom_override:
             turn_char = "b" if side == "black" else "w"
+        _BOARD_CACHE["bottom_side"] = side
 
         board_obj = chess_engine.normalize_fen_board(str(data.get("fen_board") or ""), turn=turn_char)
-        if board_obj is None:
-            fb_pair = parse_move_squares(from_sq=str(data.get("fallback_from") or ""), to_sq=str(data.get("fallback_to") or ""))
-            if fb_pair is None:
-                return {"ok": False, "error": "Could not parse a valid chess position or move from the board."}
+
+    if board_obj is not None:
+        _BOARD_CACHE["last_fen"] = board_obj.fen()
+        best = chess_engine.find_best_move(board_obj.fen(), max_time_s=1.4, max_depth=4)
+        if best.get("ok"):
             return {
                 "ok": True,
                 "rect": rect,
                 "bottom_side": side,
-                "from": fb_pair[0],
-                "to": fb_pair[1],
-                "san": str(data.get("fallback_san") or f"{fb_pair[0]}->{fb_pair[1]}"),
-                "reason": str(data.get("fallback_reason") or "Suggested directly from board vision."),
-                "engine": "vision-fallback",
+                "fen": board_obj.fen(),
+                "board_obj": board_obj,
+                **best,
             }
 
-    best = chess_engine.find_best_move(board_obj.fen(), max_time_s=1.5, max_depth=4)
-    if not best.get("ok"):
-        return {"ok": False, "error": best.get("error") or "Chess engine could not compute a legal move."}
-    return {
-        "ok": True,
-        "rect": rect,
-        "bottom_side": side,
-        "fen": board_obj.fen(),
-        **best,
-    }
+    # Vision backup if FEN had a square-counting glitch
+    fb_pair = parse_move_squares(
+        move=str(backup_data.get("san") or ""),
+        from_sq=str(backup_data.get("best_from") or backup_data.get("from_square") or ""),
+        to_sq=str(backup_data.get("best_to") or backup_data.get("to_square") or ""),
+    )
+    if fb_pair is not None:
+        return {
+            "ok": True,
+            "rect": rect,
+            "bottom_side": side,
+            "from": fb_pair[0],
+            "to": fb_pair[1],
+            "san": str(backup_data.get("san") or f"{fb_pair[0]}->{fb_pair[1]}"),
+            "reason": str(backup_data.get("reason") or "Recommended from visual board analysis."),
+            "engine": "vision-backup",
+        }
+    return {"ok": False, "error": "Detected the chess board, but could not parse a valid legal move."}
+
+
+def _resolve_squares_smart(move: str = "", from_sq: str = "", to_sq: str = "", *, bottom_override: str = "") -> tuple[str, str, str] | None:
+    """Resolve full pair OR SAN ('Nf3', 'e4', 'O-O', 'knight to f3') using cached/scanned board."""
+    pair = parse_move_squares(move=move, from_sq=from_sq, to_sq=to_sq)
+    if pair is not None:
+        return pair[0], pair[1], ""
+
+    raw_hint = str(move or to_sq or "").strip()
+    if not raw_hint:
+        return None
+
+    import chess
+    board_obj = None
+    cached_fen = str(_BOARD_CACHE.get("last_fen") or "").strip()
+    if cached_fen:
+        try:
+            board_obj = chess.Board(cached_fen)
+        except Exception:
+            board_obj = None
+    if board_obj is None:
+        analysis = _read_position_and_best_move(bottom_override=bottom_override)
+        board_obj = analysis.get("board_obj")
+
+    if board_obj is not None:
+        mv = chess_engine.resolve_move_input(board_obj, raw_hint, from_sq=from_sq, to_sq=to_sq)
+        if mv is not None:
+            return chess.square_name(mv.from_square), chess.square_name(mv.to_square), (chess.piece_symbol(mv.promotion) if mv.promotion else "")
+    return None
 
 
 def move_piece(
@@ -448,7 +484,11 @@ def move_piece(
             err_s = getattr(res, "error", "")
         else:
             _notify_cursor(fx, fy, f"Piece {f_sq.upper()}", duration_ms=220)
-            r1 = screenact.click(screenact.Point(fx, fy, origin="chess_board", label=f_sq), verify=False)
+            r1 = screenact.click(
+                screenact.Point(fx, fy, origin="chess_board", label=f_sq),
+                verify=False,
+                restore_cursor=False,  # keep pointer steady on selected piece before clicking destination
+            )
             if not getattr(r1, "ok", False):
                 return {"ok": False, "error": getattr(r1, "error", "") or f"Could not click {f_sq}."}
             time.sleep(0.11)
@@ -457,7 +497,6 @@ def move_piece(
             ok = bool(getattr(r2, "ok", False))
             err_s = getattr(r2, "error", "")
 
-            # Verify whether the destination square visually changed; if not, fallback to smooth drag!
             if ok and pre_to_patch is not None and hasattr(screenact, "_patch_diff_metrics"):
                 time.sleep(0.14)
                 post_to_patch = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
@@ -474,7 +513,6 @@ def move_piece(
                     ok = bool(getattr(res_d, "ok", False))
                     err_s = getattr(res_d, "error", "")
 
-        # Handle pawn promotion popup cleanly when moving onto rank 8 or 1
         if ok and promotion and t_sq[1] in ("1", "8"):
             time.sleep(0.24)
             screenact.click(screenact.Point(tx, ty, origin="chess_board", label=f"{t_sq}-promote"), verify=False)
@@ -510,36 +548,42 @@ def move_piece(
 
 
 def chess_assistant(parameters: dict, player=None, **_ctx) -> str:
-    """Chess helper action: move_piece | suggest_move | play_best_move | set_board | reset_board."""
+    """Chess helper action: detect_board | move_piece | suggest_move | play_best_move | set_board | reset_board."""
     p = parameters or {}
     action = str(p.get("action") or "suggest_move").strip().lower()
 
     if action == "reset_board":
-        _BOARD_CACHE.update({"rect": None, "updated_at": 0.0})
-        return outcome.done("chess_assistant", action="reset_board", detail="Cleared cached board coordinates.")
+        _BOARD_CACHE.update({"rect": None, "last_fen": "", "updated_at": 0.0})
+        return outcome.done("chess_assistant", action="reset_board", detail="Cleared cached board coordinates and FEN.")
 
-    if action == "set_board":
-        side = "black" if str(p.get("bottom_side") or "").strip().lower().startswith("b") else "white"
-        _BOARD_CACHE["bottom_side"] = side
-        rect, _, err = _get_or_detect_board(force=True, bottom_override=side)
+    if action in ("set_board", "detect_board"):
+        side_arg = str(p.get("bottom_side") or "").strip().lower()
+        rect, side, err = _get_or_detect_board(force=True, bottom_override=side_arg)
         if rect is None:
             return outcome.failed("chess_assistant", err)
-        return outcome.done("chess_assistant", action="set_board", bottom_side=side)
+        _notify_cursor(rect[0] + rect[2] // 2, rect[1] + rect[3] // 2, f"Board ({side})", duration_ms=220)
+        return outcome.done("chess_assistant", action=action, rect=list(rect), bottom_side=side, verified=True)
 
     if action in ("move", "move_piece", "play_move"):
-        pair = parse_move_squares(
+        resolved = _resolve_squares_smart(
             move=str(p.get("move") or ""),
             from_sq=str(p.get("from_square") or p.get("from") or ""),
             to_sq=str(p.get("to_square") or p.get("to") or ""),
+            bottom_override=str(p.get("bottom_side") or ""),
         )
-        if pair is None:
-            return outcome.failed("chess_assistant", "Provide from_square and to_square (e.g. from_square='e2', to_square='e4') or move='e2 to e4'.")
+        if resolved is None:
+            return outcome.failed(
+                "chess_assistant",
+                "Could not identify move squares. Say e.g. 'e2 to e4', 'Nf3', 'e4', or 'castle'.",
+            )
+        f_sq, t_sq, promo = resolved
         res = move_piece(
-            pair[0],
-            pair[1],
+            f_sq,
+            t_sq,
             bottom_side=str(p.get("bottom_side") or ""),
             method=str(p.get("method") or "click"),
             force_redetect=bool(p.get("force_redetect", False)),
+            promotion=promo or "q",
         )
         if res.get("ok"):
             return outcome.done("chess_assistant", action="move_piece", **res)
@@ -609,16 +653,16 @@ TOOL = {
     "name": "chess_assistant",
     "description": (
         "Plays and coaches chess on screen (Chess.com, Lichess, or any chess app). "
-        "Detects the 8x8 board via Chrome DOM or OpenCV grid detection, reads the position "
-        "to find a 100% legal engine-verified best move, and moves pieces accurately with "
-        "click-then-click plus automatic drag fallback."
+        "Detects the 8x8 board cleanly, reads the position to find a legal "
+        "engine-verified best move, and moves pieces via SAN ('Nf3', 'e4', 'O-O') "
+        "or squares ('e2 to e4') with click + automatic drag fallback."
     ),
     "parameters": {
         "type": "OBJECT",
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "move_piece | suggest_move | play_best_move | set_board | reset_board",
+                "description": "move_piece | suggest_move | play_best_move | detect_board | set_board | reset_board",
             },
             "from_square": {
                 "type": "STRING",
@@ -630,7 +674,7 @@ TOOL = {
             },
             "move": {
                 "type": "STRING",
-                "description": "Optional move string such as 'e2 to e4' or 'g1f3'",
+                "description": "Move string: 'e2 to e4', 'g1f3', SAN like 'Nf3'/'e4'/'O-O', or 'knight f3'",
             },
             "bottom_side": {
                 "type": "STRING",
