@@ -5,7 +5,7 @@ import threading
 import time
 from pathlib import Path
 
-from core import outcome
+from core import confirm, outcome
 from core.lazyimport import LazyModule, installed
 
 # Imported on first USE, not at launch — see core/lazyimport.py. PAUSE is 0.06
@@ -178,52 +178,23 @@ def _desktop_send(app_name: str, receiver: str, message: str) -> str:
     )
 
 def _send_whatsapp(receiver: str, message: str) -> str:
-    """WhatsApp goes through the verified driver when there is one.
-
-    _desktop_send below is a sequence of keystrokes with sleeps between them:
-    it presses Win, types the app name, presses Ctrl+F, types the contact,
-    presses Enter twice and reports success — without ever reading back which
-    window received any of that. When the machine is a second slower than the
-    sleeps assume, the whole sequence lands somewhere else and the user is
-    still told the message was sent.
-
-    plugins/_whatsapp_core.py already drives WhatsApp properly for the calling
-    plugins: it finds the real window, opens the conversation, checks the
-    conversation is the right person's, types, and confirms the box emptied
-    before it says "sent". Using it here costs nothing and removes the one
-    failure that matters — a message reported as delivered that never left.
-
-    The blind path stays as the fallback for a machine where the driver cannot
-    run at all (the plugin file removed, a missing dependency, no WhatsApp).
-    But once the driver HAS run, its answer stands: falling back after it
-    refused to send is how a message ends up typed into the wrong
-    conversation, which is worse than not sending it.
-    """
+    """Send a WhatsApp Desktop message via WhatsAppAdapter (UIA + cursor verified)."""
     try:
-        from plugins import _whatsapp_core as wa
-    except Exception as e:
-        print(f"[SendMessage] WhatsApp driver unavailable ({e}) — typing blind.")
-        return _desktop_send("WhatsApp", receiver, message)
+        from core.app_adapters import _WHATSAPP
 
-    try:
-        transport, why = wa.get()
-    except Exception as e:
-        print(f"[SendMessage] WhatsApp driver failed to start ({e}) — typing blind.")
-        return _desktop_send("WhatsApp", receiver, message)
-
-    if transport is None:
-        print(f"[SendMessage] {why} — typing blind.")
-        return _desktop_send("WhatsApp", receiver, message)
-
-    sent, failure = transport.send_message_to(receiver, message)
-    if sent:
-        # The one platform that can say `done`: the driver opened the
-        # conversation, proved it was the right person's, typed, and confirmed
-        # the box emptied.
-        return outcome.done("send_message", platform="WhatsApp",
-                            to=receiver, verified=True)
-    return outcome.failed("send_message", failure,
-                          platform="WhatsApp", to=receiver)
+        res = _WHATSAPP.send_message(receiver, message)
+        if res.get("ok"):
+            if res.get("verified"):
+                return outcome.done("send_message", platform="WhatsApp", to=receiver, verified=True)
+            return outcome.unverified(
+                "send_message",
+                f"typed message to {receiver} in WhatsApp, but delivery could not be fully confirmed",
+                platform="WhatsApp",
+                to=receiver,
+            )
+        return outcome.failed("send_message", res.get("error") or f"WhatsApp send to {receiver!r} failed", platform="WhatsApp", to=receiver)
+    except Exception as exc:
+        return outcome.failed("send_message", f"WhatsApp send error: {exc}", platform="WhatsApp", to=receiver)
 
 def _send_telegram(receiver: str, message: str) -> str:
     return _desktop_send("Telegram", receiver, message)
@@ -331,7 +302,7 @@ def send_message(
     if not message_text:
         return outcome.failed("send_message", "no message text was given",
                               to=receiver)
-    if not _PYAUTOGUI:
+    if not _PYAUTOGUI and "whatsapp" not in platform.lower():
         return outcome.failed(
             "send_message",
             "PyAutoGUI is not installed, so the desktop cannot be driven - "
@@ -339,26 +310,26 @@ def send_message(
             to=receiver, platform=platform,
         )
 
-    preview = message_text[:50] + ("…" if len(message_text) > 50 else "")
-    print(f"[SendMessage] 📨 {platform} → {receiver}: {preview}")
-    if player:
-        player.write_log(f"[msg] {platform} → {receiver}")   # the message itself IS the news
+    preview = message_text[:80] + ("…" if len(message_text) > 80 else "")
 
-    threading.Thread(
-        target=_send_and_report,
-        args=(player, platform, receiver, message_text),
-        daemon=True, name="send-message",
-    ).start()
+    def _confirmed_send() -> str:
+        print(f"[SendMessage] 📨 Confirmed {platform} → {receiver}: {preview}")
+        if player:
+            player.write_log(f"[msg] {platform} → {receiver}")
+        return _send_and_report(player, platform, receiver, message_text)
 
-    # Sending opens an application, searches for a person and types — several
-    # seconds during which the old code held the whole conversation still. The
-    # answer goes out now and the result follows, which is the shape
-    # whatsapp_call.py settled on for the same reason.
-    return outcome.started("send_message", platform=platform, to=receiver)
+    # Strict code-enforced permission gate: nothing searches, types, or sends
+    # on WhatsApp or any messaging app until the user clicks CONFIRM on screen.
+    return confirm.request(
+        "send_message",
+        f"SEND {platform.upper()} MESSAGE",
+        f"To: {receiver}\nMessage: {preview}",
+        _confirmed_send,
+    )
 
 
 def _send_and_report(player, platform: str, receiver: str,
-                     message_text: str) -> None:
+                     message_text: str) -> str:
     """Do the sending, then say what actually happened — including when it did
     not happen, and including when nobody can tell.
 
@@ -392,7 +363,7 @@ def _send_and_report(player, platform: str, receiver: str,
     if verified:
         # It went, and the user asked for it to go. Announcing a success they
         # already expect is noise — the log and the panel carry the record.
-        return
+        return result
 
     if player and hasattr(player, "request_say"):
         try:
@@ -404,22 +375,19 @@ def _send_and_report(player, platform: str, receiver: str,
             )
         except Exception:
             pass
+    return result
 
 
 # ── Tool declaration (auto-discovered by core/action_loader.py) ──────────────
 TOOL = {
     "name": "send_message",
     "description": (
-        "Sends a text message via WhatsApp, Telegram, or another messaging "
-        "platform. Write 'message_text' in the USER'S OWN LANGUAGE, exactly "
-        "what they asked to be said. "
-        "This tool answers immediately and sends in the background. On "
-        "status=started say only that you are sending it, never that it is "
-        "sent. The result follows separately: status=done means it was "
-        "confirmed delivered to the conversation, status=unverified means the "
-        "keystrokes went out and NOBODY can confirm it arrived - say exactly "
-        "that - and status=failed means it did not go. Never tell the user a "
-        "message was sent unless the result said status=done."
+        "Sends a text message via WhatsApp Desktop, Telegram, or another messaging "
+        "platform — STRICTLY permission-based via on-screen HUD confirmation. "
+        "Write 'message_text' in the USER'S OWN LANGUAGE, exactly what they asked "
+        "to be said. When this returns [CONFIRMATION_PENDING], ask the user in "
+        "one short sentence to press CONFIRM on the HUD; never claim the message "
+        "was sent until confirmed and delivered."
     ),
     "tier": "core",
     "parameters": {

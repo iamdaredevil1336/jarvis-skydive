@@ -3096,6 +3096,30 @@ class SkydiveActionToolTests(unittest.TestCase):
             self.assertIn("Highlighted documentation text", res_sel)
             m_clip.copy.assert_any_call("old clipboard")
 
+        # 8) Strictly Permission-Based WhatsApp Messaging (confirm.request gate + WhatsAppAdapter.send_message)
+        from actions import send_message
+        from core import confirm
+
+        with mock.patch.object(confirm, "request", return_value="[CONFIRMATION_PENDING] Send WhatsApp?") as m_req, \
+             mock.patch("actions.send_message._send_and_report") as m_bg:
+            res_wa_gate = send_message.send_message({
+                "receiver": "Rahul",
+                "message_text": "On my way",
+                "platform": "WhatsApp",
+            })
+            self.assertIn("[CONFIRMATION_PENDING]", res_wa_gate)
+            m_req.assert_called_once()
+            self.assertEqual(m_req.call_args[0][0], "send_message")
+            self.assertIn("WHATSAPP", m_req.call_args[0][1])
+            m_bg.assert_not_called()
+
+        res_wa_direct = send_message._send_whatsapp("Rahul", "On my way")
+        self.assertIsInstance(res_wa_direct, str)
+        with mock.patch.object(app_adapters._WHATSAPP, "send_message", return_value={"ok": True, "verified": True, "platform": "WhatsApp", "to": "Rahul"}):
+            res_wa_ok = send_message._send_whatsapp("Rahul", "On my way")
+            self.assertIn("status=done", res_wa_ok)
+            self.assertIn("verified=true", res_wa_ok)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

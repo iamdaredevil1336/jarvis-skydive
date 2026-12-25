@@ -1661,6 +1661,123 @@ class WhatsAppAdapter(BaseDesktopAdapter):
     def search(self, query: str, *, submit: bool = True, clear_first: bool = True) -> dict[str, Any]:
         return search_in_app(query=query, app_name="WhatsApp", submit=submit, clear_first=clear_first)
 
+    def send_message(self, receiver: str, message: str) -> dict[str, Any]:
+        """Search and focus WhatsApp contact cleanly via UIA + green cursor, verify chat, type, and send."""
+        from core import action_logger, appidentity, perception, screenact, screenview
+
+        who = str(receiver or "").strip()
+        msg = str(message or "").strip()
+        if not who or not msg:
+            return {"ok": False, "error": "WhatsApp send_message requires receiver and non-empty message."}
+
+        # 1) Focus existing WhatsApp window or launch it cleanly.
+        if not appidentity.running("whatsapp", include_self=False):
+            try:
+                from actions.open_app import open_app
+                open_app({"app_name": "WhatsApp"})
+                deadline = time.monotonic() + 8.0
+                while time.monotonic() < deadline:
+                    if appidentity.running("whatsapp", include_self=False):
+                        break
+                    time.sleep(0.35)
+            except Exception as exc:
+                return {"ok": False, "error": f"Could not launch WhatsApp: {exc}"}
+
+        foc = screenact.focus_app("WhatsApp")
+        if not getattr(foc, "ok", False):
+            return {"ok": False, "error": "Could not bring WhatsApp window to the front."}
+        time.sleep(0.30)
+
+        # 2) Search for contact using universal UIA/shortcut cursor search.
+        sres = search_in_app(query=who, app_name="WhatsApp", submit=True, clear_first=True)
+        if not sres.get("ok"):
+            return {"ok": False, "error": sres.get("error") or f"Could not search WhatsApp for {who!r}."}
+        time.sleep(0.65)
+
+        # If search didn't auto-open the chat, press down + enter or click the matching contact row.
+        win_rect = _rect_of_active_window()
+        view = screenview.look(budget_s=1.4, allow_ocr=True, fuse_ocr=True)
+        who_tokens = [tok.lower() for tok in re.split(r"\s+", who) if len(tok) >= 2]
+        contact_hits = [
+            e for e in (view.find(who, interactable_only=False, limit=6) if view else [])
+            if _rect_contains(win_rect, *_el_center(e))
+        ]
+        # Avoid clicking inside the search box itself (top 140px).
+        top_cut = (win_rect[1] + 135) if win_rect else 150
+        chat_row = next((e for e in contact_hits if _el_center(e)[1] > top_cut), None)
+        if chat_row is not None:
+            rx, ry = _el_center(chat_row)
+            _notify_ai_cursor(rx, ry, label=f"Chat: {who[:18]}", duration_ms=240)
+            ctrl = _ctrl_begin(settle_s=0.6)
+            try:
+                screenact.click(chat_row, verify=False)
+                time.sleep(0.35)
+            finally:
+                _ctrl_end(ctrl, (rx, ry))
+
+        # 3) Verify active conversation shows the intended contact before typing.
+        snap = perception.perceive(allow_ocr=True, fuse_ocr=True, allow_cv=False, capture_image=False, budget_s=1.2)
+        screen_blob = " ".join([str(snap.title or ""), *snap.text_lines(max_lines=35)]).lower()
+        chat_verified = bool(who_tokens and all(tok in screen_blob for tok in who_tokens[:2]))
+        if not chat_verified and not contact_hits:
+            return {
+                "ok": False,
+                "error": f"Could not verify WhatsApp opened chat for {who!r}; refused typing to prevent sending to the wrong contact.",
+            }
+
+        # 4) Find message input box near bottom of WhatsApp window and type + send.
+        view2 = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+        composer = None
+        if view2 is not None:
+            for hint in ("Type a message", "Message", "Write a message"):
+                hits = view2.find(hint, roles=("textbox", "edit", "document"), limit=4)
+                in_win = [e for e in hits if _rect_contains(win_rect, *_el_center(e))]
+                if in_win:
+                    composer = in_win[0]
+                    break
+            if composer is None and win_rect:
+                bot_cut = win_rect[3] - 180
+                for el in getattr(view2, "elements", []) or []:
+                    role = str(getattr(el, "role", "") or "").lower()
+                    if role in ("textbox", "edit") and not getattr(el, "protected", False):
+                        cx, cy = _el_center(el)
+                        if _rect_contains(win_rect, cx, cy) and cy >= bot_cut and getattr(el, "width", 0) >= 120:
+                            composer = el
+                            break
+
+        ctrl = _ctrl_begin(settle_s=0.8)
+        try:
+            if composer is not None:
+                cx, cy = _el_center(composer)
+                _notify_ai_cursor(cx, cy, label="WhatsApp Box", duration_ms=220)
+                r_type = screenact.type_text(msg, target=composer, clear_first=False)
+            else:
+                if win_rect:
+                    _notify_ai_cursor((win_rect[0] + win_rect[2]) // 2, win_rect[3] - 60, label="WhatsApp Box", duration_ms=200)
+                r_type = screenact.type_text(msg)
+
+            if not getattr(r_type, "ok", False):
+                return {"ok": False, "error": getattr(r_type, "error", "") or "Failed typing WhatsApp message."}
+
+            time.sleep(0.10)
+            r_enter = screenact.press("enter")
+            ok_send = bool(getattr(r_enter, "ok", False))
+            action_logger.log_action(
+                "whatsapp_send",
+                origin="uia+cursor" if composer is not None else "cursor",
+                target=f"{who}: {msg[:40]}",
+                ok=ok_send,
+                verified=chat_verified,
+            )
+            return {
+                "ok": ok_send,
+                "verified": bool(ok_send and chat_verified),
+                "platform": "WhatsApp",
+                "to": who,
+            }
+        finally:
+            _ctrl_end(ctrl)
+
 
 # Data-driven universal desktop app search profiles: UIA labels + fallback shortcuts.
 _APP_SEARCH_PROFILES: tuple[tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]], ...] = (

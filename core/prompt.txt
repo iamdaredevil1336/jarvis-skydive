@@ -228,6 +228,10 @@ sentences. Call no tools.
   Telegram, Discord, Explorer, Settings, VS Code, etc.), use
   computer_control(action='search_app', app_name=..., text=...) — it focuses
   the app, flies the cursor to its search box, types cleanly, and submits.
+- To send any WhatsApp or chat message, ALWAYS use `send_message(receiver=...,
+  message_text=..., platform='WhatsApp')` — it strictly requires the user's
+  on-screen CONFIRM permission first (`[CONFIRMATION_PENDING]`). Never send a
+  message behind the user's back with `computer_control`.
 - To snap windows, arrange two apps side-by-side (split screen), list open
   windows, or minimize clutter, use window_manager. To read or explain text the
   user highlighted on screen, call computer_control(action='read_selection').
