@@ -229,6 +229,9 @@ sentences. Call no tools.
   computer_control(action='search_app', app_name=..., text=...) — it focuses
   the app, flies the cursor to its search box, types cleanly, and submits.
 - To inspect what is on screen before acting, call read_screen (UIA + OCR).
+- Actively use cursor actions (move, click, double_click, scroll, drag) when
+  interacting with UI controls, selecting items, or navigating pages/apps so
+  your green AI cursor visibly operates every step.
 - For multi-step desktop tasks or clicking/typing inside an app, use
   skydive_control(action='run_task', goal=...) or the fast desktop tools
   (move, click, double_click, type_text, press_key, scroll).

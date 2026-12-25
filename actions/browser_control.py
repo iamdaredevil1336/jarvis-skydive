@@ -1106,14 +1106,36 @@ class _BrowserSession:
         base = _SEARCH_ENGINES.get(engine.lower(), _SEARCH_ENGINES["google"])
         return await self.go_to(base + quote_plus(str(query or "").strip()))
 
+    async def _fly_cursor_to_locator(self, page, loc, label: str = "Browser") -> None:
+        """Fly JARVIS's glowing green AI cursor to a Playwright locator's desktop position."""
+        try:
+            box = await loc.bounding_box(timeout=1_000)
+            if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+                return
+            win = await page.evaluate(
+                "() => ({sx: window.screenX || 0, sy: window.screenY || 0, "
+                "ch: Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0)), "
+                "cw: Math.max(0, (window.outerWidth || 0) - (window.innerWidth || 0))})"
+            )
+            cx = int(round((win.get("sx", 0) + (win.get("cw", 0) * 0.5)) + box["x"] + box["width"] * 0.5))
+            cy = int(round((win.get("sy", 0) + win.get("ch", 92)) + box["y"] + box["height"] * 0.5))
+            from actions.skydive_control import show_cursor_at
+            show_cursor_at(cx, cy, label=str(label or "Click")[:28], color="green", duration_ms=260)
+        except Exception:
+            pass
+
     async def click(self, selector: str = None, text: str = None) -> str:
         page = await self._get_page()
         try:
             if text:
-                await page.get_by_text(text, exact=False).first.click(timeout=8_000)
+                loc = page.get_by_text(text, exact=False).first
+                await self._fly_cursor_to_locator(page, loc, f"Click: {text}")
+                await loc.click(timeout=8_000)
                 return f"Clicked text: '{text}'"
             if selector:
-                await page.click(selector, timeout=8_000)
+                loc = page.locator(selector).first
+                await self._fly_cursor_to_locator(page, loc, f"Click: {selector}")
+                await loc.click(timeout=8_000)
                 return f"Clicked selector: {selector}"
             return outcome.failed("browser_control",
                                   "no element was named to click")
@@ -1130,6 +1152,7 @@ class _BrowserSession:
         page = await self._get_page()
         try:
             el = page.locator(selector).first if selector else page.locator(":focus")
+            await self._fly_cursor_to_locator(page, el, f"Type: {str(text)[:18]}")
             if clear_first:
                 await el.clear()
             await el.type(text, delay=50)
@@ -1141,6 +1164,15 @@ class _BrowserSession:
 
     async def scroll(self, direction: str = "down", amount: int = 500) -> str:
         page = await self._get_page()
+        try:
+            win = await page.evaluate(
+                "() => ({cx: (window.screenX||0) + (window.outerWidth||1200)*0.5, "
+                "cy: (window.screenY||0) + (window.outerHeight||800)*0.5})"
+            )
+            from actions.skydive_control import show_cursor_at
+            show_cursor_at(int(win.get("cx", 640)), int(win.get("cy", 420)), label=f"Scroll {direction}", color="green", duration_ms=220)
+        except Exception:
+            pass
         try:
             y = amount if direction == "down" else -amount
             await page.mouse.wheel(0, y)
@@ -1187,22 +1219,25 @@ class _BrowserSession:
             try:
                 loc = page.get_by_role(role, name=description)
                 if await loc.count() > 0:
+                    await self._fly_cursor_to_locator(page, loc.first, f"Click: {description}")
                     await loc.first.click(timeout=5_000)
                     return f"Clicked ({role}): '{description}'"
             except Exception:
                 pass
         escaped = description.replace("\\", "\\\\").replace('"', '\\"')
-        for attempt in (
-            lambda: page.get_by_text(description, exact=False).first.click(timeout=5_000),
-            lambda: page.get_by_placeholder(description, exact=False).first.click(timeout=5_000),
-            lambda: page.locator(
+        for loc in (
+            page.get_by_text(description, exact=False).first,
+            page.get_by_placeholder(description, exact=False).first,
+            page.locator(
                 f'[alt*="{escaped}" i],[title*="{escaped}" i],'
                 f'[aria-label*="{escaped}" i]'
-            ).first.click(timeout=5_000),
+            ).first,
         ):
             try:
-                await attempt()
-                return f"Clicked: '{description}'"
+                if await loc.count() > 0:
+                    await self._fly_cursor_to_locator(page, loc, f"Click: {description}")
+                    await loc.click(timeout=5_000)
+                    return f"Clicked: '{description}'"
             except Exception:
                 pass
         return f"Could not find element: '{description}'"
@@ -1221,6 +1256,7 @@ class _BrowserSession:
                 el = loc.first
                 if await el.count() == 0:
                     continue
+                await self._fly_cursor_to_locator(page, el, f"Type: {description}")
                 await el.clear()
                 await el.type(text, delay=50)
                 return f"Typed into ({method}): '{description}'"

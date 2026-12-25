@@ -652,15 +652,30 @@ def _press(key: str) -> str:
 
 
 def _scroll(direction: str = "down", amount: int = 3) -> str:
-    _notify_cursor(None, None, f"scroll {direction}")
+    scroll_pt = None
+    try:
+        from core import app_adapters, screenview
+        if not screenview.is_own_pid(screenview.foreground_pid()):
+            rect = app_adapters._rect_of_active_window()
+            if rect and (rect[2] - rect[0]) > 120 and (rect[3] - rect[1]) > 120:
+                scroll_pt = ((rect[0] + rect[2]) // 2, (rect[1] + rect[3]) // 2)
+    except Exception:
+        scroll_pt = None
+    _notify_cursor(
+        scroll_pt[0] if scroll_pt else None,
+        scroll_pt[1] if scroll_pt else None,
+        f"Scroll {direction}",
+        duration_ms=240,
+    )
     amt = max(1, min(50, abs(int(amount))))
     _skydive_guard_begin()
     try:
         from core import action_logger, screenact
         from core.skydive import get_cursor_pos
         if screenact.available()[0]:
-            res = screenact.scroll(direction, amt)
-            pos = get_cursor_pos()
+            tgt = screenact.Point(scroll_pt[0], scroll_pt[1], origin="foreground", label="scroll") if scroll_pt else None
+            res = screenact.scroll(direction, amt, target=tgt)
+            pos = scroll_pt or get_cursor_pos()
             action_logger.log_action(
                 "scroll",
                 x=pos[0] if pos else None,
@@ -678,7 +693,7 @@ def _scroll(direction: str = "down", amount: int = 3) -> str:
     except Exception as exc:
         return outcome.failed("computer_control", f"scroll error: {exc}")
     finally:
-        _skydive_guard_end()
+        _skydive_guard_end(scroll_pt)
     _require_pyautogui()
     vertical = direction in ("up", "down")
     units = amt * 120 if sys.platform == "win32" else amt
