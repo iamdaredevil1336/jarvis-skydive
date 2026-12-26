@@ -96,7 +96,7 @@ def _capture_screen() -> tuple[bytes, str]:
 
     try:
         from core import platform_support, screenview
-        from core.skydive import primary_logical_rect
+        from core.skydive import active_monitor_logical_rect
         from core.skydive_planner import mask_own_windows
         platform_support.ensure_dpi_awareness()
     except Exception:
@@ -104,15 +104,35 @@ def _capture_screen() -> tuple[bytes, str]:
 
     with mss.mss() as sct:
         monitors = sct.monitors          # [0] = all combined, [1..n] = real screens
-        target   = monitors[1] if len(monitors) > 1 else monitors[0]
+        target = None
+        try:
+            mon_log = active_monitor_logical_rect()
+            cx = mon_log[0] + mon_log[2] // 2
+            cy = mon_log[1] + mon_log[3] // 2
+            scale = float(screenview.scale_factor() or 1.0)
+            pcx, pcy = cx * scale, cy * scale
+            for m in monitors[1:]:
+                if m["left"] <= pcx < m["left"] + m["width"] and m["top"] <= pcy < m["top"] + m["height"]:
+                    target = m
+                    break
+        except Exception:
+            mon_log = None
+        if target is None:
+            target = monitors[1] if len(monitors) > 1 else monitors[0]
         shot     = sct.grab(target)
         if _PIL and mask_own_windows is not None:
             try:
                 img = PIL.Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                mon_log = primary_logical_rect()
-                px_per_log = float(shot.size[0]) / float(max(1, mon_log[2]))
-                mon_d = {"left": mon_log[0], "top": mon_log[1], "width": mon_log[2], "height": mon_log[3]}
-                img, _ = mask_own_windows(img, mon_d, px_per_logical=px_per_log, own_rects=screenview.own_window_rects())
+                if mon_log is None:
+                    mon_log = active_monitor_logical_rect()
+                px_per_log = float(shot.size[0]) / float(max(1, target["width"])) * float(screenview.scale_factor() or 1.0)
+                mon_d = {
+                    "left": int(target["left"] / max(0.1, float(screenview.scale_factor() or 1.0))),
+                    "top": int(target["top"] / max(0.1, float(screenview.scale_factor() or 1.0))),
+                    "width": max(1, int(target["width"] / max(0.1, float(screenview.scale_factor() or 1.0)))),
+                    "height": max(1, int(target["height"] / max(0.1, float(screenview.scale_factor() or 1.0)))),
+                }
+                img, _ = mask_own_windows(img, mon_d, px_per_logical=float(screenview.scale_factor() or 1.0), own_rects=screenview.own_window_rects())
                 img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)

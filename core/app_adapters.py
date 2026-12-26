@@ -294,6 +294,26 @@ class ChromeAdapter:
         try:
             r_focus = screenact.press("ctrl+l")
             time.sleep(0.14)
+            if not screenact._focused_is_editable():
+                try:
+                    from core import screenview
+                    vw = screenview.look(budget_s=0.7, allow_ocr=False)
+                    addr_top = rect[1] if rect else 0
+                    addr_bot = addr_top + 130
+                    cands = [
+                        e for e in (getattr(vw, "elements", []) or [])
+                        if str(getattr(e, "role", "") or "").lower() in ("edit", "textbox", "combobox")
+                        and _rect_contains(rect, *_el_center(e))
+                        and addr_top <= _el_center(e)[1] <= addr_bot
+                    ]
+                    if cands:
+                        ax, ay = _el_center(cands[0])
+                        _notify_ai_cursor(ax, ay, label="Chrome Address", duration_ms=140)
+                        screenact.click(cands[0], verify=False, expect_process="chrome.exe")
+                        time.sleep(0.10)
+                        screenact.press("ctrl+a")
+                except Exception:
+                    pass
             r_type = screenact.type_text(norm_url)
             time.sleep(0.06)
             r_enter = screenact.press("enter")
@@ -653,6 +673,10 @@ class ChromeAdapter:
         try:
             screenact.press("ctrl+l")
             time.sleep(0.12)
+            if not screenact._focused_is_editable() and rect:
+                screenact.click(screenact.Point(bar_x, bar_y, origin="vision", label="Address bar"), verify=False, expect_process="chrome.exe")
+                time.sleep(0.08)
+                screenact.press("ctrl+l")
             r = screenact.type_text(text)
         finally:
             _ctrl_end(ctrl, (bar_x, bar_y))
@@ -686,7 +710,38 @@ class ChromeAdapter:
             except Exception as exc:
                 return {"ok": False, "error": str(exc), "tabs": []}
         wins = _find_chrome_windows()
-        tabs = [{"index": i + 1, "hwnd": w[0], "title": w[1], "active": i == 0} for i, w in enumerate(wins)]
+        tabs: list[dict[str, Any]] = []
+        if wins:
+            try:
+                from core import screenview
+                top_hwnd, top_title, top_rect = wins[0]
+                view = screenview.look(budget_s=0.9, allow_ocr=False)
+                tab_top = top_rect[1] if top_rect else 0
+                tab_bot = (tab_top + 76) if top_rect else 76
+                tab_els = [
+                    e for e in (getattr(view, "elements", []) or [])
+                    if str(getattr(e, "role", "") or "").lower() in ("tab", "tabitem", "tab_item")
+                    and str(getattr(e, "name", "") or "").strip()
+                    and _rect_contains(top_rect, *_el_center(e))
+                    and tab_top <= _el_center(e)[1] <= tab_bot
+                ]
+                seen_titles: set[str] = set()
+                for e in sorted(tab_els, key=lambda x: _el_center(x)[0]):
+                    nm = str(getattr(e, "name", "") or "").strip()
+                    low_nm = nm.lower()
+                    if low_nm in ("new tab", "close", "+") or low_nm in seen_titles:
+                        continue
+                    seen_titles.add(low_nm)
+                    tabs.append({
+                        "index": len(tabs),
+                        "hwnd": top_hwnd,
+                        "title": nm[:120],
+                        "active": bool(top_title and (top_title.lower() in low_nm or low_nm in top_title.lower())),
+                    })
+            except Exception:
+                pass
+        if not tabs:
+            tabs = [{"index": i, "hwnd": w[0], "title": w[1], "active": i == 0} for i, w in enumerate(wins)]
         return {"ok": bool(tabs), "backend": "chrome_desktop", "tabs": tabs, "error": "" if tabs else (err or "Chrome is not open.")}
 
     def switch_tab(self, target: Any) -> dict[str, Any]:
@@ -885,7 +940,7 @@ class YouTubeAdapter:
             await page.wait_for_function(
                 """() => {
                     const onResults = location.pathname.includes('/results') || location.search.includes('search_query=');
-                    const vids = document.querySelectorAll('ytd-video-renderer a#video-title');
+                    const vids = document.querySelectorAll('ytd-video-renderer a#video-title, ytd-rich-item-renderer a#video-title-link, yt-lockup-view-model a[href*="/watch"]');
                     return onResults && vids.length > 0;
                 }""",
                 timeout=15_000,
@@ -893,18 +948,21 @@ class YouTubeAdapter:
             await asyncio.sleep(0.5)
 
             extract_js = """() => {
-                const cards = [...document.querySelectorAll('ytd-video-renderer')];
+                const cards = [...document.querySelectorAll('ytd-video-renderer, ytd-rich-item-renderer, yt-lockup-view-model')];
                 const items = [];
+                const seen = new Set();
                 for (const c of cards) {
                     if (c.closest('ytd-ad-slot-renderer, ytd-in-feed-ad-layout-renderer')) continue;
-                    const a = c.querySelector('a#video-title');
+                    const a = c.querySelector('a#video-title, a#video-title-link, a.yt-lockup-metadata-view-model__title, a[href*="/watch"]');
                     if (!a || !a.href) continue;
                     if (!a.href.includes('/watch')) continue;
+                    if (seen.has(a.href)) continue;
                     const r = a.getBoundingClientRect();
                     if (r.width <= 0 || r.height <= 0) continue;
-                    const ch = c.querySelector('ytd-channel-name #text, ytd-channel-name a');
-                    const title = (a.getAttribute('title') || a.innerText || '').trim();
+                    const ch = c.querySelector('ytd-channel-name #text, ytd-channel-name a, .yt-content-metadata-view-model__metadata-row');
+                    const title = (a.getAttribute('title') || a.innerText || a.getAttribute('aria-label') || '').trim();
                     if (!title) continue;
+                    seen.add(a.href);
                     items.push({
                         index: items.length + 1,
                         title,
@@ -928,7 +986,7 @@ class YouTubeAdapter:
             vid_part = chosen_href.split("v=")[-1].split("&")[0] if "v=" in chosen_href else chosen_href
             clicked_vid = False
             try:
-                loc = page.locator(f'ytd-video-renderer a#video-title[href*="{vid_part}"]').first
+                loc = page.locator(f'a#video-title[href*="{vid_part}"], a#video-title-link[href*="{vid_part}"], yt-lockup-view-model a[href*="{vid_part}"]').first
                 await loc.scroll_into_view_if_needed()
                 await loc.click(timeout=6_000)
                 clicked_vid = True
@@ -936,7 +994,7 @@ class YouTubeAdapter:
                 # DOM JS click fallback on exact card link
                 await page.evaluate(
                     """(vid) => {
-                        const a = [...document.querySelectorAll('ytd-video-renderer a#video-title')].find(x => x.href && x.href.includes(vid));
+                        const a = [...document.querySelectorAll('a#video-title, a#video-title-link, yt-lockup-view-model a[href*="/watch"]')].find(x => x.href && x.href.includes(vid));
                         if (a) a.click();
                     }""",
                     vid_part,
@@ -1307,6 +1365,19 @@ class YouTubeAdapter:
 
         async def _flow() -> dict[str, Any]:
             page = await sess._get_page()
+            # Prefer an open YouTube watch/shorts tab if the active tab is not playing a video
+            cur_u = (page.url or "").lower()
+            if c != "section" and "youtube.com/watch" not in cur_u and "youtube.com/shorts" not in cur_u:
+                for p in sess._usable_pages():
+                    pu = (p.url or "").lower()
+                    if "youtube.com/watch" in pu or "youtube.com/shorts" in pu:
+                        page = p
+                        sess._page = p
+                        try:
+                            await p.bring_to_front()
+                        except Exception:
+                            pass
+                        break
             if c == "play_pause":
                 res = await page.evaluate(
                     """() => {
@@ -1391,6 +1462,14 @@ class YouTubeAdapter:
 
         ctrl = _ctrl_begin(settle_s=0.5)
         try:
+            # Ensure YouTube shortcut goes to the video player, never an active search/comment box.
+            if screenact._focused_is_editable():
+                screenact.press("escape")
+                time.sleep(0.06)
+                vx = ((rect[0] + rect[2]) // 2) if rect else cx
+                vy = (rect[1] + max(180, (rect[3] - rect[1]) // 3)) if rect else cy
+                screenact.click(screenact.Point(vx, vy, origin="vision", label="YT Player"), verify=False, expect_process="chrome.exe")
+                time.sleep(0.08)
             if cmd == "play_pause":
                 r = screenact.press("k")
             elif cmd == "mute":
@@ -1515,7 +1594,7 @@ class VSCodeAdapter(BaseDesktopAdapter):
         self.focus()
         screenact.press("ctrl+shift+p")
         time.sleep(0.15)
-        r = screenact.type_text(str(command_name), auto_focus=False)
+        r = screenact.type_text(str(command_name))
         screenact.press("enter")
         return {"ok": bool(getattr(r, "ok", False)), "command": command_name}
 
@@ -1566,14 +1645,14 @@ class NotepadAdapter(BaseDesktopAdapter):
         from core import screenact
 
         self.focus()
-        r = screenact.type_text(str(text or ""), auto_focus=False, clear_first=False)
+        r = screenact.type_text(str(text or ""), clear_first=False)
         return {"ok": bool(getattr(r, "ok", False)), "chars": len(str(text or ""))}
 
     def read_document_text(self) -> dict[str, Any]:
         from core import screenview
 
         view = screenview.look(budget_s=1.0, allow_ocr=True, fuse_ocr=True)
-        edits = [el for el in view.elements if el.role in (screenview.ROLE_EDIT, screenview.ROLE_DOCUMENT)]
+        edits = [el for el in view.elements if el.role in (screenview.ROLE_EDIT, screenview.ROLE_TEXT)]
         text = "\n".join(el.value or el.name for el in edits if (el.value or el.name))
         return {"ok": bool(edits or text), "app": view.app, "text": text}
 
@@ -1608,7 +1687,7 @@ class MicrosoftWordAdapter(BaseDesktopAdapter):
             from core import screenact
 
             self.focus()
-            r = screenact.type_text(str(text or ""), auto_focus=False)
+            r = screenact.type_text(str(text or ""))
             return {"ok": bool(getattr(r, "ok", False)), "source": "sendinput"}
 
 
@@ -1715,10 +1794,26 @@ class WhatsAppAdapter(BaseDesktopAdapter):
             finally:
                 _ctrl_end(ctrl, (rx, ry))
 
-        # 3) Verify active conversation shows the intended contact before typing.
+        # 3) Verify active conversation HEADER (right pane) shows intended contact before typing.
+        # Do NOT accept left-pane search input text as verification of the open chat!
         snap = perception.perceive(allow_ocr=True, fuse_ocr=True, allow_cv=False, capture_image=False, budget_s=1.2)
-        screen_blob = " ".join([str(snap.title or ""), *snap.text_lines(max_lines=35)]).lower()
-        chat_verified = bool(who_tokens and all(tok in screen_blob for tok in who_tokens[:2]))
+        header_texts: list[str] = []
+        if win_rect:
+            pane_split_x = win_rect[0] + int((win_rect[2] - win_rect[0]) * 0.30)
+            head_max_y = win_rect[1] + 150
+            for el in getattr(snap, "elements", []) or []:
+                ex, ey = _el_center(el)
+                if ex >= pane_split_x and win_rect[1] <= ey <= head_max_y:
+                    nm = str(getattr(el, "name", "") or "").strip()
+                    if nm:
+                        header_texts.append(nm)
+        header_blob = " ".join(header_texts).lower()
+        chat_verified = bool(who_tokens and all(tok in header_blob for tok in who_tokens[:2]))
+        if not chat_verified and not header_texts:
+            # Narrow fallback only if right pane elements were unavailable, checking title/lines minus query string
+            non_search_lines = [str(ln) for ln in snap.text_lines(max_lines=25) if str(ln).strip().lower() != who.lower()]
+            fallback_blob = " ".join([str(snap.title or ""), *non_search_lines]).lower()
+            chat_verified = bool(who_tokens and all(tok in fallback_blob for tok in who_tokens[:2]))
         if not chat_verified and not contact_hits:
             return {
                 "ok": False,
@@ -1885,7 +1980,7 @@ def search_in_app(
                 continue
             seen_h.add(hl)
             hits = (
-                view.find(h, roles=("textbox", "searchbox", "combobox"), limit=6)
+                view.find(h, roles=("textbox", "edit", "searchbox", "combobox"), limit=6)
                 or view.find(h, interactable_only=True, limit=4)
             )
             in_win = [e for e in hits if _rect_contains(win_rect, *_el_center(e))]
@@ -1898,7 +1993,7 @@ def search_in_app(
             top_limit = (win_rect[1] + 240) if win_rect else 260
             for el in getattr(view, "elements", []) or []:
                 role = str(getattr(el, "role", "") or "").lower()
-                if role not in ("textbox", "searchbox", "combobox"):
+                if role not in ("textbox", "edit", "searchbox", "combobox"):
                     continue
                 if getattr(el, "protected", False):
                     continue

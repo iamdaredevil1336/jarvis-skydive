@@ -168,12 +168,13 @@ TOOLS = [
         "name": "scroll",
         "tier": "core",
         "brief": "Scroll up, down, left, or right.",
-        "description": "Scroll the active window or page up/down/left/right.",
+        "description": "Scroll the active window or page up/down/left/right, optionally targeting a point or control.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
                 "direction": {"type": "STRING", "description": "up | down | left | right"},
                 "amount": {"type": "INTEGER", "description": "Scroll notches (default 3)"},
+                **_COORD_PROPS,
             },
         },
         "handler": _act_scroll,
@@ -188,6 +189,9 @@ TOOLS = [
             "properties": {
                 "text": {"type": "STRING", "description": "Text to type"},
                 "target_text": {"type": "STRING", "description": "Optional input label/placeholder to click first"},
+                "x": {"type": "NUMBER", "description": "Optional X coordinate of input box"},
+                "y": {"type": "NUMBER", "description": "Optional Y coordinate of input box"},
+                "coord_space": {"type": "STRING", "description": "'logical' (default) | 'normalized' (0..1000) | 'image'"},
                 "app_name": {"type": "STRING", "description": "Optional window to focus first"},
                 "clear_first": {"type": "BOOLEAN", "description": "Clear existing contents first"},
             },

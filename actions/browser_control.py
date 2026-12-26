@@ -384,6 +384,8 @@ def _find_opera_windows() -> Optional[str]:
     return shutil.which("opera") or None
 
 def _find_exe_windows(prog_name: str) -> Optional[str]:
+    import shlex
+
     try:
         import winreg
         paths_to_try = [
@@ -394,11 +396,18 @@ def _find_exe_windows(prog_name: str) -> Optional[str]:
             for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
                 try:
                     k   = winreg.OpenKey(hive, key_path)
-                    val = winreg.QueryValue(k, None)
+                    val = str(winreg.QueryValue(k, None) or "").strip()
                     winreg.CloseKey(k)
-                    exe = val.strip().strip('"').split('"')[0].split(" --")[0].strip()
-                    if exe and Path(exe).exists():
-                        return exe
+                    if not val:
+                        continue
+                    try:
+                        tokens = shlex.split(val, posix=False)
+                    except ValueError:
+                        tokens = [val.strip('"').split(" --")[0]]
+                    if tokens:
+                        exe = tokens[0].strip('"').strip()
+                        if exe and Path(exe).exists():
+                            return exe
                 except Exception:
                     continue
     except Exception:
@@ -790,8 +799,18 @@ class _BrowserSession:
         _load_playwright()
         self._pw = await async_playwright().start()
 
+    def is_alive(self) -> bool:
+        if not self._loop or self._loop.is_closed():
+            return False
+        if self._attached_cdp:
+            try:
+                return bool(self._cdp_browser is not None and self._cdp_browser.is_connected())
+            except Exception:
+                return False
+        return True
+
     def run(self, coro, timeout: int = 60) -> Any:
-        if not self._loop:
+        if not self._loop or self._loop.is_closed():
             raise RuntimeError(f"Session for '{self.browser_name}' not started.")
         future = asyncio.run_coroutine_threadsafe(coro, self._loop)
         return future.result(timeout=timeout)
@@ -852,10 +871,18 @@ class _BrowserSession:
         assert self._context is not None
         usable = [p for p in self._context.pages if self._is_usable_page(p)]
         if usable:
-            # Prefer whichever tab is currently visible/focused in Normal Chrome.
+            # Prefer whichever tab currently has input focus, then visibilityState, then non-blank URL.
             for p in reversed(usable):
                 try:
-                    vis = await p.evaluate("document.visibilityState")
+                    focused = await asyncio.wait_for(p.evaluate("document.hasFocus()"), timeout=1.0)
+                    if focused:
+                        self._page = p
+                        return p
+                except Exception:
+                    continue
+            for p in reversed(usable):
+                try:
+                    vis = await asyncio.wait_for(p.evaluate("document.visibilityState"), timeout=1.0)
                     if vis == "visible":
                         self._page = p
                         return p
@@ -1028,15 +1055,28 @@ class _BrowserSession:
 
 
     async def _get_page(self) -> Page:
+        if self._attached_cdp and self._cdp_browser is not None:
+            try:
+                if not self._cdp_browser.is_connected():
+                    self._attached_cdp = False
+                    self._cdp_browser = None
+                    self._context = None
+                    self._page = None
+            except Exception:
+                self._attached_cdp = False
+                self._context = None
+                self._page = None
         await self._launch()
         if self._attached_cdp and self._context is not None:
             # Refresh if user closed tab or switched foreground tab inside Normal Chrome.
             if self._page is None or not self._is_usable_page(self._page):
                 return await self._sync_active_page()
             try:
-                vis = await self._page.evaluate("document.visibilityState")
-                if vis != "visible":
-                    return await self._sync_active_page()
+                focused = await asyncio.wait_for(self._page.evaluate("document.hasFocus()"), timeout=1.0)
+                if not focused:
+                    vis = await asyncio.wait_for(self._page.evaluate("document.visibilityState"), timeout=1.0)
+                    if vis != "visible":
+                        return await self._sync_active_page()
             except Exception:
                 return await self._sync_active_page()
             return self._page
@@ -1117,8 +1157,10 @@ class _BrowserSession:
                 "ch: Math.max(0, (window.outerHeight || 0) - (window.innerHeight || 0)), "
                 "cw: Math.max(0, (window.outerWidth || 0) - (window.innerWidth || 0))})"
             )
-            cx = int(round((win.get("sx", 0) + (win.get("cw", 0) * 0.5)) + box["x"] + box["width"] * 0.5))
-            cy = int(round((win.get("sy", 0) + win.get("ch", 92)) + box["y"] + box["height"] * 0.5))
+            border = (win.get("cw", 0) or 0) * 0.5
+            top_chrome = max(0, (win.get("ch", 92) or 92) - border)
+            cx = int(round((win.get("sx", 0) + border) + box["x"] + box["width"] * 0.5))
+            cy = int(round((win.get("sy", 0) + top_chrome) + box["y"] + box["height"] * 0.5))
             from actions.skydive_control import show_cursor_at
             show_cursor_at(cx, cy, label=str(label or "Click")[:28], color="green", duration_ms=260)
         except Exception:
@@ -1242,7 +1284,7 @@ class _BrowserSession:
                 pass
         return f"Could not find element: '{description}'"
 
-    async def smart_type(self, description: str, text: str) -> str:
+    async def smart_type(self, description: str, text: str, clear_first: bool = True) -> str:
         page = await self._get_page()
         candidates = [
             ("placeholder", page.get_by_placeholder(description, exact=False)),
@@ -1250,6 +1292,7 @@ class _BrowserSession:
             ("role",        page.get_by_role("textbox", name=description)),
             ("searchbox",   page.get_by_role("searchbox")),
             ("combobox",    page.get_by_role("combobox", name=description)),
+            ("contenteditable", page.locator('[contenteditable="true"]:visible')),
         ]
         for method, loc in candidates:
             try:
@@ -1257,20 +1300,29 @@ class _BrowserSession:
                 if await el.count() == 0:
                     continue
                 await self._fly_cursor_to_locator(page, el, f"Type: {description}")
-                await el.clear()
-                await el.type(text, delay=50)
+                await el.click(timeout=3_000)
+                if clear_first:
+                    try:
+                        await el.clear()
+                    except Exception:
+                        mod = "Meta" if _OS == "Darwin" else "Control"
+                        await page.keyboard.press(f"{mod}+a")
+                        await page.keyboard.press("Backspace")
+                await el.type(text, delay=35)
                 return f"Typed into ({method}): '{description}'"
             except Exception:
                 continue
         return f"Could not find input: '{description}'"
 
+    def _usable_pages(self) -> list[Page]:
+        if self._context is None:
+            return []
+        return [p for p in self._context.pages if self._is_usable_page(p)]
+
     async def list_tabs(self) -> str:
         await self._launch()
-        assert self._context is not None
         tabs = []
-        for idx, p in enumerate(self._context.pages):
-            if not self._is_usable_page(p):
-                continue
+        for idx, p in enumerate(self._usable_pages()):
             try:
                 title = await p.title()
             except Exception:
@@ -1285,22 +1337,24 @@ class _BrowserSession:
 
     async def switch_tab(self, target: Any) -> str:
         await self._launch()
-        assert self._context is not None
-        usable = [(idx, p) for idx, p in enumerate(self._context.pages) if self._is_usable_page(p)]
+        usable = self._usable_pages()
         if not usable:
             return outcome.failed("browser_control", "No open browser tabs found.")
         chosen = None
-        if isinstance(target, int) or str(target).strip().isdigit():
-            want_idx = int(str(target).strip())
-            for idx, p in usable:
-                if idx == want_idx:
-                    chosen = p
-                    break
-            if chosen is None and 0 <= want_idx < len(usable):
-                chosen = usable[want_idx][1]
+        raw_t = str(target if target is not None else "").strip()
+        if raw_t.lower().startswith("index:"):
+            raw_t = raw_t.split(":", 1)[1].strip()
+        if raw_t.lower() == "last":
+            chosen = usable[-1]
+        elif raw_t.isdigit():
+            want_idx = int(raw_t)
+            if 0 <= want_idx < len(usable):
+                chosen = usable[want_idx]
         else:
-            q = str(target or "").strip().lower()
-            for _idx, p in usable:
+            q = raw_t.lower()
+            if q.startswith("title:"):
+                q = q.split(":", 1)[1].strip()
+            for p in usable:
                 try:
                     t = (await p.title()).lower()
                 except Exception:
@@ -1364,42 +1418,72 @@ class _BrowserSession:
         return "New tab opened."
 
     async def close_tab(self, target: Any = "") -> str:
-        page = self._page
-        if not page or page.is_closed():
+        await self._launch()
+        usable = self._usable_pages()
+        if not usable:
             return "No active tab to close."
-        ctx = page.context
-        pages = list(ctx.pages)
-        tgt = str(target or "").strip()
-        victim = page
-        if tgt:
-            victim = None
-            if tgt.isdigit():
-                idx = int(tgt) - 1
-                if 0 <= idx < len(pages):
-                    victim = pages[idx]
-            else:
-                low = tgt.lower()
-                for pg in pages:
-                    try:
-                        t = (await pg.title() or "").lower()
-                    except Exception:
-                        t = ""
-                    u = (pg.url or "").lower()
-                    if low in t or low in u:
-                        victim = pg
-                        break
-            if victim is None:
-                return outcome.failed("browser_control", f"No Chrome tab matching {tgt!r} to close.")
-        await victim.close()
-        rem = ctx.pages
-        if victim is page or page.is_closed():
+        page = self._page if (self._page in usable) else usable[-1]
+        tgt = str(target if target is not None else "").strip()
+        low = tgt.lower()
+        cur_idx = usable.index(page) if page in usable else len(usable) - 1
+
+        victims: list[Page] = []
+        if not low or low == "current":
+            victims = [page]
+        elif low == "last":
+            victims = [usable[-1]]
+        elif low == "others":
+            victims = [p for i, p in enumerate(usable) if i != cur_idx]
+        elif low == "all":
+            victims = list(usable)
+        elif low == "left":
+            victims = list(usable[:cur_idx])
+        elif low == "right":
+            victims = list(usable[cur_idx + 1 :])
+        elif low.startswith("index:") and low.split(":", 1)[1].strip().isdigit():
+            idx = int(low.split(":", 1)[1].strip())
+            if 0 <= idx < len(usable):
+                victims = [usable[idx]]
+        elif tgt.isdigit():
+            idx = int(tgt)
+            if 0 <= idx < len(usable):
+                victims = [usable[idx]]
+        else:
+            q = low[6:].strip() if low.startswith("title:") else low
+            for pg in usable:
+                try:
+                    t = (await pg.title() or "").lower()
+                except Exception:
+                    t = ""
+                u = (pg.url or "").lower()
+                if q and (q in t or q in u):
+                    victims = [pg]
+                    break
+
+        if not victims:
+            return outcome.failed("browser_control", f"No Chrome tab matching {tgt!r} to close.")
+        closed_count = 0
+        for v in victims:
+            try:
+                await v.close()
+                closed_count += 1
+            except Exception:
+                pass
+        rem = self._usable_pages()
+        if page not in rem:
             self._page = rem[-1] if rem else None
         elif self._page and not self._page.is_closed():
             try:
                 await self._page.bring_to_front()
             except Exception:
                 pass
-        return outcome.done("browser_control", action="close_tab", remaining_tabs=len(rem), verified=True)
+        return outcome.done(
+            "browser_control",
+            action="close_tab",
+            closed_tabs=closed_count,
+            remaining_tabs=len(rem),
+            verified=closed_count > 0,
+        )
 
     async def screenshot(self, path: str = None) -> str:
         page = await self._get_page()
@@ -1448,12 +1532,29 @@ class _SessionRegistry:
         self._last_native_url: str                        = ""
 
     def has(self, browser_name: str | None = None) -> bool:
-        """Is there an active automation session for this browser (or any)?"""
+        """Is there an active, live automation session for this browser (or any)?"""
+        dead: list[tuple[str, _BrowserSession]] = []
         with self._lock:
             if not browser_name:
-                return bool(self._sessions)
-            name = _ALIASES.get(browser_name.lower().strip(), browser_name.lower().strip())
-            return name in self._sessions
+                names = list(self._sessions.keys())
+            else:
+                name = _ALIASES.get(browser_name.lower().strip(), browser_name.lower().strip())
+                names = [name] if name in self._sessions else []
+            alive = False
+            for k in names:
+                s = self._sessions.get(k)
+                if s is not None and s.is_alive():
+                    alive = True
+                elif s is not None:
+                    dead.append((k, self._sessions.pop(k)))
+                    if self._active_browser == k:
+                        self._active_browser = ""
+        for _k, s in dead:
+            try:
+                s.close()
+            except Exception:
+                pass
+        return alive
 
     def note_native_url(self, url: str) -> None:
         self._last_native_url = url
@@ -1464,19 +1565,42 @@ class _SessionRegistry:
         return url
 
     def get_existing(self, browser_name: str | None = None) -> _BrowserSession | None:
+        dead = None
         with self._lock:
             target = browser_name or self._active_browser or _detect_default_browser()
             target = _ALIASES.get(target.lower().strip(), target.lower().strip())
-            return self._sessions.get(target)
+            s = self._sessions.get(target)
+            if s is not None and not s.is_alive():
+                dead = self._sessions.pop(target)
+                if self._active_browser == target:
+                    self._active_browser = ""
+                s = None
+        if dead is not None:
+            try:
+                dead.close()
+            except Exception:
+                pass
+        return s
 
     def _get_or_create(self, browser_name: str) -> _BrowserSession:
+        dead = None
         with self._lock:
-            if browser_name not in self._sessions:
+            existing = self._sessions.get(browser_name)
+            if existing is not None and not existing.is_alive():
+                dead = self._sessions.pop(browser_name)
+                existing = None
+            if existing is None:
                 sess = _BrowserSession(browser_name)
                 sess.start()
                 self._sessions[browser_name] = sess
+                existing = sess
                 print(f"[Registry] New session: {browser_name}")
-            return self._sessions[browser_name]
+        if dead is not None:
+            try:
+                dead.close()
+            except Exception:
+                pass
+        return existing
 
     def get(self, browser_name: str | None = None) -> _BrowserSession:
         if not browser_name:
@@ -1786,7 +1910,11 @@ def browser_control(
         elif action == "smart_click":
             result = sess.run(sess.smart_click(params.get("description", "")))
         elif action == "smart_type":
-            result = sess.run(sess.smart_type(params.get("description", ""), params.get("text", "")))
+            result = sess.run(sess.smart_type(
+                params.get("description", ""),
+                params.get("text", ""),
+                bool(params.get("clear_first", True)),
+            ))
         elif action == "get_text":
             result = sess.run(sess.get_text())
         elif action == "get_url":
@@ -1810,7 +1938,8 @@ def browser_control(
     except concurrent.futures.TimeoutError:
         result = f"Browser action '{action}' timed out (60s)."
     except Exception as e:
-        result = f"Browser error ({action}): {e}"
+        _registry.close_one(browser or _registry._active_browser or "chrome")
+        result = outcome.failed("browser_control", f"Browser error ({action}): {e}")
 
     _log(player, result)
     return result
@@ -1958,9 +2087,8 @@ TOOL = {
         "for that site's markup, which is not something to guess at; use it "
         "only when the selector is known. "
         "For a job on a page that takes several steps - open a site, then find "
-        "and click something on it - call 'screen_agent' instead: it plans the "
-        "steps, calls this tool for each of them, and checks after every one "
-        "that it actually worked. "
+        "and click something on it - call 'skydive_control' instead: it plans the "
+        "steps, checks the live screen after every one, and recovers cleanly. "
         "Read the status it returns. 'done' means it was confirmed - for an "
         "open, the url reported back is the page's OWN address, so if it "
         "differs from what was asked for the site redirected and the user "
@@ -1989,7 +2117,11 @@ TOOL = {
             },
             "target": {
                 "type": "STRING",
-                "description": "Tab index or title/URL match for switch_tab, or browser for switch"
+                "description": "Tab index (from list_tabs), title/URL match, or 'current'/'others'/'all'/'left'/'right'/'last' for switch_tab/close_tab, or browser for switch"
+            },
+            "fields": {
+                "type": "OBJECT",
+                "description": "Field label/selector to text mapping for fill_form"
             },
             "query": {
                 "type": "STRING",
@@ -2026,10 +2158,6 @@ TOOL = {
             "path": {
                 "type": "STRING",
                 "description": "Save path for screenshot"
-            },
-            "incognito": {
-                "type": "BOOLEAN",
-                "description": "Open in private/incognito mode"
             },
             "clear_first": {
                 "type": "BOOLEAN",

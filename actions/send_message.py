@@ -44,21 +44,71 @@ def _require_pyautogui():
 
 
 def _paste_text(text: str) -> None:
-    _require_pyautogui()
+    if _PYPERCLIP:
+        prev_clip = None
+        try:
+            prev_clip = pyperclip.paste()
+        except Exception:
+            prev_clip = None
+        try:
+            from core import screenact
 
+            ok, _why = screenact.available()
+            if ok:
+                pyperclip.copy(text)
+                time.sleep(0.12)
+                r = screenact.hotkey("ctrl+v" if _get_os() != "mac" else "cmd+v")
+                time.sleep(0.12)
+                if getattr(r, "ok", False):
+                    return
+        except Exception:
+            pass
+        finally:
+            if prev_clip is not None:
+                try:
+                    time.sleep(0.12)
+                    pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
+
+    _require_pyautogui()
     os_name = _get_os()
     paste_hotkey = ("command", "v") if os_name == "mac" else ("ctrl", "v")
-
     if _PYPERCLIP:
-        pyperclip.copy(text)
-        time.sleep(0.15)
-        pyautogui.hotkey(*paste_hotkey)
-        time.sleep(0.1)
+        prev_clip = None
+        try:
+            prev_clip = pyperclip.paste()
+        except Exception:
+            prev_clip = None
+        try:
+            pyperclip.copy(text)
+            time.sleep(0.15)
+            pyautogui.hotkey(*paste_hotkey)
+            time.sleep(0.15)
+        finally:
+            if prev_clip is not None:
+                try:
+                    pyperclip.copy(prev_clip)
+                except Exception:
+                    pass
     else:
         pyautogui.write(text, interval=0.03)
 
 
 def _clear_and_paste(text: str) -> None:
+    try:
+        from core import screenact
+
+        ok, _why = screenact.available()
+        if ok:
+            screenact.hotkey("cmd+a" if _get_os() == "mac" else "ctrl+a")
+            time.sleep(0.08)
+            screenact.press("backspace")
+            time.sleep(0.08)
+            _paste_text(text)
+            return
+    except Exception:
+        pass
     _require_pyautogui()
     os_name = _get_os()
     select_all = ("command", "a") if os_name == "mac" else ("ctrl", "a")
@@ -68,7 +118,28 @@ def _clear_and_paste(text: str) -> None:
     time.sleep(0.1)
     _paste_text(text)
 
+
 def _open_app(app_name: str) -> bool:
+    try:
+        from core import appidentity
+        from actions.open_app import open_app
+
+        res = open_app({"app_name": app_name})
+        if "status=failed" not in str(res):
+            # Brief settle so target window owns foreground before typing/searching
+            deadline = time.monotonic() + 3.5
+            while time.monotonic() < deadline:
+                found = appidentity.running(app_name)
+                if found:
+                    for c in found[:4]:
+                        if appidentity.focus(c):
+                            time.sleep(0.35)
+                            return True
+                time.sleep(0.2)
+            return True
+    except Exception:
+        pass
+
     _require_pyautogui()
     os_name = _get_os()
 
@@ -129,15 +200,32 @@ def _open_browser_url(url: str) -> bool:
         print(f"[SendMessage] ⚠️ Could not open browser: {e}")
         return False
 
-def _search_in_app(query: str) -> None:
+def _search_in_app(query: str, app_name: str = "") -> None:
+    low = app_name.strip().lower()
+    use_k = any(k in low for k in ("discord", "slack", "teams"))
+    key_spec = (("cmd+k" if use_k else "cmd+f") if _get_os() == "mac" else ("ctrl+k" if use_k else "ctrl+f"))
+    try:
+        from core import screenact
+
+        ok, _why = screenact.available()
+        if ok:
+            screenact.hotkey(key_spec)
+            time.sleep(0.45)
+            _clear_and_paste(query)
+            time.sleep(0.8)
+            return
+    except Exception:
+        pass
+
     _require_pyautogui()
     os_name = _get_os()
-    search_hotkey = ("command", "f") if os_name == "mac" else ("ctrl", "f")
+    search_hotkey = ("command", "k" if use_k else "f") if os_name == "mac" else ("ctrl", "k" if use_k else "f")
 
     pyautogui.hotkey(*search_hotkey)
     time.sleep(0.5)
     _clear_and_paste(query)
     time.sleep(1.0)
+
 
 def _desktop_send(app_name: str, receiver: str, message: str) -> str:
     if not _open_app(app_name):
@@ -148,14 +236,25 @@ def _desktop_send(app_name: str, receiver: str, message: str) -> str:
         )
 
     time.sleep(1.0)
-    _search_in_app(receiver)
-    pyautogui.press("enter")
-    time.sleep(0.8)
-
-    _paste_text(message)
-    time.sleep(0.2)
-    pyautogui.press("enter")
-    time.sleep(0.3)
+    _search_in_app(receiver, app_name=app_name)
+    try:
+        from core import screenact
+        if screenact.available()[0]:
+            screenact.press("enter")
+            time.sleep(0.8)
+            _paste_text(message)
+            time.sleep(0.25)
+            screenact.press("enter")
+            time.sleep(0.3)
+        else:
+            raise RuntimeError("fallback")
+    except Exception:
+        pyautogui.press("enter")
+        time.sleep(0.8)
+        _paste_text(message)
+        time.sleep(0.2)
+        pyautogui.press("enter")
+        time.sleep(0.3)
 
     # UNVERIFIED, AND THAT IS THE HONEST ANSWER.
     #

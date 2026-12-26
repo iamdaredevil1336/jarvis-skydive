@@ -976,19 +976,26 @@ def test_panel_settings_survive():
         return
     app = QApplication.instance() or QApplication([])
 
+    import shutil
+    import tempfile
     import ui as UI
+    from memory import config_manager
     from memory.config_manager import (get_pipeline, get_provider_config,
                                        get_provider_mode, save_pipeline,
                                        save_provider_config,
                                        save_provider_mode,
                                        save_sidecar_provider)
 
-    # The test writes the real config and puts it back. A fresh install has
-    # none yet: then the file it made is removed again afterwards.
-    cfg_file = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
-    had_config = cfg_file.exists()
-    restore = json.loads(cfg_file.read_text(encoding="utf-8")).get("providers") \
-        if had_config else None
+    tmp_dir = tempfile.TemporaryDirectory()
+    orig_dir = config_manager.CONFIG_DIR
+    orig_file = config_manager.CONFIG_FILE
+    config_manager.CONFIG_DIR = Path(tmp_dir.name)
+    config_manager.CONFIG_FILE = config_manager.CONFIG_DIR / "api_keys.json"
+    real_cfg = Path(__file__).resolve().parent.parent / "config" / "api_keys.json"
+    if real_cfg.exists():
+        shutil.copy2(real_cfg, config_manager.CONFIG_FILE)
+    else:
+        config_manager.CONFIG_FILE.write_text("{}", encoding="utf-8")
 
     try:
         save_provider_mode("gemini")
@@ -1068,10 +1075,9 @@ def test_panel_settings_survive():
         check(f"all {len(combos)} boxes ignore the wheel unless focused",
               combos and all(isinstance(c, UI._ScrollSafeCombo) for c in combos))
     finally:
-        from memory.config_manager import _patch_config
-        _patch_config(providers=restore or {})
-        if not had_config:
-            cfg_file.unlink(missing_ok=True)
+        config_manager.CONFIG_DIR = orig_dir
+        config_manager.CONFIG_FILE = orig_file
+        tmp_dir.cleanup()
 
 
 # ─────────────────────────────────────────────────────────────────────────────

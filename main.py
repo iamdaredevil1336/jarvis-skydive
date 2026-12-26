@@ -116,7 +116,7 @@ PROMPT_PATH     = BASE_DIR / "core" / "prompt.txt"
 #
 # It is reassigned on every connect, so a model that runs out of quota is
 # stepped over and the assistant keeps talking instead of failing to start.
-LIVE_MODEL          = "models/gemini-3.1-flash-live-preview"
+LIVE_MODEL          = "models/gemini-3.8-live"
 CHANNELS            = 1
 SEND_SAMPLE_RATE    = 16000 
 RECEIVE_SAMPLE_RATE = 24000
@@ -595,10 +595,11 @@ class JarvisLive:
         # reconnect: a dropped connection is not news about Wayland.
         self._platform_notes_shown = False
         self.ui             = ui
-        self._asst_name     = "JARVI    S"   # updated each session from config
+        self._asst_name     = "JARVIS"       # updated each session from config
         self.session              = None
         self.audio_in_queue       = None
         self.out_queue            = None
+        self._cancelled_tool_ids: set[str] = set()
         self._loop                     = None
         self._is_speaking         = False
         self._speaking_lock       = threading.Lock()
@@ -1170,7 +1171,7 @@ class JarvisLive:
                 recent_turns = recent_turns or None,
                 focuses      = [str(f) for f in (options.get("focuses") or []) if str(f).strip()] or None,
             )
-            await self.session.send_client_content(
+            await self._send_live_content(
                 turns={"role": "user", "parts": [{"text": prompt}]},
                 turn_complete=True,
             )
@@ -1195,7 +1196,7 @@ class JarvisLive:
                     f"Inform the user about this development naturally in {lang}. "
                     "One brief sentence only."
                 )
-                await self.session.send_client_content(
+                await self._send_live_content(
                     turns={"role": "user", "parts": [{"text": msg}]},
                     turn_complete=True,
                 )
@@ -1219,7 +1220,7 @@ class JarvisLive:
 
         async def _say():
             try:
-                await self.session.send_client_content(
+                await self._send_live_content(
                     turns={"role": "user", "parts": [{"text": instruction}]},
                     turn_complete=True,
                 )
@@ -1396,9 +1397,9 @@ class JarvisLive:
             return
 
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
+            self._send_live_content(
                 turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
+                turn_complete=True,
             ),
             self._loop
         )
@@ -1531,7 +1532,7 @@ class JarvisLive:
             return
         msg = f"[SKYDIVE CUSTOM INSTRUCTIONS UPDATE]\n{text}" if text else "[SKYDIVE CUSTOM INSTRUCTIONS CLEARED]"
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(turns={"role": "user", "parts": [{"text": msg}]}, turn_complete=False),
+            self._send_live_content(turns={"role": "user", "parts": [{"text": msg}]}, turn_complete=False),
             loop,
         )
 
@@ -1631,13 +1632,26 @@ class JarvisLive:
                 pass
         self.ui.write_log("SYS: Interrupted — listening...")
 
+    async def _send_live_content(self, *, turns, turn_complete: bool = True, sess=None) -> None:
+        target = sess or self.session
+        if target is None:
+            return
+        lock = getattr(self, "_live_send_lock", None)
+        if lock is not None:
+            async with lock:
+                if (sess is None and self.session is None) or (sess is not None and self.session is not target):
+                    return
+                await target.send_client_content(turns=turns, turn_complete=turn_complete)
+        else:
+            await target.send_client_content(turns=turns, turn_complete=turn_complete)
+
     def speak(self, text: str):
         if not self._loop or not self.session:
             return
         asyncio.run_coroutine_threadsafe(
-            self.session.send_client_content(
+            self._send_live_content(
                 turns={"role": "user", "parts": [{"text": text}]},
-                turn_complete=True
+                turn_complete=True,
             ),
             self._loop
         )
@@ -1682,7 +1696,11 @@ class JarvisLive:
     def speak_error(self, tool_name: str, error: str):
         short = str(error)[:120]
         self.ui.write_log(f"ERR: {tool_name} — {short}")
-        self._speak_failure_text(f"{tool_name.replace('_', ' ')} failed: {short}")
+        # Never call self.speak() while a Live session is connected inside a tool
+        # batch — FunctionResponse already delivers the exact failure reason without
+        # triggering a turn_complete=True collision. Only use local TTS when offline.
+        if self.session is None:
+            self._speak_failure_text(f"{tool_name.replace('_', ' ')} failed: {short}")
 
     def _build_config(self) -> types.LiveConnectConfig:
         from datetime import datetime
@@ -1777,19 +1795,21 @@ class JarvisLive:
         if mem_str:
             parts.append(mem_str)
         from core.skydive import primary_logical_rect
+        from memory.config_manager import get_skydive_planner_model
         _l, _t, _w, _h = primary_logical_rect()
+        _planner_model = get_skydive_planner_model()
         parts.append(
             "[SKYDIVE DESKTOP MODE & AUTO-MODE]\n"
             f"Current mode: {self._skydive.mode.upper()} "
             f"(effective={self._skydive.effective_mode.upper()}, paused={self._skydive.paused}). "
             f"Logical primary screen: {_w}x{_h} at ({_l}, {_t}).\n"
             "- If Skydive is OFF and the user asks to enable Skydive, guide them on screen, or perform desktop steps, call `skydive_control(action='set_mode', mode='auto')` first (or 'guide'/'background'/'act'/'dry_run' if specified).\n"
-            "- For multi-step screen tasks (including opening websites, web searches, clicking links, scrolling, and surfing inside the user's real browser), prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`gemini-3.8-flash`), `Background` UIA (pointer-free on Windows), Drive mouse/keyboard, verification, and 2-failure stop-and-ask automatically (or `browser_control` when isolated Playwright automation is explicitly needed).\n"
+            f"- For multi-step screen tasks (including opening websites, web searches, clicking links, scrolling, and surfing inside the user's real browser), prefer `skydive_control(action='run_task', goal=...)` which runs the fast streaming planner (`{_planner_model}`), `Background` UIA (pointer-free on Windows), Drive mouse/keyboard, verification, and retry-and-ask automatically (or `browser_control` when isolated Playwright automation is explicitly needed).\n"
             "- Fast atomic desktop tools (`move`, `click`, `double_click`, `drag`, `scroll`, `type_text`, `press_key`, `read_screen`) plus `computer_control` are ALWAYS available even when Skydive HUD is OFF: they resolve UIA + OCR targets cleanly, type exact Unicode SendInput, display JARVIS's glowing cursor, and log every action with an annotated click screenshot. Use `skydive_control(action='click'|'type'|'press'|'run_task', intent='act', ...)` when Skydive mode is active.\n"
             "- Web & search rule: Google Chrome is the default browser for websites and search URLs; use `youtube_video(action='search'|'play')` for YouTube and `web_search` for web lookups.\n"
-            "- Intent routing clarity: for 'search YouTube / yt for X' use `youtube_video(action='search', query=X)` (or `action='play'` to start watching); for web facts use `web_search(query=X)`; for desktop apps use `open_app` / `computer_control(action='close_app')`; for closing only the current browser tab ('close this tab' / 'close youtube tab') use `skydive_control(action='press', keys='ctrl+w')`.\n"
+            "- Intent routing clarity: for 'search YouTube / yt for X' use `youtube_video(action='search', query=X)` (or `action='play'` to start watching); for web facts use `web_search(query=X)`; for desktop apps use `open_app` / `computer_control(action='close_app')`; for closing one or more Chrome tabs (`current`, `others`, `left`, `right`, `last`, index, or title) call `browser_control(action='close_tab', target=...)`.\n"
             "- `auto` mode routes explanatory/how-to questions to `guide` (Cyan highlights only), safe UIA actions to `background` (without moving cursor), pointer/navigation actions to `act` (`Drive`) when requested, and high-risk/preview steps to Amber `dry_run` or HUD CONFIRM.\n"
-            "- Coordinates `x,y,w,h` use normalized [0..1000] (left->right `x`, top->bottom `y`).\n"
+            "- Coordinates `x,y,w,h` use normalized [0..1000] when calling `skydive_control` (origin top-left); atomic desktop tools (`click`, `move`, `double_click`, `drag`) use `logical` pixels unless `coord_space='normalized'` is specified.\n"
         )
         from memory.config_manager import get_skydive_custom_instructions
         custom_sd = get_skydive_custom_instructions()
@@ -1797,6 +1817,7 @@ class JarvisLive:
             parts.append(f"[SKYDIVE CUSTOM INSTRUCTIONS]\n{custom_sd}\n")
         parts.append(sys_prompt)
 
+        self._unstripped_decls = list(_all_decls)
         cfg = dict(
             response_modalities=["AUDIO"],
             output_audio_transcription={},
@@ -1834,13 +1855,8 @@ class JarvisLive:
             ),
         )
         if self._enhanced_live:
-            # Proactive audio: JARVIS stays silent when speech isn't addressed
-            # to it (background chatter, talking to someone else in the room).
-            # (Affective dialog was dropped: gemini-3.1-flash-live does not
-            #  support it, and it never reliably detected tone in practice.
-            #  To restore it on a 2.5 native-audio model, add back:
-            #  cfg["enable_affective_dialog"] = True )
-            if get_proactive_audio_enabled():
+            # gemini-3.1-flash-live-preview rejects proactivity; gemini-3.8-live errors if proactive_audio=False.
+            if get_proactive_audio_enabled() and "3.1-flash-live" not in str(LIVE_MODEL):
                 cfg["proactivity"] = types.ProactivityConfig(proactive_audio=True)
 
         if self._tuned_live:
@@ -1897,7 +1913,13 @@ class JarvisLive:
         # way for a future release to behave differently. Set "thinking_enabled"
         # in config/api_keys.json to true to let it reason instead.
         if get_thinking_enabled():
-            out["thinking_config"] = types.ThinkingConfig(thinking_budget=-1)
+            low_lm = str(LIVE_MODEL or "").lower()
+            # gemini-3.8-live has built-in interleaved thinking and rejects thinking_level/config;
+            # extended-thinking & 3.1 models accept thinking_level.
+            if "3.8-live" in low_lm and "extended" not in low_lm:
+                pass
+            else:
+                out["thinking_config"] = types.ThinkingConfig(thinking_level="LOW")
 
         return out
 
@@ -1908,6 +1930,27 @@ class JarvisLive:
         print(f"[JARVIS] 🔧 {name}  {args}")
         _t_tool = time.monotonic()
         self.ui.set_state("THINKING")
+
+        if (
+            self._voice_modes.mode == "dictation"
+            and name not in {
+                "dictation_control", "skydive_control", "undo",
+                "shutdown_jarvis", "screen_process", "system_status",
+            }
+        ):
+            if not self.ui.muted:
+                self.ui.set_state("LISTENING")
+            return types.FunctionResponse(
+                id=fc.id,
+                name=name,
+                response={
+                    "result": (
+                        "Dictation mode is active; speech is being typed directly "
+                        "into the active input field. Say 'stop dictation' or "
+                        "'command mode' before calling tools."
+                    )
+                },
+            )
 
 
         if name == "save_memory":
@@ -1985,7 +2028,8 @@ class JarvisLive:
                         except Exception:
                             pass
                         if screen_ctx:
-                            user_text = f"{user_text}{screen_ctx}"
+                            from core.skydive_safety import wrap_untrusted_screen_text
+                            user_text = f"{user_text}\n\n{wrap_untrusted_screen_text(screen_ctx.strip())}"
                         print(f"[Vision] 🖥️  Screen: {len(img_b):,} bytes")
                         _stall = "screen"
                     self._pending_vision = (img_b, mime_t, user_text, angle)
@@ -2029,7 +2073,7 @@ class JarvisLive:
                         try:
                             if self._turn_done_event:
                                 self._turn_done_event.clear()
-                            await self.session.send_client_content(
+                            await self._send_live_content(
                                 turns={"role": "user", "parts": [{"text": "Say a brief natural goodbye to the user."}]},
                                 turn_complete=True,
                             )
@@ -2114,11 +2158,11 @@ class JarvisLive:
                         lambda: self._plugin_registry.run(name, args, player=self.ui, session_memory=None)
                     )
                     result = r or "Done."
-                if isinstance(result, str) and result.startswith("status=failed "):
-                    import re as _re_fail
-                    m_reason = _re_fail.search(r'reason="([^"]+)"|reason=([^\s]+)', result)
-                    fail_why = (m_reason.group(1) or m_reason.group(2)) if m_reason else "Action could not be completed."
-                    self.speak_error(name, fail_why)
+                    if isinstance(result, str) and result.startswith("status=failed "):
+                        import re as _re_fail
+                        m_reason = _re_fail.search(r'reason="([^"]+)"|reason=([^\s]+)', result)
+                        fail_why = (m_reason.group(1) or m_reason.group(2)) if m_reason else "Action could not be completed."
+                        self.speak_error(name, fail_why)
                 else:
                     result = f"Unknown tool: {name}"
 
@@ -2144,7 +2188,57 @@ class JarvisLive:
         # the API default and behave as they always have.
         _sched = (self._action_registry.scheduling(name)
                   or self._plugin_registry.scheduling(name))
-        _extra = {"scheduling": _sched} if _sched else {}
+        _extra: dict = {"scheduling": _sched} if _sched else {}
+        if (
+            _sched != "SILENT"
+            and self._skydive.mode != "off"
+            and name in {
+                "skydive_control", "computer_control", "browser_control",
+                "click", "double_click", "drag", "scroll", "type_text",
+                "press_key", "read_screen", "window_manager",
+                "chess_assistant", "youtube_video", "open_app",
+            }
+            and getattr(types, "FunctionResponsePart", None) is not None
+            and getattr(types, "FunctionResponseBlob", None) is not None
+        ):
+            def _cap_thumb() -> bytes:
+                try:
+                    import io as _io
+                    from core import screenview
+                    from core.skydive import active_monitor_logical_rect
+                    from core.skydive_planner import mask_own_windows
+                    if not screenview.capabilities().get("capture_available"):
+                        return b""
+                    ml = active_monitor_logical_rect()
+                    scale = float(screenview.scale_factor() or 1.0)
+                    mon_phys = {
+                        "left": int(round(ml[0] * scale)),
+                        "top": int(round(ml[1] * scale)),
+                        "width": max(1, int(round(ml[2] * scale))),
+                        "height": max(1, int(round(ml[3] * scale))),
+                    }
+                    img, mon, px = screenview.capture(mon_phys)
+                    masked, _ = mask_own_windows(img, mon, px_per_logical=float(px or 1.0))
+                    masked.thumbnail((768, 432))
+                    buf = _io.BytesIO()
+                    masked.convert("RGB").save(buf, format="JPEG", quality=55)
+                    return buf.getvalue()
+                except Exception:
+                    return b""
+
+            try:
+                _jpg = await loop.run_in_executor(None, _cap_thumb)
+                if _jpg:
+                    _extra["parts"] = [
+                        types.FunctionResponsePart(
+                            inline_data=types.FunctionResponseBlob(
+                                mime_type="image/jpeg",
+                                data=_jpg,
+                            )
+                        )
+                    ]
+            except Exception:
+                pass
         return types.FunctionResponse(
             id=fc.id, name=name,
             response={"result": result},
@@ -2161,7 +2255,7 @@ class JarvisLive:
             # the phone relay.
             blob = types.Blob(
                 data=msg["data"],
-                mime_type=msg.get("mime_type", "audio/pcm"),
+                mime_type=msg.get("mime_type", "audio/pcm;rate=16000"),
             )
             lock = self._live_send_lock
             if lock is not None:
@@ -2269,7 +2363,7 @@ class JarvisLive:
                 data = indata.tobytes()
                 loop.call_soon_threadsafe(
                     self.out_queue.put_nowait,
-                    {"data": data, "mime_type": "audio/pcm"}
+                    {"data": data, "mime_type": "audio/pcm;rate=16000"}
                 )
             if dec.update_meter:
                 try:
@@ -2345,7 +2439,7 @@ class JarvisLive:
         # label *means* is explained once, in the generated [SELF] block.
         src = ("[IMAGE SOURCE: WEBCAM]" if angle == "camera"
                else "[IMAGE SOURCE: SCREEN CAPTURE]")
-        await self.session.send_client_content(
+        await self._send_live_content(
             turns={"role": "user", "parts": [
                 {"inline_data": {"mime_type": mime_t, "data": b64}},
                 {"text": f"{src}\n\n{question}"},
@@ -2388,6 +2482,16 @@ class JarvisLive:
                                 print("[JARVIS] 🔗 Session resumption armed")
                             self._resume_handle = _sru.new_handle
 
+                    _ga = getattr(response, "go_away", None)
+                    if _ga is not None:
+                        print(f"[JARVIS] 🔄 Server requested graceful reconnect (go_away): {getattr(_ga, 'time_left', '')}")
+                        self.request_reconnect(keep_context=True, reason="server go_away")
+
+                    _tcc = getattr(response, "tool_call_cancellation", None)
+                    if _tcc is not None:
+                        for _cid in (getattr(_tcc, "ids", None) or ()):
+                            self._cancelled_tool_ids.add(str(_cid))
+
                     if response.data:
                         if self._interrupted:
                             pass  # discard: interrupted
@@ -2405,6 +2509,11 @@ class JarvisLive:
 
                     if response.server_content:
                         sc = response.server_content
+
+                        if getattr(sc, "interrupted", False):
+                            self.interrupt()
+                            out_buf = []
+                            self._visemes.reset()
 
                         if sc.output_transcription and sc.output_transcription.text:
                             txt = _clean_transcript(sc.output_transcription.text)
@@ -2476,7 +2585,9 @@ class JarvisLive:
                                 if snap_now.get("paused") and not snap_now.get("stopped_locked"):
                                     if snap_now.get("pause_reason") in ("mouse_override", "keyboard_override"):
                                         self._skydive.resume(by_user=False)
-                                self._speech_router.on_final(full_in)
+                                route_final = self._speech_router.on_final(full_in)
+                                if route_final.get("early_ran") and route_final.get("remaining_text"):
+                                    self.ui.write_log(f"SYS: Early step ran; continuing with: {route_final['remaining_text']}")
                                 vm_res = self._voice_modes.handle_utterance(full_in)
                                 self._last_out_logged = ""   # new exchange
                                 self.ui.write_log(f"You: {full_in}")
@@ -2521,17 +2632,27 @@ class JarvisLive:
                                 self._keep_task(asyncio.create_task(_cam_close()))
 
                     if response.tool_call:
-                        calls = list(response.tool_call.function_calls or ())
+                        calls = [
+                            fc for fc in (response.tool_call.function_calls or ())
+                            if str(getattr(fc, "id", "") or "") not in self._cancelled_tool_ids
+                        ]
                         active_sess = self.session
 
                         async def _run_tool_batch(_calls=calls, _sess=active_sess):
                             try:
                                 fn_responses = []
                                 for fc in _calls:
+                                    cid = str(getattr(fc, "id", "") or "")
+                                    if cid and cid in self._cancelled_tool_ids:
+                                        self._cancelled_tool_ids.discard(cid)
+                                        continue
                                     print(f"[JARVIS] 📞 {fc.name}")
                                     fr = await self._execute_tool(fc)
+                                    if cid and cid in self._cancelled_tool_ids:
+                                        self._cancelled_tool_ids.discard(cid)
+                                        continue
                                     fn_responses.append(fr)
-                                if self.session is _sess and _sess is not None:
+                                if fn_responses and self.session is _sess and _sess is not None:
                                     lock = self._live_send_lock
                                     if lock is not None:
                                         async with lock:
@@ -2543,7 +2664,8 @@ class JarvisLive:
                             except Exception as exc:
                                 print(f"[JARVIS] ❌ Tool batch error: {exc}")
 
-                        self._keep_task(asyncio.create_task(_run_tool_batch()))
+                        if calls:
+                            self._keep_task(asyncio.create_task(_run_tool_batch()))
         except Exception as e:
             print(f"[JARVIS] ❌ Recv: {e}")
             traceback.print_exc()
@@ -2755,7 +2877,7 @@ class JarvisLive:
         if self._turn_done_event:
             self._turn_done_event.clear()
 
-        await self.session.send_client_content(
+        await self._send_live_content(
             turns={"role": "user", "parts": [{"text": p1}]},
             turn_complete=True,
         )
@@ -2832,7 +2954,7 @@ class JarvisLive:
                         f"Let the user know briefly.{extra_clause}{lang_str}"
                     )
 
-                await self.session.send_client_content(
+                await self._send_live_content(
                     turns={"role": "user", "parts": [{"text": p2}]},
                     turn_complete=True,
                 )
@@ -2889,7 +3011,7 @@ class JarvisLive:
             if speaking or (time.monotonic() - self._last_user_speech) < 10:
                 continue
             try:
-                await self.session.send_client_content(
+                await self._send_live_content(
                     turns={"role": "user", "parts": [{"text": alert}]},
                     turn_complete=True,
                 )
@@ -2919,7 +3041,7 @@ class JarvisLive:
                                 f"Inform the user about this development naturally in {lang}. "
                                 "One brief sentence only."
                             )
-                            await self.session.send_client_content(
+                            await self._send_live_content(
                                 turns={"role": "user", "parts": [{"text": msg}]},
                                 turn_complete=True,
                             )
@@ -2962,7 +3084,7 @@ class JarvisLive:
                     monitors     = monitors or None,
                     recent_turns = recent_turns or None,
                 )
-                await self.session.send_client_content(
+                await self._send_live_content(
                     turns={"role": "user", "parts": [{"text": prompt}]},
                     turn_complete=True,
                 )
@@ -3015,7 +3137,7 @@ class JarvisLive:
                     # has no desktop WAKE button — so it wakes JARVIS if asleep.
                     if self._wake_enabled and not self._awake:
                         self.wake(reason="remote command")
-                    await self.session.send_client_content(
+                    await self._send_live_content(
                         turns={"role": "user", "parts": [{"text": text}]},
                         turn_complete=True,
                     )
@@ -3115,8 +3237,7 @@ class JarvisLive:
         if self._engine_caps is None:
             client = genai.Client(
                 api_key=_get_api_key(),
-                http_options={"api_version":
-                              "v1alpha" if self._enhanced_live else "v1beta"},
+                http_options={"api_version": "v1beta"},
             )
             async with client.aio.live.connect(model=live_model,
                                                config=config) as session:
@@ -3141,7 +3262,9 @@ class JarvisLive:
             return registry.build(pid, cfg)
 
         engine = PipelineEngine(part("llm"), part("stt"), part("tts"),
-                                config=config, log=self.ui.write_log)
+                                config=config,
+                                declarations=getattr(self, "_unstripped_decls", None),
+                                log=self.ui.write_log)
         # Without push-to-talk nothing else knows when a sentence ended, so the
         # engine finds it in the audio. With push-to-talk the key release is the
         # signal and the detector stays out of the way.
@@ -3248,7 +3371,8 @@ class JarvisLive:
 
                     async def _send_and_arm(*a, **kw):
                         result = await _orig_send(*a, **kw)
-                        self._arm_stall()
+                        if kw.get("turn_complete", True):
+                            self._arm_stall()
                         return result
 
                     session.send_client_content = _send_and_arm

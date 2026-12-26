@@ -394,17 +394,49 @@ def close_app():
         "name in 'app_name'",
     )
 
+def _send_key_guarded(*keys: str, presses: int = 1) -> None:
+    """Send key/hotkey via screenact (with Skydive tag & non-self focus) when available."""
+    combo = "+".join(str(k or "").strip().lower() for k in keys if str(k or "").strip())
+    try:
+        from core import screenact
+        from actions import skydive_control
+
+        ok, _why = screenact.available()
+        if ok and combo:
+            ctrl = getattr(skydive_control, "_CONTROLLER", None)
+            if ctrl is not None and hasattr(ctrl, "begin_ai_action"):
+                ctrl.begin_ai_action(settle_s=0.45)
+            try:
+                if "+" in combo:
+                    for _ in range(max(1, presses)):
+                        screenact.hotkey(combo)
+                else:
+                    screenact.press(combo, presses=max(1, presses))
+                return
+            finally:
+                if ctrl is not None and hasattr(ctrl, "end_ai_action"):
+                    from core.skydive import get_cursor_pos
+                    ctrl.end_ai_action(cursor_pos=get_cursor_pos())
+    except Exception:
+        pass
+    for _ in range(max(1, presses)):
+        if len(keys) > 1:
+            pyautogui.hotkey(*keys)
+        elif keys:
+            pyautogui.press(keys[0])
+
+
 def close_window():
-    if _OS == "Darwin": pyautogui.hotkey("command", "w")
-    else:               pyautogui.hotkey("ctrl", "w")
+    if _OS == "Darwin": _send_key_guarded("cmd", "w")
+    else:               _send_key_guarded("ctrl", "w")
 
 def full_screen():
-    if _OS == "Darwin": pyautogui.hotkey("ctrl", "command", "f")
-    else:               pyautogui.press("f11")
+    if _OS == "Darwin": _send_key_guarded("ctrl", "cmd", "f")
+    else:               _send_key_guarded("f11")
 
 def minimize_window():
-    if _OS == "Darwin": pyautogui.hotkey("command", "m")
-    else:               pyautogui.hotkey("win", "down")
+    if _OS == "Darwin": _send_key_guarded("cmd", "m")
+    else:               _send_key_guarded("win", "down")
 
 def maximize_window():
     if _OS == "Darwin":
@@ -413,24 +445,24 @@ def maximize_window():
             'using {control down, command down}'],
             capture_output=True)
     elif _OS == "Windows":
-        pyautogui.hotkey("win", "up")
+        _send_key_guarded("win", "up")
     else:
         try:
             subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-b", "add,maximized_vert,maximized_horz"],
                 capture_output=True)
         except Exception:
-            pyautogui.hotkey("super", "up")
+            _send_key_guarded("super", "up")
 
 def snap_left():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "left")
+        _send_key_guarded("win", "left")
     elif _OS == "Darwin":
         # macOS has no built-in snap; try Rectangle app shortcut if installed
         try:
             subprocess.run(["open", "-a", "Rectangle"], capture_output=True, timeout=1)
         except Exception:
             pass
-        pyautogui.hotkey("ctrl", "option", "left")
+        _send_key_guarded("ctrl", "option", "left")
     else:  # Linux
         try:
             subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-e", "0,0,0,960,1080"],
@@ -440,13 +472,13 @@ def snap_left():
 
 def snap_right():
     if _OS == "Windows":
-        pyautogui.hotkey("win", "right")
+        _send_key_guarded("win", "right")
     elif _OS == "Darwin":
         try:
             subprocess.run(["open", "-a", "Rectangle"], capture_output=True, timeout=1)
         except Exception:
             pass
-        pyautogui.hotkey("ctrl", "option", "right")
+        _send_key_guarded("ctrl", "option", "right")
     else:  # Linux
         try:
             subprocess.run(["wmctrl", "-r", ":ACTIVE:", "-e", "0,960,0,960,1080"],
@@ -455,17 +487,17 @@ def snap_right():
             pass
 
 def switch_window():
-    if _OS == "Darwin": pyautogui.hotkey("command", "tab")
-    else:               pyautogui.hotkey("alt", "tab")
+    if _OS == "Darwin": _send_key_guarded("cmd", "tab")
+    else:               _send_key_guarded("alt", "tab")
 
 def show_desktop():
-    if _OS == "Darwin":   pyautogui.hotkey("fn", "f11")
-    elif _OS == "Windows": pyautogui.hotkey("win", "d")
-    else:                  pyautogui.hotkey("super", "d")
+    if _OS == "Darwin":   _send_key_guarded("fn", "f11")
+    elif _OS == "Windows": _send_key_guarded("win", "d")
+    else:                  _send_key_guarded("super", "d")
 
 def open_task_manager():
     if _OS == "Windows":
-        pyautogui.hotkey("ctrl", "shift", "esc")
+        _send_key_guarded("ctrl", "shift", "esc")
     elif _OS == "Darwin":
         subprocess.Popen(["open", "-a", "Activity Monitor"])
     else:
@@ -476,10 +508,10 @@ def open_task_manager():
 
 
 def focus_search():
-    if _OS == "Darwin": pyautogui.hotkey("command", "l")
-    else:               pyautogui.hotkey("ctrl", "l")
+    if _OS == "Darwin": _send_key_guarded("cmd", "l")
+    else:               _send_key_guarded("ctrl", "l")
 
-def pause_video():      pyautogui.press("space")
+def pause_video():      _send_key_guarded("space")
 
 
 # ── Media ────────────────────────────────────────────────────────────────────
@@ -491,7 +523,7 @@ def _media(key: str, playerctl_cmd: str) -> None:
     if _OS == "Linux" and shutil.which("playerctl"):
         subprocess.run(["playerctl", playerctl_cmd], capture_output=True, timeout=5)
         return
-    pyautogui.press(key)
+    _send_key_guarded(key)
 
 
 def media_play_pause(): _media("playpause", "play-pause")
@@ -510,8 +542,7 @@ def seek_presses(seconds: int) -> int:
     """Arrow keys to the window in front, about `seconds` worth. Returns presses."""
     presses = max(1, min(120, round(abs(seconds) / SEEK_PER_PRESS)))
     key = "right" if seconds > 0 else "left"
-    for _ in range(presses):
-        pyautogui.press(key)
+    _send_key_guarded(key, presses=presses)
     return presses
 
 
@@ -524,48 +555,48 @@ def _playerctl_position() -> float | None:
         return None
 
 def refresh_page():
-    if _OS == "Darwin": pyautogui.hotkey("command", "r")
-    else:               pyautogui.press("f5")
+    if _OS == "Darwin": _send_key_guarded("cmd", "r")
+    else:               _send_key_guarded("f5")
 
 def close_tab():
-    if _OS == "Darwin": pyautogui.hotkey("command", "w")
-    else:               pyautogui.hotkey("ctrl", "w")
+    if _OS == "Darwin": _send_key_guarded("cmd", "w")
+    else:               _send_key_guarded("ctrl", "w")
 
 def new_tab():
-    if _OS == "Darwin": pyautogui.hotkey("command", "t")
-    else:               pyautogui.hotkey("ctrl", "t")
+    if _OS == "Darwin": _send_key_guarded("cmd", "t")
+    else:               _send_key_guarded("ctrl", "t")
 
 def next_tab():
-    if _OS == "Darwin": pyautogui.hotkey("command", "shift", "bracketright")
-    else:               pyautogui.hotkey("ctrl", "tab")
+    if _OS == "Darwin": _send_key_guarded("cmd", "shift", "bracketright")
+    else:               _send_key_guarded("ctrl", "tab")
 
 def prev_tab():
-    if _OS == "Darwin": pyautogui.hotkey("command", "shift", "bracketleft")
-    else:               pyautogui.hotkey("ctrl", "shift", "tab")
+    if _OS == "Darwin": _send_key_guarded("cmd", "shift", "bracketleft")
+    else:               _send_key_guarded("ctrl", "shift", "tab")
 
 def go_back():
-    if _OS == "Darwin": pyautogui.hotkey("command", "left")
-    else:               pyautogui.hotkey("alt", "left")
+    if _OS == "Darwin": _send_key_guarded("cmd", "left")
+    else:               _send_key_guarded("alt", "left")
 
 def go_forward():
-    if _OS == "Darwin": pyautogui.hotkey("command", "right")
-    else:               pyautogui.hotkey("alt", "right")
+    if _OS == "Darwin": _send_key_guarded("cmd", "right")
+    else:               _send_key_guarded("alt", "right")
 
 def zoom_in():
-    if _OS == "Darwin": pyautogui.hotkey("command", "equal")
-    else:               pyautogui.hotkey("ctrl", "equal")
+    if _OS == "Darwin": _send_key_guarded("cmd", "equal")
+    else:               _send_key_guarded("ctrl", "equal")
 
 def zoom_out():
-    if _OS == "Darwin": pyautogui.hotkey("command", "minus")
-    else:               pyautogui.hotkey("ctrl", "minus")
+    if _OS == "Darwin": _send_key_guarded("cmd", "minus")
+    else:               _send_key_guarded("ctrl", "minus")
 
 def zoom_reset():
-    if _OS == "Darwin": pyautogui.hotkey("command", "0")
-    else:               pyautogui.hotkey("ctrl", "0")
+    if _OS == "Darwin": _send_key_guarded("cmd", "0")
+    else:               _send_key_guarded("ctrl", "0")
 
 def find_on_page():
-    if _OS == "Darwin": pyautogui.hotkey("command", "f")
-    else:               pyautogui.hotkey("ctrl", "f")
+    if _OS == "Darwin": _send_key_guarded("cmd", "f")
+    else:               _send_key_guarded("ctrl", "f")
 
 def reload_page_n(n: int):
     for _ in range(max(1, n)):

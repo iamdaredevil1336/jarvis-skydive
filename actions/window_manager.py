@@ -48,6 +48,13 @@ def _enum_desktop_windows() -> list[dict[str, Any]]:
         ih = int(hwnd or 0)
         if not ih or not user32.IsWindowVisible(hwnd):
             return True
+        try:
+            dwmapi = ctypes.windll.dwmapi
+            cloaked = ctypes.c_int(0)
+            if dwmapi.DwmGetWindowAttribute(ih, 14, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0 and cloaked.value:
+                return True
+        except Exception:
+            pass
         pid = wintypes.DWORD(0)
         user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
         p_int = int(pid.value or 0)
@@ -142,7 +149,36 @@ def _monitor_work_area(hwnd: int) -> tuple[int, int, int, int]:
     return 0, 0, 1920, 1040
 
 
-def _place_window(hwnd: int, side: str) -> dict[str, Any]:
+def _dwm_frame_insets(hwnd: int) -> tuple[int, int, int, int]:
+    """Return invisible DWM border offsets (left, top, right, bottom) to compensate MoveWindow."""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=False)
+        dwmapi = ctypes.windll.dwmapi
+        win_r = wintypes.RECT()
+        ext_r = wintypes.RECT()
+        if (
+            user32.GetWindowRect(int(hwnd), ctypes.byref(win_r))
+            and dwmapi.DwmGetWindowAttribute(int(hwnd), 9, ctypes.byref(ext_r), ctypes.sizeof(ext_r)) == 0
+        ):
+            dl = max(0, min(16, int(ext_r.left - win_r.left)))
+            dt = max(0, min(16, int(ext_r.top - win_r.top)))
+            dr = max(0, min(16, int(win_r.right - ext_r.right)))
+            db = max(0, min(16, int(win_r.bottom - ext_r.bottom)))
+            return (dl, dt, dr, db)
+    except Exception:
+        pass
+    return (0, 0, 0, 0)
+
+
+def _place_window(
+    hwnd: int,
+    side: str,
+    *,
+    work_area: tuple[int, int, int, int] | None = None,
+) -> dict[str, Any]:
     import ctypes
     from core import screenact, screenview
 
@@ -157,13 +193,15 @@ def _place_window(hwnd: int, side: str) -> dict[str, Any]:
         screenact._win_focus_hwnd(int(hwnd))
         return {"ok": True, "placement": "maximize"}
     if s == "restore":
-        user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+        if user32.IsIconic(int(hwnd)):
+            user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
         screenact._win_focus_hwnd(int(hwnd))
         return {"ok": True, "placement": "restore"}
 
     # Un-maximize / un-minimize before MoveWindow so coordinates take effect cleanly.
-    user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
-    wl, wt, wr, wb = _monitor_work_area(hwnd)
+    if user32.IsZoomed(int(hwnd)) or user32.IsIconic(int(hwnd)):
+        user32.ShowWindow(int(hwnd), 9)  # SW_RESTORE
+    wl, wt, wr, wb = work_area if work_area is not None else _monitor_work_area(hwnd)
     ww = max(320, wr - wl)
     wh = max(240, wb - wt)
 
@@ -182,7 +220,8 @@ def _place_window(hwnd: int, side: str) -> dict[str, Any]:
     else:
         return {"ok": False, "error": f"Unknown placement: {side!r}"}
 
-    ok = bool(user32.MoveWindow(int(hwnd), int(nx), int(ny), int(nw), int(nh), True))
+    il, it, ir, ib = _dwm_frame_insets(hwnd)
+    ok = bool(user32.MoveWindow(int(hwnd), int(nx - il), int(ny - it), int(nw + il + ir), int(nh + it + ib), True))
     if ok:
         screenact._win_focus_hwnd(int(hwnd))
         scale = float(screenview._physical_to_logical() or 1.0)
@@ -237,9 +276,10 @@ def window_manager(parameters: dict, player=None, **_ctx) -> str:
             if w_left is None or w_right is None:
                 missing = left_q if w_left is None else right_q
                 return outcome.failed("window_manager", f"Open window not found for {missing!r}.")
-            r1 = _place_window(w_left["hwnd"], "left")
+            wa = _monitor_work_area(w_left["hwnd"])
+            r1 = _place_window(w_left["hwnd"], "left", work_area=wa)
             time.sleep(0.08)
-            r2 = _place_window(w_right["hwnd"], "right")
+            r2 = _place_window(w_right["hwnd"], "right", work_area=wa)
             if r1.get("ok") and r2.get("ok"):
                 return outcome.done(
                     "window_manager",

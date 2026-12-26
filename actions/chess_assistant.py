@@ -90,17 +90,29 @@ def square_to_point(
 
 
 def _capture_screen_pil():
-    """Capture primary desktop monitor with own windows masked, returning `(PIL.Image, phys_mon, mon_logical_rect)`."""
+    """Capture active monitor (where cursor/foreground window lives) with own windows masked."""
     import mss
     from PIL import Image
     from core import screenview
-    from core.skydive import primary_logical_rect
+    from core.skydive import active_monitor_logical_rect, primary_logical_rect
     from core.skydive_planner import mask_own_windows
 
-    mon_log = primary_logical_rect()
+    mon_log = active_monitor_logical_rect() or primary_logical_rect()
     with mss.mss() as sct:
         mons = sct.monitors
-        target = mons[1] if len(mons) > 1 else mons[0]
+        target = None
+        try:
+            scale = float(screenview.scale_factor() or 1.0)
+            pcx = (mon_log[0] + mon_log[2] // 2) * scale
+            pcy = (mon_log[1] + mon_log[3] // 2) * scale
+            for m in mons[1:]:
+                if m["left"] <= pcx < m["left"] + m["width"] and m["top"] <= pcy < m["top"] + m["height"]:
+                    target = m
+                    break
+        except Exception:
+            target = None
+        if target is None:
+            target = mons[1] if len(mons) > 1 else mons[0]
         shot = sct.grab(target)
         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
 
@@ -172,11 +184,13 @@ def _detect_board_via_cdp() -> dict[str, Any] | None:
                     const cw = Math.max(0, (window.outerWidth || 0) - (window.innerWidth || 0));
 
                     let fenPlacement = '';
-                    const pieces = boardEl.querySelectorAll('.piece');
-                    if (pieces && pieces.length >= 2) {
-                        const grid = Array.from({length: 8}, () => Array(8).fill(''));
-                        let mapped = 0;
-                        for (const p of pieces) {
+                    const grid = Array.from({length: 8}, () => Array(8).fill(''));
+                    let mapped = 0;
+
+                    // 1) Chess.com DOM (.piece with wb + p/n/b/r/q/k and square-XY)
+                    const ccPieces = boardEl.querySelectorAll('.piece');
+                    if (ccPieces && ccPieces.length >= 2) {
+                        for (const p of ccPieces) {
                             const pc = p.className || '';
                             const mType = pc.match(/\\b([wb])([pnbrqk])\\b/);
                             const mSq = pc.match(/\\bsquare-([1-8])([1-8])\\b/);
@@ -190,22 +204,50 @@ def _detect_board_via_cdp() -> dict[str, Any] | None:
                                 }
                             }
                         }
-                        if (mapped >= 2) {
-                            fenPlacement = grid.map(row => {
-                                let out = '', empty = 0;
-                                for (const cell of row) {
-                                    if (!cell) empty++;
-                                    else { if (empty) { out += empty; empty = 0; } out += cell; }
-                                }
-                                if (empty) out += empty;
-                                return out;
-                            }).join('/');
+                    }
+
+                    // 2) Lichess DOM (cg-board > piece with color+role classes and translate(X, Y))
+                    if (mapped < 2) {
+                        const roleMap = {pawn:'p', knight:'n', bishop:'b', rook:'r', queen:'q', king:'k'};
+                        const licPieces = boardEl.querySelectorAll('piece');
+                        const sqW = r.width / 8.0, sqH = r.height / 8.0;
+                        for (const p of licPieces) {
+                            const clsList = (p.className || '').toLowerCase().split(/\\s+/);
+                            if (clsList.includes('ghost')) continue;
+                            const isW = clsList.includes('white'), isB = clsList.includes('black');
+                            let letter = '';
+                            for (const cl of clsList) { if (roleMap[cl]) { letter = roleMap[cl]; break; } }
+                            if ((!isW && !isB) || !letter) continue;
+                            const pr = p.getBoundingClientRect();
+                            const cx = pr.left - r.left + pr.width * 0.5;
+                            const cy = pr.top - r.top + pr.height * 0.5;
+                            const col = Math.floor(cx / Math.max(1, sqW));
+                            const row = Math.floor(cy / Math.max(1, sqH));
+                            if (col < 0 || col > 7 || row < 0 || row > 7) continue;
+                            const fileIdx = black ? (7 - col) : col;
+                            const rankIdx = black ? (7 - row) : row;
+                            grid[rankIdx][fileIdx] = isW ? letter.toUpperCase() : letter.toLowerCase();
+                            mapped++;
                         }
                     }
 
+                    if (mapped >= 2) {
+                        fenPlacement = grid.map(row => {
+                            let out = '', empty = 0;
+                            for (const cell of row) {
+                                if (!cell) empty++;
+                                else { if (empty) { out += empty; empty = 0; } out += cell; }
+                            }
+                            if (empty) out += empty;
+                            return out;
+                        }).join('/');
+                    }
+
+                    const border = cw * 0.5;
+                    const topChrome = Math.max(0, ch - border);
                     return {
-                        left: Math.round((window.screenX || 0) + cw * 0.5 + r.left),
-                        top: Math.round((window.screenY || 0) + ch + r.top),
+                        left: Math.round((window.screenX || 0) + border + r.left),
+                        top: Math.round((window.screenY || 0) + topChrome + r.top),
                         width: Math.round(r.width),
                         height: Math.round(r.height),
                         bottom_side: black ? 'black' : 'white',
@@ -545,7 +587,7 @@ def move_piece(
             err_s = getattr(r2, "error", "")
 
             if ok and pre_to_patch is not None and hasattr(screenact, "_patch_diff_metrics"):
-                time.sleep(0.11)
+                time.sleep(0.19)
                 post_to_patch = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
                 mad, ratio = screenact._patch_diff_metrics(pre_to_patch, post_to_patch)
                 if mad < 0.35 and ratio < 0.015:
@@ -560,7 +602,7 @@ def move_piece(
                     ok = bool(getattr(res_d, "ok", False))
                     err_s = getattr(res_d, "error", "")
                     if ok:
-                        time.sleep(0.14)
+                        time.sleep(0.18)
                         post_drag = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
                         d_mad, d_ratio = screenact._patch_diff_metrics(pre_to_patch, post_drag)
                         if d_mad < 0.35 and d_ratio < 0.015:
@@ -572,11 +614,36 @@ def move_piece(
 
         if ok and promotion and t_sq[1] in ("1", "8"):
             time.sleep(0.18)
+            p_char = str(promotion).strip().lower()[:1]
+            idx_map = {"q": 0, "n": 1, "r": 2, "b": 3}
+            step_i = idx_map.get(p_char, 0)
+            sq_step = max(24, rect[3] // 8)
+            # Chess.com/Lichess stack promotion options inward from the promotion rank
+            dir_y = 1 if ty < rect[1] + rect[3] // 2 else -1
+            px_y = ty + dir_y * sq_step * step_i
+            _notify_cursor(tx, px_y, f"Promote {p_char.upper()}", duration_ms=140)
             screenact.click(
-                screenact.Point(tx, ty, origin="chess_board", label=f"{t_sq}-promote"),
+                screenact.Point(tx, px_y, origin="chess_board", label=f"{t_sq}-promote-{p_char}"),
                 verify=False,
                 restore_cursor=False,
             )
+
+        if ok:
+            # Invalidate or advance cached FEN immediately so subsequent SAN moves don't use stale pre-move state.
+            cached_fen = str(_BOARD_CACHE.get("last_fen") or "").strip()
+            updated_fen = ""
+            if cached_fen:
+                try:
+                    import chess
+                    b = chess.Board(cached_fen)
+                    uci = f"{f_sq}{t_sq}" + (str(promotion).lower()[:1] if t_sq[1] in ("1", "8") and promotion else "")
+                    mv = chess.Move.from_uci(uci) if uci else None
+                    if mv in b.legal_moves:
+                        b.push(mv)
+                        updated_fen = b.fen()
+                except Exception:
+                    updated_fen = ""
+            _BOARD_CACHE["last_fen"] = updated_fen
 
         action_logger.log_action(
             "chess_move",

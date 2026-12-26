@@ -200,6 +200,16 @@ def _connect() -> sqlite3.Connection:
     )
     conn.execute(
         """
+        CREATE TRIGGER IF NOT EXISTS episodes_au AFTER UPDATE ON task_episodes BEGIN
+            INSERT INTO episodes_fts(episodes_fts, rowid, goal, mode_used, app_name, outcome, steps_json)
+            VALUES ('delete', old.id, old.goal, old.mode_used, old.app_name, old.outcome, old.steps_json);
+            INSERT INTO episodes_fts(rowid, goal, mode_used, app_name, outcome, steps_json)
+            VALUES (new.id, new.goal, new.mode_used, new.app_name, new.outcome, new.steps_json);
+        END;
+        """
+    )
+    conn.execute(
+        """
         CREATE TABLE IF NOT EXISTS app_profiles (
             app_name            TEXT PRIMARY KEY,
             exe_name            TEXT NOT NULL DEFAULT '',
@@ -229,6 +239,16 @@ def _connect() -> sqlite3.Connection:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_workflow_app_goal ON workflow_patterns(app_name, goal_norm);"
     )
+    try:
+        conn.execute(
+            "DELETE FROM workflow_patterns WHERE id NOT IN "
+            "(SELECT MAX(id) FROM workflow_patterns GROUP BY goal_norm, app_name)"
+        )
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_workflow_unique ON workflow_patterns(goal_norm, app_name);"
+        )
+    except Exception:
+        pass
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS error_recoveries (
@@ -572,14 +592,26 @@ def _recent_episode_lines(budget: int = PROMPT_EPISODE_CHARS) -> list[str]:
     with _lock:
         conn = _ensure_ready()
         rows = conn.execute(
-            "SELECT goal, mode_used, app_name, outcome FROM task_episodes "
-            "WHERE outcome='done' ORDER BY id DESC LIMIT 6"
+            "SELECT goal, mode_used, app_name, outcome, steps_json FROM task_episodes "
+            "WHERE outcome='done' ORDER BY id DESC LIMIT 12"
         ).fetchall()
     lines: list[str] = []
     used = 0
     for r in rows:
-        app = f" [{r['app_name']}]" if r["app_name"] else ""
-        line = f"  - {r['goal']} ({r['mode_used']}{app})"
+        app_raw = str(r["app_name"] or "").strip()
+        goal_raw = str(r["goal"] or "").strip()
+        if not goal_raw or app_raw.lower() == "app.exe" or "test" in goal_raw.lower():
+            continue
+        steps_list = []
+        try:
+            steps_list = json.loads(r["steps_json"] or "[]")
+        except Exception:
+            steps_list = []
+        step_tail = ""
+        if isinstance(steps_list, list) and len(steps_list) > 1:
+            step_tail = f" [{len(steps_list)} steps]"
+        app = f" [{app_raw}]" if app_raw else ""
+        line = f"  - {goal_raw} ({r['mode_used']}{app}){step_tail}"
         if used + len(line) + 1 > budget:
             break
         lines.append(line)
@@ -588,7 +620,7 @@ def _recent_episode_lines(budget: int = PROMPT_EPISODE_CHARS) -> list[str]:
 
 
 def _fts_query(words: list[str]) -> str:
-    safe = [re.sub(r"[^0-9A-Za-z_]", "", w) for w in words]
+    safe = [re.sub(r"[^\w]", "", w) for w in words]
     tokens = [f'"{t}"*' for t in safe if len(t) >= 2]
     return " OR ".join(tokens)
 
@@ -654,11 +686,6 @@ def search_memory(query: str, limit: int = 8) -> str:
                     "ORDER BY id DESC LIMIT 4",
                     (like, like, like),
                 ).fetchall()
-
-        if fact_rows:
-            ids = [int(r["id"]) for r in fact_rows]
-            conn.executemany("UPDATE facts SET hits = hits + 1 WHERE id = ?", [(i,) for i in ids])
-            conn.commit()
 
     if not fact_rows and not ep_rows:
         return (
@@ -880,16 +907,17 @@ def record_workflow_pattern(
     with _lock:
         conn = _ensure_ready()
         row = conn.execute(
-            "SELECT id, success_count, fail_count FROM workflow_patterns "
+            "SELECT id, steps_json, success_count, fail_count FROM workflow_patterns "
             "WHERE goal_norm=? AND app_name=? LIMIT 1",
             (norm, clean_app),
         ).fetchone()
         if row is not None:
             sc = int(row["success_count"] or 0) + (1 if ok else 0)
             fc = int(row["fail_count"] or 0) + (0 if ok else 1)
+            next_steps = steps_s if clean_steps else (row["steps_json"] or "[]")
             conn.execute(
                 "UPDATE workflow_patterns SET intent=?, steps_json=?, success_count=?, fail_count=?, last_verified_at=? WHERE id=?",
-                (str(intent or "act")[:24], steps_s if clean_steps else "[]", sc, fc, now, row["id"]),
+                (str(intent or "act")[:24], next_steps, sc, fc, now, row["id"]),
             )
         else:
             conn.execute(
@@ -911,7 +939,7 @@ def recall_workflow_patterns(goal: str = "", *, app_name: str = "", limit: int =
             "SELECT goal_norm, app_name, intent, steps_json, success_count, fail_count, last_verified_at "
             "FROM workflow_patterns WHERE success_count > 0 ORDER BY (success_count - fail_count) DESC, id DESC LIMIT 40"
         ).fetchall()
-    q_words = set(w for w in re.findall(r"[a-z0-9]+", norm) if len(w) >= 2)
+    q_words = set(w for w in re.findall(r"[^\W_]+", norm, flags=re.UNICODE) if len(w) >= 2)
     scored: list[tuple[float, dict[str, Any]]] = []
     for r in rows:
         g = str(r["goal_norm"] or "")
@@ -922,7 +950,7 @@ def recall_workflow_patterns(goal: str = "", *, app_name: str = "", limit: int =
         if norm and norm in g:
             score += 5.0
         elif q_words:
-            gw = set(re.findall(r"[a-z0-9]+", g))
+            gw = set(re.findall(r"[^\W_]+", g, flags=re.UNICODE))
             overlap = len(q_words & gw)
             if overlap == 0 and (not clean_app or a != clean_app):
                 continue

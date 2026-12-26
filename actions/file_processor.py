@@ -785,7 +785,8 @@ from core import outcome
 
 
 def file_processor(parameters: dict, player=None, speak=None) -> str:
-    file_path_str = parameters.get("file_path", "").strip()
+    params_in = parameters or {}
+    file_path_str = str(params_in.get("file_path") or params_in.get("path") or "").strip()
     if not file_path_str:
         return "No file path provided."
 
@@ -796,9 +797,11 @@ def file_processor(parameters: dict, player=None, speak=None) -> str:
         return f"Path is not a file: {file_path_str}"
 
     file_type   = _detect_type(path)
-    action      = (parameters.get("action") or "").lower().strip()
-    instruction = parameters.get("instruction", "")
-    params      = {**parameters, "instruction": instruction}
+    action      = str(params_in.get("action") or "").lower().strip()
+    instruction = str(params_in.get("instruction") or params_in.get("query") or "").strip()
+    params      = {**params_in, "instruction": instruction}
+    if not action and instruction:
+        action = "custom"
 
     log_msg = f"[FileProcessor] {file_type.upper()} | {path.name} | action={action or 'auto'}"
     print(log_msg)
@@ -857,7 +860,7 @@ TOOL = {
     # Used in place of `description` only when a small model is on a tool
     # budget - Gemini still gets the full text. See providers/schema.py.
     "brief": (
-        "Reads a local file and answers questions about it or summarises it. Put the path in 'path' and what is wanted in 'query'."
+        "Reads or processes a local file. Put the path in 'file_path', operation in 'action', and custom request in 'instruction'."
     ),
     "tier": "core",
     "parameters": {

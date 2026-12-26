@@ -90,62 +90,127 @@ def _restore_from_trash(original: Path) -> str:
             f"automatically, but it is there and can be restored by hand.")
 
 
-_SAFE_ROOTS: list[Path] = [
-    Path.home(),
-]
+_BLOCKED_SYSTEM_PARTS = (
+    os.path.expandvars(r"%SystemRoot%").lower(),
+    os.path.expandvars(r"%ProgramFiles%").lower(),
+    os.path.expandvars(r"%ProgramFiles(x86)%").lower(),
+)
 
-def _is_safe_path(target: Path) -> bool:
-    """Is the given path inside _SAFE_ROOTS? If not, reject the operation."""
+
+def _is_safe_path(target: Path, *, write_op: bool = False) -> bool:
+    """Allow normal local drives & Known Folders while blocking OS system dirs and secrets."""
     try:
         resolved = target.resolve()
-        return any(
-            resolved == root.resolve() or resolved.is_relative_to(root.resolve())
-            for root in _SAFE_ROOTS
-        )
+        s = str(resolved).rstrip("\\/")
+        low = s.lower()
+        # Reject drive roots themselves (e.g., C:\) and UNC shares by default
+        if len(s) <= 2 or s.startswith("\\\\"):
+            return False
+        if _OS == "Windows":
+            for sys_dir in _BLOCKED_SYSTEM_PARTS:
+                if sys_dir and "%" not in sys_dir:
+                    norm_sys = sys_dir.rstrip("\\/")
+                    if low == norm_sys or low.startswith(norm_sys + "\\"):
+                        return False
+        else:
+            for sys_dir in ("/system", "/usr", "/bin", "/sbin", "/etc", "/var/db"):
+                if low == sys_dir or low.startswith(sys_dir + "/"):
+                    return False
+        if write_op:
+            if any(tok in low for tok in ("api_keys.json", "\\config\\certs\\", "/config/certs/", "whatsapp_web")):
+                return False
+        return True
     except Exception:
         return False
+
+
+def _win_known_folder(guid: str, fallback_name: str) -> Path:
+    """Resolve a Windows Known Folder (including OneDrive-redirected Desktop/Docs/etc.)."""
+    if _OS == "Windows":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _GUID(ctypes.Structure):
+                _fields_ = [
+                    ("Data1", wintypes.DWORD),
+                    ("Data2", wintypes.WORD),
+                    ("Data3", wintypes.WORD),
+                    ("Data4", ctypes.c_ubyte * 8),
+                ]
+
+            import uuid
+            u = uuid.UUID(guid)
+            g = _GUID(
+                u.time_low,
+                u.time_mid,
+                u.time_hi_version,
+                (ctypes.c_ubyte * 8)(*u.bytes[8:]),
+            )
+            p_path = ctypes.c_wchar_p()
+            ole32 = ctypes.windll.ole32
+            shell32 = ctypes.windll.shell32
+            if shell32.SHGetKnownFolderPath(ctypes.byref(g), 0, None, ctypes.byref(p_path)) == 0 and p_path.value:
+                res = Path(p_path.value)
+                ole32.CoTaskMemFree(p_path)
+                if res.exists():
+                    return res
+            elif p_path:
+                ole32.CoTaskMemFree(p_path)
+        except Exception:
+            pass
+        od = os.environ.get("OneDrive") or os.environ.get("OneDriveConsumer")
+        if od and (Path(od) / fallback_name).exists():
+            return Path(od) / fallback_name
+    return Path.home() / fallback_name
+
 
 def _get_desktop() -> Path:
     if _OS == "Linux":
         xdg = os.environ.get("XDG_DESKTOP_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Desktop"
+    return _win_known_folder("{B4BFCC3A-DB2C-424C-B029-7FE99A87C641}", "Desktop")
+
 
 def _get_downloads() -> Path:
     if _OS == "Linux":
         xdg = os.environ.get("XDG_DOWNLOAD_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Downloads"
+    return _win_known_folder("{374DE290-123F-4565-9164-39C4925E467B}", "Downloads")
+
 
 def _get_documents() -> Path:
     if _OS == "Linux":
         xdg = os.environ.get("XDG_DOCUMENTS_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Documents"
+    return _win_known_folder("{FDD39AD0-238F-46AF-ADB4-6C85480369C7}", "Documents")
+
 
 def _get_pictures() -> Path:
     if _OS == "Linux":
         xdg = os.environ.get("XDG_PICTURES_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Pictures"
+    return _win_known_folder("{33E28130-4E1E-4676-835A-98395C3BC3BB}", "Pictures")
+
 
 def _get_music() -> Path:
     if _OS == "Linux":
         xdg = os.environ.get("XDG_MUSIC_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Music"
+    return _win_known_folder("{4BD8D571-6D19-48D3-BE97-422220080E43}", "Music")
+
 
 def _get_videos() -> Path:
     if _OS == "Linux":
         xdg = os.environ.get("XDG_VIDEOS_DIR", "")
         if xdg and Path(xdg).exists():
             return Path(xdg)
-    return Path.home() / "Videos"
+    return _win_known_folder("{18989B1D-99B5-455B-841C-AB7C74E4DDFC}", "Videos")
 
 
 def _resolve_path(raw: str) -> Path:
@@ -553,25 +618,31 @@ def open_folder(path: str, name: str = "") -> str:
                     target = child
                     break
             else:
-                # Search up to 2 levels deep for a matching subfolder
+                # Search up to 3 levels deep for an exact or substring subfolder match
                 found = None
+                fuzzy_hit = None
                 for root_dir, dirs, _files in os.walk(target):
                     depth = Path(root_dir).relative_to(target).parts
-                    if len(depth) >= 2:
+                    if len(depth) >= 3:
                         dirs[:] = []
                         continue
                     for d in dirs:
-                        if d.lower() == low:
+                        dl = d.lower()
+                        if dl == low:
                             found = Path(root_dir) / d
                             break
+                        if fuzzy_hit is None and len(low) >= 3 and low in dl:
+                            fuzzy_hit = Path(root_dir) / d
                     if found:
                         break
                 if found is not None:
                     target = found
+                elif fuzzy_hit is not None:
+                    target = fuzzy_hit
                 else:
                     return f"Folder not found: '{name}' in {target}"
     if not _is_safe_path(target):
-        return f"Access denied outside home directory: {target}"
+        return f"Access denied to protected system directory: {target}"
     if not target.exists():
         return f"Path does not exist: {target}"
     try:
@@ -593,6 +664,8 @@ def close_folder(name: str = "") -> str:
     if _OS != "Windows":
         return "Closing individual folder windows is supported on Windows only."
     target = (name or "").strip().lower()
+    if target in ("all", "explorer", "file explorer", "windows explorer"):
+        target = ""
     closed: list[str] = []
     try:
         import win32con
@@ -605,8 +678,8 @@ def close_folder(name: str = "") -> str:
                 return True
             title = (win32gui.GetWindowText(hwnd) or "").strip()
             if not target or target in title.lower():
-                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
-                closed.append(title or "File Explorer")
+                if win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0):
+                    closed.append(title or "File Explorer")
             return True
 
         win32gui.EnumWindows(_enum_cb, None)
@@ -733,8 +806,9 @@ def file_controller(
 ) -> str:
     params = parameters or {}
     action = params.get("action", "").lower().strip()
-    path   = params.get("path", "desktop")
-    name   = params.get("name", "")
+    raw_path = params.get("path") or params.get("folder")
+    path = str(raw_path or "desktop")
+    name = str(params.get("name") or "")
 
     if player:
         print(f"[File] {action} {name or path}")  # terminal, not the HUD
@@ -792,7 +866,7 @@ def file_controller(
             return open_folder(path, name=name)
 
         elif action in ("close", "close_folder"):
-            return close_folder(name=name or path)
+            return close_folder(name=name or str(raw_path or ""))
 
         elif action == "organize_desktop":
             return organize_desktop()

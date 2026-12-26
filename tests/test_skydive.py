@@ -146,6 +146,40 @@ class MemoryDatabaseTests(unittest.TestCase):
 
 
 class SkydiveCoreTests(unittest.TestCase):
+    def setUp(self):
+        from core import action_logger
+
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self._orig_mem = memory_manager.MEMORY_PATH
+        self._orig_db = memory_manager.DB_PATH
+        self._orig_mig = memory_manager._migrated_for
+        self._orig_cfg_dir = config_manager.CONFIG_DIR
+        self._orig_cfg_file = config_manager.CONFIG_FILE
+        self._orig_log_custom = action_logger._CUSTOM_DIR
+        self._orig_log_sess = action_logger._SESSION_DIR
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = base / "long_term.json"
+        memory_manager.DB_PATH = base / "jarvis_memory.db"
+        memory_manager._migrated_for = None
+        config_manager.CONFIG_DIR = base
+        config_manager.CONFIG_FILE = base / "api_keys.json"
+        config_manager.CONFIG_FILE.write_text("{}", encoding="utf-8")
+        action_logger.set_log_dir(base / "action_logs")
+
+    def tearDown(self):
+        from core import action_logger
+
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = self._orig_mem
+        memory_manager.DB_PATH = self._orig_db
+        memory_manager._migrated_for = self._orig_mig
+        config_manager.CONFIG_DIR = self._orig_cfg_dir
+        config_manager.CONFIG_FILE = self._orig_cfg_file
+        action_logger._CUSTOM_DIR = self._orig_log_custom
+        action_logger._SESSION_DIR = self._orig_log_sess
+        self._tmp.cleanup()
+
     def test_controller_modes_and_panic(self):
         events = []
         cleared = []
@@ -1379,6 +1413,8 @@ class SkydiveOverlayQtTests(unittest.TestCase):
 
 class SkydiveActionToolTests(unittest.TestCase):
     def setUp(self):
+        from core import action_logger
+
         self._tmp = tempfile.TemporaryDirectory()
         base = Path(self._tmp.name)
         self._orig_mem = memory_manager.MEMORY_PATH
@@ -1386,6 +1422,8 @@ class SkydiveActionToolTests(unittest.TestCase):
         self._orig_mig = memory_manager._migrated_for
         self._orig_cfg_dir = config_manager.CONFIG_DIR
         self._orig_cfg_file = config_manager.CONFIG_FILE
+        self._orig_log_custom = action_logger._CUSTOM_DIR
+        self._orig_log_sess = action_logger._SESSION_DIR
         memory_manager.close_db()
         memory_manager.MEMORY_PATH = base / "long_term.json"
         memory_manager.DB_PATH = base / "jarvis_memory.db"
@@ -1393,14 +1431,19 @@ class SkydiveActionToolTests(unittest.TestCase):
         config_manager.CONFIG_DIR = base
         config_manager.CONFIG_FILE = base / "api_keys.json"
         config_manager.CONFIG_FILE.write_text("{}", encoding="utf-8")
+        action_logger.set_log_dir(base / "action_logs")
 
     def tearDown(self):
+        from core import action_logger
+
         memory_manager.close_db()
         memory_manager.MEMORY_PATH = self._orig_mem
         memory_manager.DB_PATH = self._orig_db
         memory_manager._migrated_for = self._orig_mig
         config_manager.CONFIG_DIR = self._orig_cfg_dir
         config_manager.CONFIG_FILE = self._orig_cfg_file
+        action_logger._CUSTOM_DIR = self._orig_log_custom
+        action_logger._SESSION_DIR = self._orig_log_sess
         self._tmp.cleanup()
 
     def test_modes_and_guards(self):
@@ -3205,6 +3248,235 @@ class SkydiveActionToolTests(unittest.TestCase):
         self.assertIsNotNone(det_box)
         self.assertAlmostEqual(det_box[0], 180, delta=6)
         self.assertAlmostEqual(det_box[1], 90, delta=6)
+
+
+class Phase6RegressionTests(unittest.TestCase):
+    """Focused regression tests for Phases 1-6 fixes and Jiwa-inspired upgrades."""
+
+    def setUp(self):
+        from core import action_logger
+
+        self._tmp = tempfile.TemporaryDirectory()
+        base = Path(self._tmp.name)
+        self._orig_mem = memory_manager.MEMORY_PATH
+        self._orig_db = memory_manager.DB_PATH
+        self._orig_mig = memory_manager._migrated_for
+        self._orig_cfg_dir = config_manager.CONFIG_DIR
+        self._orig_cfg_file = config_manager.CONFIG_FILE
+        self._orig_log_custom = action_logger._CUSTOM_DIR
+        self._orig_log_sess = action_logger._SESSION_DIR
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = base / "long_term.json"
+        memory_manager.DB_PATH = base / "jarvis_memory.db"
+        memory_manager._migrated_for = None
+        config_manager.CONFIG_DIR = base
+        config_manager.CONFIG_FILE = base / "api_keys.json"
+        config_manager.CONFIG_FILE.write_text("{}", encoding="utf-8")
+        action_logger.set_log_dir(base / "action_logs")
+
+    def tearDown(self):
+        from core import action_logger
+
+        memory_manager.close_db()
+        memory_manager.MEMORY_PATH = self._orig_mem
+        memory_manager.DB_PATH = self._orig_db
+        memory_manager._migrated_for = self._orig_mig
+        config_manager.CONFIG_DIR = self._orig_cfg_dir
+        config_manager.CONFIG_FILE = self._orig_cfg_file
+        action_logger._CUSTOM_DIR = self._orig_log_custom
+        action_logger._SESSION_DIR = self._orig_log_sess
+        self._tmp.cleanup()
+
+    def test_echo_2d_frame_and_dictation_typing(self):
+        import numpy as np
+        from core.echo import band_energies
+        from core.voice_modes import VoiceModeController
+
+        t = np.arange(1024, dtype=np.float32) / 16000.0
+        tone = (np.sin(2.0 * np.pi * 440.0 * t) * 5000.0).astype(np.int16)
+        mono_2d = tone[:, None]
+        energy = band_energies(mono_2d, 16000)
+        self.assertGreater(float(energy.sum()), 0.0)
+        stereo_2d = np.column_stack([tone, tone])
+        self.assertGreater(float(band_energies(stereo_2d, 16000).sum()), 0.0)
+
+        typed_calls = []
+        with mock.patch("core.screenact.type_text", side_effect=lambda txt, **kw: (typed_calls.append(txt), screenact.Act(ok=True, action="type"))[1]):
+            vc = VoiceModeController()
+            vc.set_mode("dictation")
+            # Bare "stop" must stay in dictation mode and dictate literally
+            res_dict = vc.handle_utterance("hello world")
+            self.assertEqual(vc.mode, "dictation")
+            self.assertTrue(res_dict.get("ok"))
+            res_bare_stop = vc.handle_utterance("stop")
+            self.assertEqual(vc.mode, "dictation")
+            self.assertTrue(res_bare_stop.get("ok"))
+            self.assertEqual(len(typed_calls), 2)
+            self.assertIn("hello world", typed_calls[0].lower())
+            self.assertIn("stop", typed_calls[1].lower())
+
+    def test_confirm_fifo_queue_and_hwnd_restore(self):
+        import threading as _th
+        from core import confirm
+
+        with confirm._lock:
+            confirm._queue.clear()
+        orig_show, orig_hide, orig_log = confirm._show_cb, confirm._hide_cb, confirm._log_cb
+        confirm.bind(lambda *a: None, lambda: None)
+        ran: list[str] = []
+        ev1 = _th.Event()
+        ev2 = _th.Event()
+        try:
+            with mock.patch("core.screenact.capture_non_self_foreground_hwnd", return_value=4242), \
+                 mock.patch("core.screenact._self_has_keyboard", return_value=True), \
+                 mock.patch("core.screenact.restore_non_self_hwnd") as m_rest:
+                m1 = confirm.request("act1", "T1", "First action", lambda: (ran.append("done_1"), ev1.set(), "done_1")[2])
+                m2 = confirm.request("act2", "T2", "Second action", lambda: (ran.append("done_2"), ev2.set(), "done_2")[2])
+                self.assertIn("CONFIRMATION_PENDING", m1)
+                self.assertIn("CONFIRMATION_PENDING", m2)
+                confirm.resolve(True)
+                self.assertTrue(ev1.wait(timeout=2.0))
+                confirm.resolve(True)
+                self.assertTrue(ev2.wait(timeout=2.0))
+                self.assertEqual(ran, ["done_1", "done_2"])
+                self.assertGreaterEqual(m_rest.call_count, 2)
+                m_rest.assert_called_with(4242)
+        finally:
+            confirm.bind(orig_show, orig_hide, orig_log)
+
+    def test_classify_auto_route_and_line_parser_extensions(self):
+        from core.skydive import classify_auto_route
+        from core.skydive_parser import LineParser, ParseError
+
+        intent_how, _ = classify_auto_route("How do I open Chrome settings?", uia_available=True)
+        self.assertEqual(intent_how, "guide")
+        intent_polite, _ = classify_auto_route("Could you open Chrome and play music?", uia_available=False)
+        self.assertEqual(intent_polite, "act")
+        intent_polite_uia, _ = classify_auto_route("Could you click Submit?", uia_available=True)
+        self.assertEqual(intent_polite_uia, "background")
+
+        lp = LineParser(valid_eids={1, 2}, frame_bounds=(1000, 1000))
+        c_type = lp.parse_line('type #1 "hello world" step=2 @f1')
+        self.assertEqual(c_type["text"], "hello world")
+        self.assertEqual(c_type["step"], 2)
+        self.assertEqual(c_type["aid"], "f1")
+
+        c_click_txt = lp.parse_line('click "Copy button"')
+        self.assertEqual(c_click_txt["target_text"], "Copy button")
+
+        c_scroll_dir = lp.parse_line("scroll 500 400 down 5")
+        self.assertEqual(c_scroll_dir["direction"], "down")
+        self.assertEqual(c_scroll_dir["amount"], 5)
+
+        bad_cmd = lp.parse_line("click 500")
+        self.assertIsNone(bad_cmd)
+        self.assertTrue(lp.errors)
+
+    def test_instant_multilingual_and_prose_write_guard(self):
+        from core.skydive_instant import match_instant
+
+        self.assertIsNone(match_instant("write a Java program to check whether a number is prime"))
+        hi_ok = match_instant("write hello world as requested")
+        self.assertIsNotNone(hi_ok)
+        self.assertEqual(hi_ok[0]["text"], "hello world as requested")
+
+        self.assertEqual(match_instant("neeche scroll karo")[0]["direction"], "down")
+        self.assertEqual(match_instant("chrome kholo")[0]["action"], "open")
+        self.assertEqual(match_instant("ક્રોમ ખોલો")[0]["target"], "chrome")
+        self.assertEqual(match_instant("ye tab band karo")[0]["keys"], "ctrl+w")
+
+    def test_som_normalized_prompt_semantic_verify_and_workflow_memory(self):
+        import io as _io
+        from core.skydive_planner import (
+            ScreenFrame,
+            ScreenHistory,
+            _ActionAttempts,
+            build_planner_prompt,
+            build_som_image,
+            verify_step,
+        )
+
+        # Scaled multi-monitor element gets normalized [0..1000] relative to secondary monitor (1536, 0, 1536, 864)
+        base_img = Image.new("RGB", (640, 360), (20, 25, 35))
+        buf = _io.BytesIO()
+        base_img.save(buf, format="JPEG")
+        jpg_bytes = buf.getvalue()
+
+        btn_play = screenview.Element(
+            eid=12, role="button", name="Play", value="", left=1920, top=180, width=160, height=40
+        )
+        som_bytes = build_som_image(
+            base_img,
+            {"left": 1920, "top": 0, "width": 1920, "height": 1080},
+            px_per_logical=1.25,
+            elements=[btn_play],
+        )
+        self.assertTrue(len(som_bytes) > 100)
+
+        frame_before = ScreenFrame(
+            jpeg_bytes=jpg_bytes,
+            image_size=(640, 360),
+            captured_at=100.0,
+            captured_iso="12:00:00.000",
+            monitor={"left": 1920, "top": 0, "width": 1920, "height": 1080},
+            px_per_logical=1.25,
+            app="chrome.exe",
+            title="YouTube",
+            elements=[btn_play],
+            som_jpeg_bytes=som_bytes,
+        )
+        with mock.patch("core.skydive_planner.screenview.all_windows", return_value=[("chrome.exe", "YouTube")]):
+            prompt = build_planner_prompt("Play the video", frame_before, mode="act")
+        self.assertIn("Open windows (front first):", prompt)
+        self.assertIn("center=(302,231)", prompt)
+
+        # Semantic state flip Play -> Pause verifies even with identical JPEG bytes
+        btn_pause = screenview.Element(
+            eid=12, role="button", name="Pause", value="", left=1920, top=180, width=160, height=40
+        )
+        view_after = screenview.View(source="uia", degraded=False, app="chrome.exe", title="YouTube", elements=[btn_pause])
+        hist = ScreenHistory()
+        ver = verify_step(
+            frame_before,
+            {"action": "click", "target_text": "Play"},
+            {"ok": True, "action": "click"},
+            screen_history=hist,
+            capture_fn=lambda: (base_img, {"left": 0, "top": 0, "width": 640, "height": 360}, 1.0),
+            own_rects_fn=lambda: [],
+            look_fn=lambda: view_after,
+            settle_s=0.0,
+        )
+        self.assertTrue(ver.verified)
+
+        # ActionAttempts blocks duplicate sensitive command on unchanged frame_ts
+        guard = _ActionAttempts()
+        self.assertTrue(guard.allow_and_claim({"action": "click", "target_text": "Send"}, 100.0)[0])
+        self.assertFalse(guard.allow_and_claim({"action": "click", "target_text": "Send"}, 100.0)[0])
+
+        # Procedural memory preserves existing steps when subsequent ok=False omits steps, and supports Unicode recall
+        memory_manager.record_workflow_pattern(
+            "ક્રોમમાં યુટ્યુબ ખોલો",
+            app_name="chrome.exe",
+            steps=[{"action": "open", "target": "https://youtube.com"}],
+            ok=True,
+        )
+        memory_manager.record_workflow_pattern("ક્રોમમાં યુટ્યુબ ખોલો", app_name="chrome.exe", steps=[], ok=False)
+        recalled = memory_manager.recall_workflow_patterns("યુટ્યુબ", app_name="chrome.exe")
+        self.assertEqual(len(recalled), 1)
+        self.assertEqual(recalled[0]["steps"][0]["target"], "https://youtube.com")
+
+    def test_browser_registry_evicts_dead_cdp_session(self):
+        from actions import browser_control
+
+        class _DeadSess:
+            def is_alive(self):
+                return False
+            def close(self):
+                pass
+
+        with browser_control._registry._lock:
+            browser_control._registry._sessions["chrome"] = _DeadSess()
+        self.assertFalse(browser_control._registry.has("chrome"))
 
 
 if __name__ == "__main__":

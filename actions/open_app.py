@@ -74,12 +74,16 @@ def _desktop_search(app_name: str) -> bool:
 
             ok, _why = screenact.available()
             if ok:
-                screenact.press("win")
+                r1 = screenact.press("win")
+                if not getattr(r1, "ok", False):
+                    return False
                 time.sleep(_SEARCH_SETTLE)
-                screenact.type_text(app_name)
+                r2 = screenact.type_text(app_name)
+                if not getattr(r2, "ok", False):
+                    return False
                 time.sleep(_SEARCH_SETTLE)
-                screenact.press("enter")
-                return True
+                r3 = screenact.press("enter")
+                return bool(getattr(r3, "ok", False))
         except Exception:
             pass
     if not _PYAUTOGUI:
@@ -162,6 +166,46 @@ def _find_windows_app_target(app_name: str) -> str | None:
                     best_path = os.path.join(dirpath, fn)
                     if best_score >= 100:
                         return best_path
+    if best_path:
+        return best_path
+
+    # Check Windows UWP / Store apps via Get-StartApps -> shell:AppsFolder\<AppID>
+    try:
+        import json as _json
+
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            raw_apps = _json.loads(res.stdout)
+            if isinstance(raw_apps, dict):
+                raw_apps = [raw_apps]
+            uwp_score = 0
+            uwp_id = None
+            for item in raw_apps or []:
+                nm = appidentity.fold(str(item.get("Name") or ""))
+                aid = str(item.get("AppID") or "").strip()
+                if not nm or not aid:
+                    continue
+                sc = 0
+                for q in variants:
+                    if nm == q:
+                        sc = max(sc, 100)
+                    elif len(q) >= 4 and (nm.startswith(q) or q.startswith(nm)):
+                        sc = max(sc, 75)
+                    elif len(q) >= 4 and q in nm:
+                        sc = max(sc, 50)
+                if sc > uwp_score:
+                    uwp_score = sc
+                    uwp_id = aid
+            if uwp_id and uwp_score >= 50:
+                return f"shell:AppsFolder\\{uwp_id}"
+    except Exception:
+        pass
     return best_path
 
 
@@ -170,8 +214,12 @@ def _launch_windows(app_name: str) -> bool:
     resolved = shutil.which(app_name)
     if resolved:
         try:
+            exe_low = os.path.basename(resolved).lower()
+            cmd = [resolved]
+            if exe_low in ("chrome.exe", "msedge.exe", "code.exe"):
+                cmd.append("--force-renderer-accessibility")
             subprocess.Popen(
-                [resolved],
+                cmd,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
             )
@@ -202,7 +250,14 @@ def _launch_windows(app_name: str) -> bool:
     shortcut_or_exe = _find_windows_app_target(app_name)
     if shortcut_or_exe:
         try:
-            os.startfile(shortcut_or_exe)        # noqa: S606
+            if shortcut_or_exe.startswith("shell:AppsFolder\\"):
+                subprocess.Popen(
+                    ["explorer.exe", shortcut_or_exe],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            else:
+                os.startfile(shortcut_or_exe)        # noqa: S606
             return True
         except Exception as exc:
             print(f"[open_app] shortcut launch failed for {shortcut_or_exe!r}: {exc}")

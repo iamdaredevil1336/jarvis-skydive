@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import re
 import shutil
+import threading
 import time
 from typing import Any
 
@@ -227,22 +228,31 @@ def _negamax(
     return best_score, best_move
 
 
+_SF_LOCK = threading.Lock()
+_SF_INSTANCE: Any = None
+
+
 def _try_stockfish(fen: str, max_time_s: float) -> dict[str, Any] | None:
+    global _SF_INSTANCE
     sf_bin = shutil.which("stockfish")
     if not sf_bin:
         return None
     try:
         from stockfish import Stockfish
-        sf = Stockfish(path=sf_bin, depth=14)
-        sf.set_fen_position(fen)
-        uci = sf.get_best_move_time(max(200, int(max_time_s * 1000)))
+
+        with _SF_LOCK:
+            if _SF_INSTANCE is None:
+                _SF_INSTANCE = Stockfish(path=sf_bin, depth=14)
+            sf = _SF_INSTANCE
+            sf.set_fen_position(fen)
+            uci = sf.get_best_move_time(max(200, int(max_time_s * 1000)))
+            ev = (sf.get_evaluation() or {}) if uci else {}
         if not uci:
             return None
         board = chess.Board(fen)
         mv = chess.Move.from_uci(uci)
         if mv not in board.legal_moves:
             return None
-        ev = sf.get_evaluation() or {}
         san = board.san(mv)
         mate_in = ev.get("value") if ev.get("type") == "mate" else None
         cp = ev.get("value") if ev.get("type") == "cp" else 0
@@ -260,6 +270,8 @@ def _try_stockfish(fen: str, max_time_s: float) -> dict[str, Any] | None:
             "reason": reason,
         }
     except Exception:
+        with _SF_LOCK:
+            _SF_INSTANCE = None
         return None
 
 

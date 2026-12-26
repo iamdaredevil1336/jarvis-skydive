@@ -30,6 +30,11 @@ def _get_api_key() -> str:
         return json.load(f)["gemini_api_key"]
     
 def _get_desktop() -> Path:
+    try:
+        from actions.file_controller import _get_desktop as _fc_desktop
+        return _fc_desktop()
+    except Exception:
+        pass
     if _OS == "Linux":
         xdg = os.environ.get("XDG_DESKTOP_DIR", "")
         if xdg and Path(xdg).exists():

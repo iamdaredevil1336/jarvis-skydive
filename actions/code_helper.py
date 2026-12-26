@@ -549,7 +549,17 @@ def code_helper(
     output_path = p.get("output_path", "").strip()
     file_path   = p.get("file_path", "").strip()
     code        = p.get("code", "").strip()
-    args        = p.get("args", [])
+    raw_args    = p.get("args", [])
+    if isinstance(raw_args, str):
+        import shlex
+        try:
+            args = shlex.split(raw_args.strip(), posix=(os.name != "nt"))
+        except ValueError:
+            args = raw_args.strip().split()
+    elif isinstance(raw_args, (list, tuple)):
+        args = [str(a) for a in raw_args]
+    else:
+        args = [str(raw_args)] if raw_args else []
     timeout     = int(p.get("timeout", 30))
 
     if action == "auto":
@@ -594,7 +604,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "write | edit | explain | run | build | auto (default: auto)"
+                "description": "write | edit | explain | run | build | optimize | screen_debug | auto (default: auto)"
             },
             "description": {
                 "type": "STRING",

@@ -249,15 +249,18 @@ def _scrape_trending(region: str = "TR", max_results: int = 8) -> list[dict]:
         r    = requests.get(url, headers=HEADERS, timeout=12)
         html = r.text
 
-        titles   = re.findall(r'"title":\{"runs":\[\{"text":"([^"]+)"\}\]', html)
-        channels = re.findall(r'"ownerText":\{"runs":\[\{"text":"([^"]+)"', html)
-
         results, seen = [], set()
-        for i, title in enumerate(titles):
-            if title in seen or len(title) < 5:
+        for blk in html.split('"videoRenderer":')[1:]:
+            chunk = blk[:4000]
+            m_t = re.search(r'"title":\{"runs":\[\{"text":"([^"]+)"\}\]', chunk)
+            if not m_t:
+                continue
+            title = m_t.group(1)
+            if title in seen or len(title) < 4:
                 continue
             seen.add(title)
-            channel = channels[i] if i < len(channels) else "Unknown"
+            m_c = re.search(r'"(?:ownerText|longBylineText|shortBylineText)":\{"runs":\[\{"text":"([^"]+)"', chunk)
+            channel = m_c.group(1) if m_c else "Unknown"
             results.append({"rank": len(results) + 1, "title": title, "channel": channel})
             if len(results) >= max_results:
                 break
