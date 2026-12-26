@@ -60,6 +60,7 @@ NO LANGUAGE, ANYWHERE
 """
 from __future__ import annotations
 
+import math
 import os
 import platform as _platform
 import re
@@ -578,14 +579,75 @@ def _win_gui_focus_hwnd(fg_hwnd: int) -> int:
     return 0
 
 
+def compute_restored_cursor(
+    home: tuple[int, int],
+    target: tuple[int, int],
+    current: tuple[int, int],
+    *,
+    max_hand_delta: float = 200.0,
+) -> tuple[int, int]:
+    """Compute personal cursor restore position, preserving gentle hand nudges during loan."""
+    hx = int(current[0]) - int(target[0])
+    hy = int(current[1]) - int(target[1])
+    dist = math.hypot(hx, hy)
+    # Ignore subpixel jitter, impossible >200px teleports, or stale cursor reads still at home.
+    if dist <= 3.0 or dist > max_hand_delta or (int(current[0]) == int(home[0]) and int(current[1]) == int(home[1])):
+        hx, hy = 0, 0
+    rx = int(round(int(home[0]) + hx))
+    ry = int(round(int(home[1]) + hy))
+    if _OS == "windows":
+        try:
+            import ctypes
+            u32 = ctypes.WinDLL("user32", use_last_error=False)
+            vx = int(u32.GetSystemMetrics(76))
+            vy = int(u32.GetSystemMetrics(77))
+            vw = int(u32.GetSystemMetrics(78))
+            vh = int(u32.GetSystemMetrics(79))
+            if vw > 0 and vh > 0:
+                rx = max(vx, min(vx + vw - 1, rx))
+                ry = max(vy, min(vy + vh - 1, ry))
+        except Exception:
+            pass
+    return rx, ry
+
+
+def _win_pin_cursor(x: int, y: int) -> bool:
+    """Temporarily pin the hardware cursor to a 1x1 pixel rect during click loan."""
+    if _OS != "windows":
+        return False
+    try:
+        import ctypes
+        from ctypes import wintypes
+        rc = wintypes.RECT(int(x), int(y), int(x) + 1, int(y) + 1)
+        return bool(ctypes.WinDLL("user32", use_last_error=False).ClipCursor(ctypes.byref(rc)))
+    except Exception:
+        return False
+
+
+def unpin_cursor() -> None:
+    """Release any active ClipCursor confinement immediately."""
+    if _OS != "windows":
+        return
+    try:
+        import ctypes
+        ctypes.WinDLL("user32", use_last_error=False).ClipCursor(None)
+    except Exception:
+        pass
+
+
+_LOAN_TLS = threading.local()
+
+
 def _restore_cursor_pos(orig: tuple[int, int] | None) -> None:
     """Restore personal hardware cursor cleanly after an AI click/scroll without tripping hooks."""
     if _OS != "windows" or orig is None:
         return
     try:
         cur = _win_cursor_pos()
-        if ((cur[0] - orig[0]) ** 2 + (cur[1] - orig[1]) ** 2) ** 0.5 > 3.0:
-            _move_windows(int(orig[0]), int(orig[1]), duration=0.0)
+        tgt = getattr(_LOAN_TLS, "target", None)
+        dest = compute_restored_cursor(orig, tgt, cur) if tgt is not None else orig
+        if math.hypot(cur[0] - dest[0], cur[1] - dest[1]) > 3.0:
+            _move_windows(int(dest[0]), int(dest[1]), duration=0.0)
     except Exception:
         pass
 
@@ -822,17 +884,29 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
             pre_patch = _capture_patch_luma(point.x, point.y) if (verify and _OS == "windows") else None
 
             used_win32 = False
-            if _OS == "windows" and _click_windows(button=button, clicks=max(1, clicks), x=point.x, y=point.y):
-                used_win32 = True
-                time.sleep(AFTER_CLICK_S)
-            elif _OS != "windows":
+            if _OS == "windows":
+                pinned = False
+                try:
+                    arrived_pt = _win_cursor_pos()
+                    if math.hypot(arrived_pt[0] - point.x, arrived_pt[1] - point.y) <= 8.0:
+                        pinned = _win_pin_cursor(point.x, point.y)
+                        if pinned and math.hypot(arrived_pt[0] - point.x, arrived_pt[1] - point.y) > 1.5:
+                            _move_windows(point.x, point.y, duration=0.0)
+                    if _click_windows(button=button, clicks=max(1, clicks), x=point.x, y=point.y):
+                        used_win32 = True
+                finally:
+                    if pinned:
+                        unpin_cursor()
+                if used_win32:
+                    time.sleep(AFTER_CLICK_S)
+                else:
+                    return _fail(action, "Win32 SendInput click was rejected by the OS",
+                                 target=point.label, origin=point.origin,
+                                 point=(point.x, point.y), attempts=attempts)
+            else:
                 pyautogui.click(button=button, clicks=max(1, clicks),
                                 interval=0.06 if clicks > 1 else 0.0)
                 time.sleep(AFTER_CLICK_S)
-            else:
-                return _fail(action, "Win32 SendInput click was rejected by the OS",
-                             target=point.label, origin=point.origin,
-                             point=(point.x, point.y), attempts=attempts)
 
             if _OS == "windows":
                 actual_pt = _win_cursor_pos()
@@ -892,8 +966,13 @@ def click(target: Target, *, button: str = "left", clicks: int = 1,
                          target=point.label, origin=point.origin,
                          point=(point.x, point.y), attempts=attempts)
     finally:
+        unpin_cursor()
         if orig_cursor is not None:
-            _restore_cursor_pos(orig_cursor)
+            _LOAN_TLS.target = (point.x, point.y)
+            try:
+                _restore_cursor_pos(orig_cursor)
+            finally:
+                _LOAN_TLS.target = None
 
     return Act(ok=True, action=action, target=point.label, origin=point.origin,
                point=(point.x, point.y), actual_point=actual_pt or (point.x, point.y),
@@ -1028,6 +1107,7 @@ def scroll(direction: str = "down", amount: int = 3, *,
         _win_cursor_pos() if (_OS == "windows" and should_restore and target is not None) else None
     )
     label, origin = "", ""
+    point = None
     try:
         if target is not None:
             point, refusal = _resolve(target, "scroll")
@@ -1041,6 +1121,9 @@ def scroll(direction: str = "down", amount: int = 3, *,
                 return _fail("scroll", f"the cursor could not be moved: {e}")
             if _lands_on_self(point.x, point.y):
                 return _fail("scroll", SELF_POINT, target=label, origin=origin)
+            if _OS == "windows":
+                # Chromium/WinUI may double-count wheel ticks arriving <45 ms after pointer entry.
+                time.sleep(0.055)
 
         clicks = max(1, min(50, int(amount or 3)))
         try:
@@ -1052,8 +1135,13 @@ def scroll(direction: str = "down", amount: int = 3, *,
         return Act(ok=True, action="scroll", target=label, origin=origin,
                    detail=f"{direction} x{clicks}")
     finally:
+        unpin_cursor()
         if orig_cursor is not None:
-            _restore_cursor_pos(orig_cursor)
+            _LOAN_TLS.target = (point.x, point.y) if point is not None else None
+            try:
+                _restore_cursor_pos(orig_cursor)
+            finally:
+                _LOAN_TLS.target = None
 
 
 # ---------------------------------------------------------------------------
@@ -1335,7 +1423,48 @@ def _win_send_inputs(records: list[Any], *, batch: int = 64, pause_s: float = 0.
     return None
 
 
-def _win_virtual_coords(x: int, y: int) -> tuple[int, int] | None:
+def win_virtual_coords_for_bounds(
+    x: int,
+    y: int,
+    vx: int,
+    vy: int,
+    vw: int,
+    vh: int,
+    *,
+    strict: bool = False,
+) -> tuple[int, int] | None:
+    """Convert `(x, y)` to 0..65535 virtual-desktop coordinates using ceiling scaling.
+
+    Windows maps 0..65535 back to virtual-desktop pixels with floor(encoded * size / 65536).
+    Using ceil(rel * 65536 / size) lands on the exact target pixel when Windows rounds down.
+    """
+    if vw <= 1 or vh <= 1:
+        return None
+    rx = int(x) - int(vx)
+    ry = int(y) - int(vy)
+    if strict:
+        if not (0 <= rx < vw and 0 <= ry < vh):
+            return None
+        ax = int(math.ceil((rx * 65536) / vw))
+        ay = int(math.ceil((ry * 65536) / vh))
+        if (
+            ax < 0
+            or ax >= 65536
+            or ay < 0
+            or ay >= 65536
+            or math.floor((ax * vw) / 65536) != rx
+            or math.floor((ay * vh) / 65536) != ry
+        ):
+            return None
+        return ax, ay
+    cx = max(0, min(vw - 1, rx))
+    cy = max(0, min(vh - 1, ry))
+    ax = max(0, min(65535, int(math.ceil((cx * 65536) / vw))))
+    ay = max(0, min(65535, int(math.ceil((cy * 65536) / vh))))
+    return ax, ay
+
+
+def _win_virtual_coords(x: int, y: int, *, strict: bool = False) -> tuple[int, int] | None:
     """Convert logical screen `(x, y)` to 0..65535 virtual-desktop SendInput coordinates."""
     try:
         from core.platform_support import ensure_dpi_awareness
@@ -1348,11 +1477,7 @@ def _win_virtual_coords(x: int, y: int) -> tuple[int, int] | None:
     vy = int(user32.GetSystemMetrics(77))   # SM_YVIRTUALSCREEN
     vw = int(user32.GetSystemMetrics(78))   # SM_CXVIRTUALSCREEN
     vh = int(user32.GetSystemMetrics(79))   # SM_CYVIRTUALSCREEN
-    if vw <= 1 or vh <= 1:
-        return None
-    ax = max(0, min(65535, int(round(((int(x) - vx) * 65535.0) / max(1, vw - 1)))))
-    ay = max(0, min(65535, int(round(((int(y) - vy) * 65535.0) / max(1, vh - 1)))))
-    return ax, ay
+    return win_virtual_coords_for_bounds(x, y, vx, vy, vw, vh, strict=strict)
 
 
 def _win_make_mouse_input(dx: int = 0, dy: int = 0, mouse_data: int = 0, flags: int = 0) -> Any:
@@ -1443,7 +1568,9 @@ def _click_windows(*, button: str = "left", clicks: int = 1,
             "middle": (0x0020, 0x0040),
         }
         down_f, up_f = btn_map.get(str(button or "left").lower(), (0x0002, 0x0004))
-        vc = _win_virtual_coords(int(x), int(y)) if (x is not None and y is not None) else None
+        vc = _win_virtual_coords(int(x), int(y), strict=True) if (x is not None and y is not None) else None
+        if x is not None and y is not None and vc is None:
+            return False
         move_flags = (0x0001 | 0x8000 | 0x4000) if vc is not None else 0
         dx, dy = vc if vc is not None else (0, 0)
 

@@ -3478,6 +3478,187 @@ class Phase6RegressionTests(unittest.TestCase):
             browser_control._registry._sessions["chrome"] = _DeadSess()
         self.assertFalse(browser_control._registry.has("chrome"))
 
+    def test_opensky_optional_upgrades_scroll_click_and_room_vad(self):
+        import asyncio
+        import io as _io
+        import math
+        import numpy as np
+        from core.echo import AdaptiveRoomFloor
+        from core.skydive_planner import ScreenFrame, ScreenHistory, verify_step
+        from core.skydive_scroll import scroll_moved_frames
+        from providers.engine_pipeline import PipelineEngine
+
+        # 1) Column-voting scroll verification: catches real scroll AND rejects video-only false positives
+        w, h = 640, 360
+        rows_doc = []
+        rng = np.random.default_rng(42)
+        # Generate distinct non-periodic text-like strips inside the left scroll pane
+        for y in range(520):
+            base = rng.integers(30, 225, size=(1, 460, 3), dtype=np.uint8)
+            rows_doc.append(np.repeat(base, 1, axis=0))
+        doc = np.vstack(rows_doc)
+
+        def _make_scroll_frame(offset_y: int, video_phase: int) -> Image.Image:
+            arr = np.full((h, w, 3), 24, dtype=np.uint8)
+            # Fixed top toolbar & bottom taskbar (0..40, 320..360)
+            arr[0:40, :, :] = 42
+            arr[320:360, :, :] = 38
+            # Left scroll pane (20..440) displays slice [offset_y : offset_y + 280]
+            arr[40:320, 20:440, :] = doc[offset_y:offset_y + 280, 0:420, :]
+            # Right side animated video widget (470..620) changes independently of scroll
+            vid_color = (220, 40, 60) if video_phase else (40, 180, 230)
+            arr[70:240, 470:620, :] = vid_color
+            return Image.fromarray(arr, mode="RGB")
+
+        img_a = _make_scroll_frame(40, 0)
+        img_scrolled_down = _make_scroll_frame(76, 0)  # content shifted up by 36 px == scrolled down
+        img_video_only = _make_scroll_frame(40, 1)     # pane stayed still, video widget changed color
+
+        def _to_jpg(im: Image.Image) -> bytes:
+            buf = _io.BytesIO()
+            im.save(buf, format="JPEG", quality=92)
+            return buf.getvalue()
+
+        jpg_a = _to_jpg(img_a)
+        jpg_down = _to_jpg(img_scrolled_down)
+        jpg_vid = _to_jpg(img_video_only)
+
+        # True scroll detected in scrollable column, wrong direction rejected
+        self.assertIs(scroll_moved_frames(jpg_a, jpg_down, nx=350, ny=500, direction="down"), True)
+        self.assertIs(scroll_moved_frames(jpg_a, jpg_down, nx=350, ny=500, direction="up"), False)
+        # Video playing off to the side with stationary list must NOT verify scroll
+        self.assertIs(scroll_moved_frames(jpg_a, jpg_vid, nx=350, ny=500, direction="down"), False)
+        # Tiny/synthetic fixture stays inconclusive (None) so mock tests fall back safely
+        tiny_jpg = _to_jpg(Image.new("RGB", (120, 80), (15, 25, 35)))
+        self.assertIsNone(scroll_moved_frames(tiny_jpg, tiny_jpg, direction="down"))
+
+        frame_before = ScreenFrame(
+            jpeg_bytes=jpg_a,
+            image_size=(w, h),
+            captured_at=100.0,
+            captured_iso="12:00:00.000",
+            monitor={"left": 0, "top": 0, "width": w, "height": h},
+            app="chrome.exe",
+            title="YouTube",
+        )
+        hist = ScreenHistory()
+        with mock.patch("core.skydive_planner.screenview.look", return_value=None):
+            ver_ok = verify_step(
+                frame_before,
+                {"action": "scroll", "direction": "down", "amount": 3, "x": 350, "y": 500},
+                {"ok": True, "action": "scroll"},
+                screen_history=hist,
+                capture_fn=lambda: (img_scrolled_down, {"left": 0, "top": 0, "width": w, "height": h}, 1.0),
+                own_rects_fn=lambda: [],
+                settle_s=0.0,
+            )
+            self.assertTrue(ver_ok.verified)
+
+            ver_false_pos = verify_step(
+                frame_before,
+                {"action": "scroll", "direction": "down", "amount": 3, "x": 350, "y": 500},
+                {"ok": True, "action": "scroll"},
+                screen_history=hist,
+                capture_fn=lambda: (img_video_only, {"left": 0, "top": 0, "width": w, "height": h}, 1.0),
+                own_rects_fn=lambda: [],
+                settle_s=0.0,
+            )
+            self.assertFalse(ver_false_pos.verified)
+            self.assertIn("did not move", ver_false_pos.reason)
+
+        # 2) Virtual-desktop 65536 ceiling rounding & pointer loan hand compensation
+        for x_test in (0, 1, 333, 1235, 1919):
+            ax, ay = screenact.win_virtual_coords_for_bounds(x_test, 777, 0, 0, 1920, 1080, strict=True)
+            self.assertEqual(math.floor((ax * 1920) / 65536), x_test)
+            self.assertEqual(math.floor((ay * 1080) / 65536), 777)
+
+        ax2, ay2 = screenact.win_virtual_coords_for_bounds(-555, 513, -1920, 0, 3840, 1080, strict=True)
+        self.assertEqual(math.floor((ax2 * 3840) / 65536) - 1920, -555)
+        self.assertEqual(math.floor((ay2 * 1080) / 65536), 513)
+        self.assertIsNone(screenact.win_virtual_coords_for_bounds(1920, 500, -1920, 0, 3840, 1080, strict=True))
+
+        self.assertEqual(screenact.compute_restored_cursor((200, 200), (800, 600), (800, 600)), (200, 200))
+        self.assertEqual(screenact.compute_restored_cursor((200, 200), (800, 600), (835, 588)), (235, 188))
+        self.assertEqual(screenact.compute_restored_cursor((200, 200), (800, 600), (1400, 600)), (200, 200))
+        self.assertEqual(screenact.compute_restored_cursor((200, 200), (800, 600), (200, 200)), (200, 200))
+
+        # click() unpins ClipCursor even if SendInput fails
+        if sys.platform == "win32":
+            pt = screenact.Point(500, 400, origin="vision", label="Test")
+            with mock.patch.object(screenact, "available", return_value=(True, "")), \
+                 mock.patch.object(screenact, "_move_to"), \
+                 mock.patch.object(screenact, "_lands_on_self", return_value=False), \
+                 mock.patch.object(screenact, "_win_cursor_pos", return_value=(500, 400)), \
+                 mock.patch.object(screenact, "_win_pin_cursor", return_value=True) as m_pin, \
+                 mock.patch.object(screenact, "unpin_cursor") as m_unpin, \
+                 mock.patch.object(screenact, "_click_windows", return_value=False), \
+                 mock.patch.object(screenact, "_restore_cursor_pos"):
+                res_fail = screenact.click(pt, verify=False, restore_cursor=False)
+                self.assertFalse(res_fail.ok)
+                m_pin.assert_called_once_with(500, 400)
+                self.assertGreaterEqual(m_unpin.call_count, 1)
+
+        # 3) AdaptiveRoomFloor: adapts to ambient fan noise, rejects sharp key click, triggers on real vowel
+        room = AdaptiveRoomFloor(abs_min_rms=0.006, window_blocks=150)
+        quiet_blk = np.full(320, 0.002, dtype=np.float32)
+        for _ in range(150):
+            loud, thr, _ = room.update(quiet_blk, limit_peaks=True)
+            self.assertFalse(loud)
+        self.assertAlmostEqual(room.floor, 0.002, delta=0.0005)
+        self.assertAlmostEqual(room.threshold, 0.006, delta=0.0005)
+
+        # Single sharp mechanical keystroke transient (4 samples at 0.45) must not start speech
+        key_blk = quiet_blk.copy()
+        key_blk[50:54] = 0.45
+        self.assertFalse(room.update(key_blk, limit_peaks=True)[0])
+        # Sustained speech (240Hz sine @ 0.04 amplitude) triggers cleanly
+        t_vec = np.arange(320, dtype=np.float32) / 16000.0
+        speech_blk = (0.04 * np.sin(2.0 * np.pi * 240.0 * t_vec)).astype(np.float32)
+        self.assertTrue(room.update(speech_blk, limit_peaks=True)[0])
+
+        # Steady noisy room (~0.020 RMS) lifts threshold to ~0.060 so steady noise doesn't trigger
+        noisy_room = AdaptiveRoomFloor(abs_min_rms=0.006, window_blocks=150)
+        fan_blk = (0.020 * np.sign(np.sin(2.0 * np.pi * 120.0 * t_vec))).astype(np.float32)
+        for _ in range(150):
+            noisy_room.update(fan_blk, limit_peaks=True)
+        self.assertAlmostEqual(noisy_room.floor, 0.020, delta=0.002)
+        self.assertAlmostEqual(noisy_room.threshold, 0.060, delta=0.005)
+        self.assertFalse(noisy_room.update(speech_blk, limit_peaks=True)[0])  # ~0.028 < 0.060 fan gate
+        loud_speech_blk = (0.14 * np.sin(2.0 * np.pi * 240.0 * t_vec)).astype(np.float32)
+        self.assertTrue(noisy_room.update(loud_speech_blk, limit_peaks=True)[0])
+
+        # PipelineEngine._watch_for_turn_end rejects impulsive keystroke onset but flushes after speech+silence
+        class _DummyLLM:
+            caps = {}
+            async def chat(self, *a, **kw):
+                if False:
+                    yield {}
+
+        flushes = []
+        eng = PipelineEngine(_DummyLLM())
+        eng.auto_turn = True
+        eng.set_vad_silence_ms(450)
+        eng.flush_microphone = mock.AsyncMock(side_effect=lambda: flushes.append("flushed"))
+
+        key_pcm = (key_blk * 32767.0).astype(np.int16).tobytes()
+        speech_pcm = (speech_blk * 32767.0).astype(np.int16).tobytes()
+        quiet_pcm = (quiet_blk * 32767.0).astype(np.int16).tobytes()
+
+        async def _drive_vad():
+            for _ in range(15):
+                await eng.send_realtime_input(audio=key_pcm)
+            self.assertFalse(eng._vad_started)
+            self.assertEqual(flushes, [])
+            for _ in range(20):  # 400ms sustained speech (>=250ms onset)
+                await eng.send_realtime_input(audio=speech_pcm)
+            self.assertTrue(eng._vad_started)
+            for _ in range(30):  # 600ms silence (>=450ms silence cutoff)
+                await eng.send_realtime_input(audio=quiet_pcm)
+
+        eng._stt = object()
+        asyncio.run(_drive_vad())
+        self.assertEqual(len(flushes), 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

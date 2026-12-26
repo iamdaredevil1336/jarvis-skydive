@@ -168,6 +168,7 @@ class PipelineEngine:
         self.on_speech_text = None        # optional interceptor: returns True if consumed (e.g. Dictation Mode)
         self._vad_silence_ms = _VAD_SILENCE_MS
         self._vad_floor = _VAD_ABSOLUTE_MIN
+        self._room_floor = None
         self._vad_speech_ms = 0.0
         self._vad_quiet_ms = 0.0
         self._vad_started = False
@@ -271,22 +272,33 @@ class PipelineEngine:
         samples = _a.to_float32(frame)
         if samples.size == 0:
             return
-        import numpy as np
-
-        rms = float(np.sqrt(np.mean(samples * samples)))
         ms = samples.size / _a.MIC_RATE * 1000.0
 
-        # The floor tracks downward quickly and upward slowly: a room that goes
-        # quiet should be recognised at once, while one loud moment must not
-        # raise the bar so far that the next sentence is inaudible to it.
-        if rms < self._vad_floor:
-            self._vad_floor = rms
+        if self._room_floor is None:
+            try:
+                from core.echo import AdaptiveRoomFloor
+                self._room_floor = AdaptiveRoomFloor(abs_min_rms=_VAD_ABSOLUTE_MIN)
+            except Exception:
+                self._room_floor = False
+
+        if self._room_floor:
+            loud, _thr, _rms = self._room_floor.update(
+                samples,
+                limit_peaks=(not self._vad_started),
+            )
+            self._vad_floor = max(_VAD_ABSOLUTE_MIN * 0.25, self._room_floor.floor)
         else:
-            self._vad_floor += (rms - self._vad_floor) * 0.002
+            import numpy as np
 
-        threshold = max(self._vad_floor * _VAD_FLOOR_MARGIN, _VAD_ABSOLUTE_MIN)
+            rms = float(np.sqrt(np.mean(samples * samples)))
+            if rms < self._vad_floor:
+                self._vad_floor = rms
+            else:
+                self._vad_floor += (rms - self._vad_floor) * 0.002
+            threshold = max(self._vad_floor * _VAD_FLOOR_MARGIN, _VAD_ABSOLUTE_MIN)
+            loud = rms >= threshold
 
-        if rms >= threshold:
+        if loud:
             self._vad_speech_ms += ms
             self._vad_quiet_ms = 0.0
             if self._vad_speech_ms >= _VAD_MIN_SPEECH_MS:

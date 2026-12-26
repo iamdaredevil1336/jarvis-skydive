@@ -307,6 +307,81 @@ class MicDecision:
     barge_hits: int = 0
 
 
+class AdaptiveRoomFloor:
+    """Tracks the quietest rolling ambient floor and rejects single-keystroke onset spikes.
+
+    Modeled on opensky's `Room` estimator (`app/speech.js`):
+      - Tracks squared block energy across ~3 s (`window_blocks` = 150 frames).
+      - Places the ambient floor at the quietest 5th percentile so steady fans
+        or headset hiss adapt cleanly without letting speech pull the floor up.
+      - Caps speech-onset peak spikes at `limit * 16` (`4^2`) so mechanical
+        key clicks (< ~1 ms) cannot false-trigger voice activity detection,
+        while real sustained speech exceeds the threshold immediately.
+    """
+
+    def __init__(
+        self,
+        *,
+        abs_min_rms: float = 0.006,
+        speech_ref_rms: float = 4096.0 / 32768.0,
+        window_blocks: int = 150,
+    ) -> None:
+        from collections import deque
+
+        self._audible_power = max(1e-12, float(abs_min_rms) ** 2)
+        self._speech_ref_power = max(self._audible_power, float(speech_ref_rms) ** 2)
+        self._window_blocks = max(20, int(window_blocks))
+        self._levels: deque[float] = deque(maxlen=self._window_blocks)
+        self._floor_power: float = 0.0
+        self._limit_power: float = self._audible_power
+
+    @property
+    def floor(self) -> float:
+        """Ambient floor in normalized RMS."""
+        return float(np.sqrt(max(0.0, self._floor_power)))
+
+    @property
+    def threshold(self) -> float:
+        """Current speech-detection threshold in normalized RMS."""
+        return float(np.sqrt(max(0.0, self._limit_power)))
+
+    def reset(self) -> None:
+        self._levels.clear()
+        self._floor_power = 0.0
+        self._limit_power = self._audible_power
+
+    def update(self, samples: Any, *, limit_peaks: bool = False) -> tuple[bool, float, float]:
+        """Process one float32/int16 PCM block -> `(is_loud, threshold_rms, block_rms)`."""
+        arr = np.asarray(samples)
+        if arr.size == 0:
+            return False, self.threshold, 0.0
+        x = arr.astype(np.float32)
+        if np.issubdtype(arr.dtype, np.integer):
+            x = x / 32768.0
+        sq = x * x
+        power = float(np.mean(sq))
+        rms = float(np.sqrt(max(0.0, power)))
+
+        self._levels.append(power)
+        if len(self._levels) >= self._window_blocks:
+            pct_idx = max(0, min(len(self._levels) - 1, int(round((self._window_blocks - 1) * 0.05))))
+            self._floor_power = sorted(self._levels)[pct_idx]
+            self._limit_power = max(
+                self._audible_power,
+                min(
+                    self._floor_power * 9.0,
+                    max(self._speech_ref_power, self._floor_power * (1.7 ** 2)),
+                ),
+            )
+
+        lim = self._limit_power
+        if limit_peaks:
+            test_power = float(np.mean(np.minimum(sq, lim * 16.0)))
+        else:
+            test_power = power
+        return (test_power > lim), float(np.sqrt(lim)), rms
+
+
 def evaluate_mic_frame(
     *,
     wake_enabled: bool,

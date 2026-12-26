@@ -67,11 +67,15 @@ def get_cursor_pos() -> tuple[int, int] | None:
 
 
 def release_held_modifiers() -> None:
-    """Release any stuck Shift/Ctrl/Alt/Win keys on Windows."""
+    """Release any stuck Shift/Ctrl/Alt/Win keys and cursor confinement on Windows."""
     if sys.platform != "win32":
         return
     try:
         user32 = ctypes.windll.user32
+        try:
+            user32.ClipCursor(None)
+        except Exception:
+            pass
         for vk in _MODIFIER_VKS:
             # Only emit KEYUP if the key currently reports down.
             if user32.GetAsyncKeyState(vk) & 0x8000:

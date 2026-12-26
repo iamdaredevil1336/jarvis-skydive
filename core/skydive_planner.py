@@ -19,6 +19,7 @@ from typing import Any, Callable, Iterable
 from core import screenview
 from core.skydive_parser import LineParser
 from core.skydive_safety import wrap_untrusted_screen_text
+from core.skydive_scroll import scroll_moved_frames
 from memory import config_manager
 
 
@@ -996,6 +997,16 @@ def _target_region_mad(
         return 0.0
 
 
+def _ui_state_changed(before_frame: ScreenFrame, after_frame: ScreenFrame) -> bool:
+    """Return True when UIA/OCR state meaningfully changed without counting empty look() dropouts."""
+    return bool(
+        (after_frame.app and before_frame.app != after_frame.app)
+        or (after_frame.title and before_frame.title != after_frame.title)
+        or (after_frame.elements and _elem_signature(before_frame.elements) != _elem_signature(after_frame.elements))
+        or (after_frame.ocr_lines and _ocr_signature(before_frame.ocr_lines) != _ocr_signature(after_frame.ocr_lines))
+    )
+
+
 def verify_step(
     before_frame: ScreenFrame | None,
     cmd: dict[str, Any],
@@ -1040,21 +1051,48 @@ def verify_step(
     screenact_ok = exec_result.get("screenact_verified") is True
     mad = _jpeg_mad(before_frame.jpeg_bytes, after_frame.jpeg_bytes)
     patch_mad = _target_region_mad(before_frame, after_frame, cmd)
-    ui_changed = (
-        before_frame.app != after_frame.app
-        or before_frame.title != after_frame.title
-        or _elem_signature(before_frame.elements) != _elem_signature(after_frame.elements)
-        or _ocr_signature(before_frame.ocr_lines) != _ocr_signature(after_frame.ocr_lines)
-    )
+    ui_changed = _ui_state_changed(before_frame, after_frame)
+    scroll_dir = str(cmd.get("direction") or "down").strip().lower()
+    scroll_nx, scroll_ny = 500.0, 500.0
+    if action == "scroll" and scroll_dir in ("up", "down"):
+        try:
+            if cmd.get("x") is not None and cmd.get("y") is not None:
+                if str(cmd.get("coord_space") or "normalized") == "normalized":
+                    scroll_nx, scroll_ny = float(cmd["x"]), float(cmd["y"])
+                else:
+                    mon = _frame_logical_monitor(before_frame)
+                    mw = max(1, int(mon.get("width", 1920)))
+                    mh = max(1, int(mon.get("height", 1080)))
+                    scroll_nx = ((float(cmd["x"]) - float(mon.get("left", 0))) * 1000.0) / mw
+                    scroll_ny = ((float(cmd["y"]) - float(mon.get("top", 0))) * 1000.0) / mh
+        except Exception:
+            scroll_nx, scroll_ny = 500.0, 500.0
+        scroll_verdict: bool | None = scroll_moved_frames(
+            before_frame.jpeg_bytes,
+            after_frame.jpeg_bytes,
+            nx=scroll_nx,
+            ny=scroll_ny,
+            direction=scroll_dir,
+        )
+    else:
+        scroll_verdict = None
 
-    if (
-        mad < min_pixel_mad
-        and patch_mad < max(1.2, min_pixel_mad * 2.5)
-        and not ui_changed
-        and not screenact_ok
-        and settle_s >= 0.05
-        and action in ("open", "focus_app", "press", "click", "double_click")
-    ):
+    need_retry = (
+        (
+            mad < min_pixel_mad
+            and patch_mad < max(1.2, min_pixel_mad * 2.5)
+            and not ui_changed
+            and not screenact_ok
+            and action in ("open", "focus_app", "press", "click", "double_click")
+        )
+        or (
+            action == "scroll"
+            and scroll_verdict is False
+            and not ui_changed
+            and not screenact_ok
+        )
+    )
+    if need_retry and settle_s >= 0.05:
         # Allow slow browser navigation or Windows animations one brief extra settle re-check.
         time.sleep(0.12)
         retry_frame = screen_history.capture_frame(
@@ -1067,16 +1105,39 @@ def verify_step(
             after_frame = retry_frame
             mad = _jpeg_mad(before_frame.jpeg_bytes, after_frame.jpeg_bytes)
             patch_mad = _target_region_mad(before_frame, after_frame, cmd)
-            ui_changed = (
-                before_frame.app != after_frame.app
-                or before_frame.title != after_frame.title
-                or _elem_signature(before_frame.elements) != _elem_signature(after_frame.elements)
-                or _ocr_signature(before_frame.ocr_lines) != _ocr_signature(after_frame.ocr_lines)
-            )
+            ui_changed = _ui_state_changed(before_frame, after_frame)
+            if action == "scroll" and scroll_dir in ("up", "down"):
+                scroll_verdict = scroll_moved_frames(
+                    before_frame.jpeg_bytes,
+                    after_frame.jpeg_bytes,
+                    nx=scroll_nx,
+                    ny=scroll_ny,
+                    direction=scroll_dir,
+                )
 
     # Pointer `move` may shift cursor visually only if OS cursor is captured; treat `move` with valid target as verified unless failed.
     if action == "move":
         return StepVerification(True, mad >= min_pixel_mad or ui_changed, "Pointer moved.", frame=after_frame, mad=mad, verify_ms=(time.monotonic() - t0) * 1000.0)
+
+    if action == "scroll":
+        if scroll_verdict is True or ui_changed or screenact_ok:
+            return StepVerification(
+                True,
+                True,
+                f"Verified scroll {scroll_dir} (scroll_moved={scroll_verdict}, mad={mad:.2f}, ui_changed={ui_changed}, act_verified={screenact_ok}).",
+                frame=after_frame,
+                mad=mad,
+                verify_ms=(time.monotonic() - t0) * 1000.0,
+            )
+        if scroll_verdict is False:
+            return StepVerification(
+                verified=False,
+                changed=False,
+                reason=f"Scroll pane did not move {scroll_dir} (scroll_moved=False, mad={mad:.2f}).",
+                frame=after_frame,
+                mad=mad,
+                verify_ms=(time.monotonic() - t0) * 1000.0,
+            )
 
     local_changed = patch_mad >= max(1.2, min_pixel_mad * 2.5)
     sem_ok, sem_detail = _semantic_or_focus_verified(before_frame, after_frame, cmd)
