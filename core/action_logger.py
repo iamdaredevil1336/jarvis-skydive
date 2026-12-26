@@ -232,7 +232,7 @@ def log_action(
                     ok=bool(ok),
                     verified=verified,
                 )
-                marked.save(str(fpath), format="PNG")
+                marked.save(str(fpath), format="PNG", compress_level=1)
                 shot_path = str(fpath)
                 # Keep session directory bounded.
                 try:

@@ -103,6 +103,14 @@ _NON_WEB_FILE_EXTS = frozenset({
 })
 
 
+_KNOWN_APP_DOTTED_NAMES = frozenset({
+    "paint.net", "battle.net", "qbittorrent.exe", "notepad.exe",
+})
+_KNOWN_FOLDER_NAMES = frozenset({
+    "downloads", "documents", "desktop", "pictures", "videos", "music",
+})
+
+
 def normalize_web_target(target: str) -> str | None:
     """Return a normalized http(s) URL if `target` is a URL or bare domain, else None."""
     clean = _strip_matching_quotes(str(target or "").strip())
@@ -113,6 +121,8 @@ def normalize_web_target(target: str) -> str | None:
         return clean
     if low.startswith("www.") and len(clean) > 4:
         return f"https://{clean}"
+    if low in _KNOWN_APP_DOTTED_NAMES:
+        return None
     if _BARE_DOMAIN_RE.match(clean):
         host = clean.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0].split(":", 1)[0]
         tld = host.rsplit(".", 1)[-1].lower()
@@ -292,15 +302,23 @@ def match_instant(utterance: str, *, os_name: str | None = None) -> list[dict[st
         if web_url:
             return [{"action": "open", "target": web_url, "label": f"open {site_target}", "intent": "act"}]
 
-    # 4. Open / launch app or URL
+    # 4. Open / launch app, folder, or URL
     m_open = re.fullmatch(r"(?:open|launch|start)\s+(.{1,140})", raw, flags=re.I)
     if m_open:
         target = _strip_matching_quotes(m_open.group(1).strip().rstrip(".!?").strip())
         web_url = _resolve_web_url(target)
         if web_url:
             return [{"action": "open", "target": web_url, "label": f"open {target}", "intent": "act"}]
-        # Leave compound tasks like "open chrome and search weather" to the planner.
-        if target and not re.search(r"\b(?:and|then|to\s+\w+|for\s+me)\b", target, flags=re.I):
+        folder_norm = re.sub(r"^(?:my|the)\s+", "", target.lower()).strip()
+        folder_norm = re.sub(r"\s+folder$", "", folder_norm).strip()
+        if folder_norm in _KNOWN_FOLDER_NAMES and not re.search(r"\b(?:subfolder|directory|inside|under|and|then)\b", target, flags=re.I):
+            return [{"action": "open", "target": folder_norm, "label": f"open {folder_norm}", "intent": "act"}]
+        # Leave compound tasks and subfolder requests to the planner / full assistant.
+        if (
+            target
+            and not re.search(r"\b(?:and|then|to\s+\w+|for\s+me|subfolder|directory|inside|under)\b", target, flags=re.I)
+            and not re.search(r"\bfolder\b", target, flags=re.I)
+        ):
             return [{"action": "open", "target": target, "label": f"open {target}", "intent": "act"}]
 
     # 5. Focus / switch to app
@@ -311,10 +329,30 @@ def match_instant(utterance: str, *, os_name: str | None = None) -> list[dict[st
             return [{"action": "focus_app", "app_name": app, "label": f"focus {app}", "intent": "act"}]
 
     # 6. Type literal text (preserve casing & punctuation inside payload)
-    m_type = re.match(r"^(?:type|write|enter)\s+(.+)$", raw, flags=re.I | re.S)
+    m_type = re.match(r"^(type|write|enter)\s+(.+)$", raw, flags=re.I | re.S)
     if m_type:
-        payload = _strip_matching_quotes(m_type.group(1).strip())
+        verb = m_type.group(1).lower()
+        arg_raw = m_type.group(2).strip()
+        is_quoted = (
+            len(arg_raw) >= 2
+            and arg_raw[0] == arg_raw[-1]
+            and arg_raw[0] in ("'", '"')
+        )
+        payload = _strip_matching_quotes(arg_raw)
         if payload:
+            if not is_quoted:
+                if re.match(r"^(?:into|in\s+(?:the\s+|this\s+|that\s+|a\s+)?|on\s+(?:the\s+)?|to\s+|about\s+|me\s+)", payload, flags=re.I):
+                    return None
+                if re.search(
+                    r"\b(?:a|an|the|some)\s+(?:java|python|c\+\+|c#|js|javascript|typescript|html|css|sql|bash|powershell|code|program|script|function|class|algorithm|email|message|letter|essay|poem|story|report|summary|paragraph|article|blog|post|reply|response)\b",
+                    payload,
+                    flags=re.I,
+                ):
+                    return None
+                if verb == "write" and re.match(r"^(?:code|me\s+a|some\s+)", payload, flags=re.I):
+                    return None
+                if re.search(r"\b(?:and|then)\s+(?:press|hit|click|tap|submit|send|open|close|scroll|search)\b", payload, flags=re.I):
+                    return None
             return [{"action": "type", "text": payload, "label": "type text", "intent": "act"}]
 
     # 7. Press shortcut keys
@@ -332,4 +370,82 @@ def match_instant(utterance: str, *, os_name: str | None = None) -> list[dict[st
         ms = max(100, min(10000, ms))
         return [{"action": "wait", "ms": ms}]
 
+    # 9. Multilingual Hinglish / Hindi / phonetic ASR fast-path (adapted cleanly from jiwa)
+    hi = _match_hinglish_instant(raw, is_mac=is_mac)
+    if hi is not None:
+        return hi
+
+    return None
+
+
+_ASR_TARGET_FIXES = {
+    "krom": "chrome",
+    "you tube": "youtube",
+    "g mail": "gmail",
+    "ji mel": "gmail",
+    "ji mail": "gmail",
+    "jimel": "gmail",
+    "क्रोम": "chrome",
+    "यूट्यूब": "youtube",
+    "नोटपैड": "notepad",
+    "कैलकुलेटर": "calculator",
+    "सेटिंग्स": "settings",
+    "डाउनलोड्स": "downloads",
+    "ક્રોમ": "chrome",
+    "યુટ્યુબ": "youtube",
+    "યૂટ્યૂબ": "youtube",
+    "નોટપેડ": "notepad",
+    "કેલ્ક્યુલેટર": "calculator",
+    "સેટિંગ્સ": "settings",
+    "ડાઉનલોડ્સ": "downloads",
+}
+
+
+def _match_hinglish_instant(raw: str, *, is_mac: bool = False) -> list[dict[str, Any]] | None:
+    text = raw.strip().rstrip("।.!?").strip()
+    if not text or len(text) > 160:
+        return None
+    low = text.lower()
+    if not re.search(
+        r"[\u0900-\u097F\u0A80-\u0AFF]|\b(?:karo|kholo|khol|band|neeche|niche|upar|oopar|aadha|thoda|thora|zyada|jyada|naye)\b",
+        low,
+    ):
+        return None
+    if re.search(r"\b(?:and|aur|phir|fir|then)\b", low):
+        return None
+    # Close current browser tab in Hindi / Hinglish / Gujarati
+    if re.fullmatch(r"(?:ye|yeh|is|this|current|आ|ये|यह|इस|આ)\s*(?:wala\s+|वाला\s+|વાળો\s+)?(?:tab|टैब|ટેબ|ટૅબ)\s*(?:band\s*karo|band\s*kar\s*do|close\s*karo|बंद\s*करो|બંધ\s*કરો)", low):
+        mod = "cmd" if is_mac else "ctrl"
+        return [{"action": "press", "keys": f"{mod}+w", "label": "close tab", "intent": "act"}]
+
+    # Hinglish / Hindi / Gujarati scroll
+    norm = low
+    for src, rep in (
+        ("स्क्रॉल", "scroll"), ("स्क्रोल", "scroll"), ("સ્ક્રોલ", "scroll"),
+        ("नीचे", "down"), ("डाउन", "down"), ("નીચે", "down"), ("neeche", "down"), ("niche", "down"),
+        ("ऊपर", "up"), ("उपर", "up"), ("ઉપર", "up"), ("upar", "up"), ("oopar", "up"),
+        ("आधा", "half"), ("અડધું", "half"), ("aadha", "half"), ("adha", "half"),
+        ("पेज", "page"), ("स्क्रीन", "page"), ("પેજ", "page"), ("સ્ક્રીન", "page"),
+        ("थोड़ा", "small"), ("थोड़ा", "small"), ("થોડું", "small"), ("thoda sa", "small"), ("thoda", "small"), ("thora", "small"),
+        ("ज्यादा", "large"), ("ज़्यादा", "large"), ("વધારે", "large"), ("zyada", "large"), ("jyada", "large"),
+    ):
+        norm = norm.replace(src, rep)
+    if ("down" in norm or "up" in norm) and ("scroll" in norm or "page" in norm or norm.endswith(("karo", "kar do", "करो", "कर दो", "કરો"))):
+        direction = "up" if "up" in norm and "down" not in norm else "down"
+        amount = 6 if "half page" in norm else (2 if "small" in norm else (10 if "large" in norm else 4))
+        return [{"action": "scroll", "direction": direction, "amount": amount, "label": f"scroll {direction}", "intent": "act"}]
+
+    # Hinglish / Hindi / Gujarati open
+    m_open_hi = re.fullmatch(
+        r"(?:naye\s+tab\s+(?:mein|me)\s+|नए\s+टैब\s+में\s+|નવા\s+ટેબમાં\s+)?(.{2,80}?)\s+(?:ko\s+|को\s+|ને\s+)?(?:kholo|khol\s+(?:do|de|karo)|open\s+karo|खोलो|खोल\s+(?:दो|दे)|ખોલો)",
+        low,
+    )
+    if m_open_hi:
+        tgt = _strip_matching_quotes(m_open_hi.group(1).strip())
+        tgt = _ASR_TARGET_FIXES.get(tgt, tgt)
+        if tgt and not re.search(r"\b(?:and|then|aur|phir|fir)\b", tgt):
+            url = _resolve_web_url(tgt)
+            if url:
+                return [{"action": "open", "target": url, "label": f"open {tgt}", "intent": "act"}]
+            return [{"action": "open", "target": tgt, "label": f"open {tgt}", "intent": "act"}]
     return None

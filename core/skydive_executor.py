@@ -14,6 +14,7 @@ pointer or keyboard. Before executing each item:
 
 from __future__ import annotations
 
+import os
 import queue
 import threading
 import time
@@ -83,7 +84,8 @@ class ScreenActDriver:
         return screenact.focus_app(app_name)
 
     def open_target(self, target: str) -> Any:
-        web_url = normalize_web_target(target)
+        clean = str(target or "").strip()
+        web_url = normalize_web_target(clean)
         if web_url:
             try:
                 opened = open_url_in_chrome(web_url)
@@ -96,9 +98,24 @@ class ScreenActDriver:
             except Exception as exc:
                 return screenact.Act(ok=False, action="open", target=web_url, error=str(exc))
 
+        low = clean.lower().rstrip("\\/")
+        known_folders = {"downloads", "documents", "desktop", "pictures", "videos", "music"}
+        looks_like_dir = low in known_folders or os.path.isdir(clean) or (
+            (":\\" in clean or ":/" in clean or clean.startswith(("\\\\", "~/")))
+            and not low.endswith((".exe", ".lnk", ".bat", ".cmd", ".msi"))
+        )
+        if looks_like_dir:
+            try:
+                from actions.file_controller import open_folder
+                res = open_folder({"folder": clean})
+                ok = "status=failed" not in str(res)
+                return screenact.Act(ok=ok, action="open", target=clean, detail=str(res), error="" if ok else str(res))
+            except Exception:
+                pass
+
         from actions.open_app import open_app
 
-        res = open_app({"app_name": target})
+        res = open_app({"app_name": clean})
         ok = "status=failed" not in str(res)
         return screenact.Act(ok=ok, action="open", detail=str(res), error="" if ok else str(res))
 
@@ -295,7 +312,7 @@ class SkydiveExecutor:
             if action == "drag" and cmd.get("end_x") is not None and cmd.get("end_y") is not None:
                 cs = str(cmd.get("coord_space") or "normalized")
                 lx, ly, _, _ = self._resolve_geometry(cmd)
-                ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), coord_space=cs)
+                ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), monitor=cmd.get("_monitor"), coord_space=cs)
                 if hasattr(self.controller, "emit_ai_cursor"):
                     self.controller.emit_ai_cursor(ex, ey, label=lbl, color=color)
                 self._send_overlay({"kind": "arrow", "x": lx, "y": ly, "x2": ex, "y2": ey, "w": 0, "h": 0, "label": lbl, "color": color, "step": step_num})
@@ -325,6 +342,10 @@ class SkydiveExecutor:
             return {"ok": False, "action": action, "target_origin": target_origin, "safety_decision": "deny", "error": verdict.reason}
 
         speed_prof = self.controller.speed_profile() if hasattr(self.controller, "speed_profile") else {"cursor_fly_ms": 220, "pre_action_delay_s": 0.10, "drag_duration_s": 0.40}
+        last_meta: dict[str, Any] = {
+            "element_role": getattr(el, "role", "") if el is not None else "",
+            "element_name": getattr(el, "name", "") if el is not None else "",
+        }
 
         def _perform() -> str:
             if self._is_cancelled(job.generation) or self.controller.stopped_locked or self.controller.paused:
@@ -381,7 +402,12 @@ class SkydiveExecutor:
                     r = self.driver.right_click(target, move_duration=move_dur) if use_speed else self.driver.right_click(target)
                     end_pos = (pt.x, pt.y) if pt else None
                 elif action == "drag":
-                    ex, ey, _, _ = normalized_to_logical(float(cmd["end_x"]), float(cmd["end_y"]), coord_space=str(cmd.get("coord_space") or "normalized"))
+                    ex, ey, _, _ = normalized_to_logical(
+                        float(cmd["end_x"]),
+                        float(cmd["end_y"]),
+                        monitor=cmd.get("_monitor"),
+                        coord_space=str(cmd.get("coord_space") or "normalized"),
+                    )
                     if hasattr(self.controller, "emit_ai_cursor"):
                         self.controller.emit_ai_cursor(
                             int(ex),
@@ -420,6 +446,10 @@ class SkydiveExecutor:
                 self.controller.end_ai_action(cursor_pos=use_cur)
                 if hasattr(self.controller, "set_telemetry"):
                     self.controller.set_telemetry(mouse_activity="idle")
+
+            last_meta["screenact_verified"] = getattr(r, "verified", None)
+            last_meta["verify_detail"] = getattr(r, "verify_detail", "") or ""
+            last_meta["actual_point"] = getattr(r, "actual_point", None)
 
             try:
                 from core import action_logger
@@ -509,18 +539,34 @@ class SkydiveExecutor:
 
         res_str = _perform()
         ok = "status=done" in res_str
-        return {"ok": ok, "action": action, "mode": eff_mode, "target_origin": target_origin, "detail": res_str}
+        return {
+            "ok": ok,
+            "action": action,
+            "mode": eff_mode,
+            "target_origin": target_origin,
+            "detail": res_str,
+            "screenact_verified": last_meta.get("screenact_verified"),
+            "verify_detail": last_meta.get("verify_detail", ""),
+            "actual_point": last_meta.get("actual_point"),
+            "element_role": last_meta.get("element_role", ""),
+            "element_name": last_meta.get("element_name", ""),
+        }
 
     def _resolve_geometry(self, cmd: dict) -> tuple[int, int, int, int]:
+        mon = cmd.get("_monitor")
         if cmd.get("x") is not None and cmd.get("y") is not None:
             return normalized_to_logical(
                 float(cmd["x"]),
                 float(cmd["y"]),
                 float(cmd.get("w") or 0),
                 float(cmd.get("h") or 0),
+                monitor=mon,
                 coord_space=str(cmd.get("coord_space") or "normalized"),
             )
-        l, t, w, _h = primary_logical_rect()
+        if isinstance(mon, dict) and mon.get("width") and mon.get("height"):
+            l, t, w = int(mon.get("left", 0)), int(mon.get("top", 0)), int(mon["width"])
+        else:
+            l, t, w, _h = primary_logical_rect()
         return l + w // 2 - 140, t + 90, 280, 44
 
     @staticmethod
@@ -557,8 +603,17 @@ class SkydiveExecutor:
             raw_target_text = str(cmd.get("label") or "").strip()
         target_text = raw_target_text
 
-        # 1) UI Automation check (fast, no OCR yet)
+        # 1) Reuse fresh planner view (<0.6s) or do fast UI Automation check (no OCR yet)
         if eid is not None or target_text:
+            cached_view = cmd.get("_frame_view")
+            cached_ts = float(cmd.get("_frame_ts") or 0.0)
+            if cached_view is not None and cached_ts > 0 and (time.monotonic() - cached_ts) < 0.6:
+                el = self._match_element(cached_view, eid, target_text)
+                if el is not None:
+                    cx, cy = el.center
+                    origin = "ocr" if getattr(el, "role", "") == "text" and getattr(cached_view, "source", "") == "ocr" else "uia"
+                    return el, screenact.Point(cx, cy, origin=origin, label=el.name or target_text), origin
+
             uia_view = screenview.look(budget_s=1.0, allow_ocr=False)
             el = self._match_element(uia_view, eid, target_text)
             if el is not None:
@@ -584,6 +639,7 @@ class SkydiveExecutor:
                 float(cmd["y"]),
                 float(cmd.get("w") or 0),
                 float(cmd.get("h") or 0),
+                monitor=cmd.get("_monitor"),
                 coord_space=str(cmd.get("coord_space") or "normalized"),
             )
             cx = lx + (lw // 2 if lw > 0 else 0)
@@ -611,12 +667,12 @@ class SkydiveExecutor:
             if step_num is None:
                 step_num = auto_idx
         if action == "arrow":
-            x1, y1, _, _ = normalized_to_logical(float(cmd["x1"]), float(cmd["y1"]), coord_space=cs)
-            x2, y2, _, _ = normalized_to_logical(float(cmd["x2"]), float(cmd["y2"]), coord_space=cs)
+            x1, y1, _, _ = normalized_to_logical(float(cmd["x1"]), float(cmd["y1"]), monitor=cmd.get("_monitor"), coord_space=cs)
+            x2, y2, _, _ = normalized_to_logical(float(cmd["x2"]), float(cmd["y2"]), monitor=cmd.get("_monitor"), coord_space=cs)
             payload = {"kind": "arrow", "x": x1, "y": y1, "x2": x2, "y2": y2, "w": 0, "h": 0, "label": lbl, "color": color, "step": step_num, "aid": cmd.get("aid")}
         elif action == "circle":
             r = float(cmd.get("r") or 28.0)
-            lx, ly, lw, lh = normalized_to_logical(float(cmd.get("x", 500)), float(cmd.get("y", 500)), r * 2, r * 2, coord_space=cs)
+            lx, ly, lw, lh = normalized_to_logical(float(cmd.get("x", 500)), float(cmd.get("y", 500)), r * 2, r * 2, monitor=cmd.get("_monitor"), coord_space=cs)
             payload = {"kind": "ring", "x": lx, "y": ly, "w": lw, "h": lh, "label": lbl, "color": color, "step": step_num, "aid": cmd.get("aid")}
         else:
             lx, ly, lw, lh = self._resolve_geometry(cmd)

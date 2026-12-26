@@ -368,22 +368,30 @@ class LineParser:
             if not more:
                 raise ParseError("type #N requires text")
             txt_raw = more[0].strip()
+            opts: dict = {}
             if txt_raw[0] in ('"', "'"):
                 txt, rem = _unquote(txt_raw)
                 if rem:
-                    raise ParseError(f"Unexpected tokens after type text: {rem!r}")
+                    toks, _ = _split_tokens_preserving_quotes(rem)
+                    kept, opts = _extract_opts(toks)
+                    if kept:
+                        raise ParseError(f"Unexpected tokens after type text: {rem!r}")
             else:
                 txt = txt_raw
             if not txt:
                 raise ParseError("type text cannot be empty")
-            return {"action": "type", "eid": eid, "text": txt}
+            return {"action": "type", "eid": eid, "text": txt, **opts}
         if rest[0] in ('"', "'"):
             txt, rem = _unquote(rest)
+            opts = {}
             if rem:
-                raise ParseError(f"Unexpected tokens after type text: {rem!r}")
+                toks, _ = _split_tokens_preserving_quotes(rem)
+                kept, opts = _extract_opts(toks)
+                if kept:
+                    raise ParseError(f"Unexpected tokens after type text: {rem!r}")
             if not txt:
                 raise ParseError("type text cannot be empty")
-            return {"action": "type", "text": txt}
+            return {"action": "type", "text": txt, **opts}
         return {"action": "type", "text": rest}
 
     def _parse_point_target(self, action: str, pos: list[str]) -> dict:
@@ -405,6 +413,12 @@ class LineParser:
         if _EID_RX.match(pos[0]):
             out["eid"] = _parse_eid(pos[0], self.valid_eids)
             idx = 1
+        elif pos[0].startswith("\x00Q:"):
+            target_txt = _unpack_str(pos[0]).strip()
+            if not target_txt:
+                raise ParseError(f"{verb} target text cannot be empty")
+            out["target_text"] = target_txt
+            idx = 1
         elif len(pos) >= 2:
             x = _parse_float(pos[0], allow_negative=self.allow_negative)
             y = _parse_float(pos[1], allow_negative=self.allow_negative)
@@ -413,7 +427,7 @@ class LineParser:
             out["y"] = y
             idx = 2
         else:
-            raise ParseError(f"{verb} requires X Y or #N")
+            raise ParseError(f"{verb} requires X Y, #N, or \"target text\"")
 
         rem = pos[idx:]
         if verb == "click" and rem and not rem[0].startswith("\x00Q:") and rem[0].lower() in ("left", "right", "middle"):
@@ -455,6 +469,29 @@ class LineParser:
         if _EID_RX.match(pos[0]):
             out["eid"] = _parse_eid(pos[0], self.valid_eids)
             idx = 1
+        elif (
+            len(pos) in (3, 4)
+            and pos[0].lower() not in ("up", "down", "left", "right")
+            and pos[2].lower() in ("up", "down", "left", "right")
+        ):
+            x = _parse_float(pos[0], allow_negative=self.allow_negative)
+            y = _parse_float(pos[1], allow_negative=self.allow_negative)
+            _check_bounds(x, y, self.frame_bounds)
+            direction = pos[2].lower()
+            amt = 3.0
+            if len(pos) == 4:
+                if pos[3].startswith("\x00Q:"):
+                    lbl = _unpack_str(pos[3]).strip()
+                    if lbl:
+                        out["label"] = lbl
+                else:
+                    amt = _parse_float(pos[3], allow_negative=False)
+            out["x"] = x
+            out["y"] = y
+            out["direction"] = direction
+            out["amount"] = max(1, min(30, int(round(amt))))
+            out.update(opts)
+            return out
         elif len(pos) == 4 and not pos[0].lower() in ("up", "down", "left", "right"):
             x = _parse_float(pos[0], allow_negative=self.allow_negative)
             y = _parse_float(pos[1], allow_negative=self.allow_negative)

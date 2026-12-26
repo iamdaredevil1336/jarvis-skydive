@@ -57,6 +57,7 @@ def _find_uia_info(element: Any = None, target_text: str = "", app_name: str = "
         return None
     try:
         import ctypes
+        from collections import deque
         from pywinauto.uia_element_info import UIAElementInfo
         from core.platform_support import ensure_dpi_awareness
         from core.screenview import fold, scale_factor
@@ -70,21 +71,68 @@ def _find_uia_info(element: Any = None, target_text: str = "", app_name: str = "
     want_name = fold(target_text or getattr(element, "name", "") or "")
     want_rect = getattr(element, "rect", None)
 
-    roots: list[Any] = []
-    if fg_hwnd:
+    cand_hwnds: list[int] = []
+    if app_name:
         try:
-            roots.append(UIAElementInfo(fg_hwnd))
+            from core import appidentity
+
+            for hw in appidentity._hwnds_for(app_name):
+                if hw and hw not in cand_hwnds:
+                    cand_hwnds.append(int(hw))
         except Exception:
             pass
+    if fg_hwnd and fg_hwnd not in cand_hwnds:
+        cand_hwnds.append(fg_hwnd)
+
+    # Also include popup/dialog top-level HWNDs owned by the target PIDs.
+    try:
+        target_pids: set[int] = set()
+        for hw in cand_hwnds:
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hw, ctypes.byref(pid))
+            if pid.value:
+                target_pids.add(int(pid.value))
+        if target_pids:
+            popup_hwnds: list[int] = []
+            WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+
+            def _enum_cb(hwnd, _lp):
+                try:
+                    if not user32.IsWindowVisible(hwnd):
+                        return True
+                    pid = ctypes.c_ulong(0)
+                    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                    if int(pid.value) in target_pids:
+                        cls = ctypes.create_unicode_buffer(64)
+                        user32.GetClassNameW(hwnd, cls, 64)
+                        if cls.value in ("#32768", "#32770") or int(hwnd) not in cand_hwnds:
+                            popup_hwnds.append(int(hwnd))
+                except Exception:
+                    pass
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_enum_cb), 0)
+            for phw in popup_hwnds:
+                if phw not in cand_hwnds:
+                    cand_hwnds.insert(0, phw) if phw == fg_hwnd else cand_hwnds.append(phw)
+    except Exception:
+        pass
+
+    roots: list[Any] = []
+    for hw in cand_hwnds:
+        try:
+            roots.append(UIAElementInfo(hw))
+        except Exception:
+            continue
     if not roots:
         return None
 
     best_info = None
     best_score = -1.0
-    queue: list[tuple[Any, int]] = [(r, 0) for r in roots]
+    queue: deque[tuple[Any, int]] = deque((r, 0) for r in roots)
     visited = 0
-    while queue and visited < 320:
-        node, depth = queue.pop(0)
+    while queue and visited < 600:
+        node, depth = queue.popleft()
         visited += 1
         try:
             if want_rect is not None:
@@ -105,7 +153,7 @@ def _find_uia_info(element: Any = None, target_text: str = "", app_name: str = "
                 nm = fold(getattr(node, "name", "") or "")
                 if nm and nm == want_name:
                     return node
-            if depth < 8:
+            if depth < 12:
                 for child in (node.children() or []):
                     queue.append((child, depth + 1))
         except Exception:
