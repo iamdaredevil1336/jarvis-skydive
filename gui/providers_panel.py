@@ -90,6 +90,9 @@ class ProvidersOverlay(_HudOverlay):
     # (provider id, [(value, label), ...]) from a worker that went and asked an
     # endpoint what it offers.
     _models_ready = pyqtSignal(str, list)
+    _status_sig = pyqtSignal(str, str, str)
+    _test_done_sig = pyqtSignal(str, bool, str, object)
+    _list_done_sig = pyqtSignal(str, object, str, str)
     _OW = 760                       # the window's own minimum is 820
 
     # Which provider fills each slot, and what the slot is FOR — in the words
@@ -122,6 +125,9 @@ class ProvidersOverlay(_HudOverlay):
         # nothing in this folder may run before somebody opens it.
         self._live_ready.connect(self._on_live_ready)
         self._models_ready.connect(self._on_models_ready)
+        self._status_sig.connect(self._say)
+        self._test_done_sig.connect(self._on_test_done)
+        self._list_done_sig.connect(self._on_list_done)
         self._model_cache: dict[str, list] = {}
         self._fetching: set = set()
         for _kind in ("tts", "stt", "llm"):
@@ -355,7 +361,7 @@ class ProvidersOverlay(_HudOverlay):
         def report(ok, msg):
             colour = C.TEXT_DIM if ok is None else (C.GREEN if ok else C.RED)
             mark = "" if ok is None else ("✓  " if ok else "✕  ")
-            QTimer.singleShot(0, lambda: self._say(pid, mark + msg, colour))
+            self._status_sig.emit(pid, mark + msg, colour)
 
         threading.Thread(target=lambda: fn(values, report), daemon=True).start()
 
@@ -1030,76 +1036,95 @@ class ProvidersOverlay(_HudOverlay):
     def _say(self, pid: str, text: str, colour: str) -> None:
         lb = self._status.get(pid)
         if lb is not None:
-            lb.setText(text)
-            lb.setStyleSheet(f"color: {colour}; background: transparent; border: none;")
+            try:
+                lb.setText(text)
+                lb.setStyleSheet(f"color: {colour}; background: transparent; border: none;")
+            except RuntimeError:
+                pass
 
-    def _test(self, pid: str) -> None:
-        # Read the boxes BEFORE letting Qt run. `processEvents` will happily
-        # deliver a queued rebuild, which deletes the very widgets this is
-        # about to read — and a deleted QWidget raises rather than returning
-        # something wrong, so it takes the click down with it.
-        values = self._values(pid)
-        self._say(pid, "checking…", C.TEXT_DIM)
-        QApplication.processEvents()
-        try:
-            inst = self._registry.build(pid, values)
-            probe = getattr(inst, "probe", None)
-            if probe is None:
-                self._say(pid, "Nothing to check for this one.", C.TEXT_DIM)
-                return
-            ok, msg = probe()
-        except Exception as e:
-            self._say(pid, f"✕  {type(e).__name__}: {str(e)[:150]}", C.RED)
-            return
-        self._say(pid, ("✓  " if ok else "✕  ") + msg, C.GREEN if ok else C.ACC)
-        # TEST is also where "can this model see?" gets answered — by asking the
-        # endpoint, not the user. Write the answer back into the stored settings
-        # so the assistant is told the truth about its own eyes.
-        seen = (getattr(inst, "caps", {}) or {}).get("vision")
+    def _on_test_done(self, pid: str, ok: bool, msg: str, seen) -> None:
+        self._say(pid, ("✓  " if ok else "✕  ") + msg if not msg.startswith("✕") else msg, C.GREEN if ok else C.ACC)
         if ok and seen is not None:
             from memory.config_manager import save_provider_config
             save_provider_config(pid, {"vision": "1" if seen else ""})
             entry = self._edits.get(pid, {}).get("vision")
-            if entry is not None and isinstance(entry[0], QComboBox):
-                entry[0].setCurrentIndex(1 if seen else 0)
+            if entry is not None:
+                try:
+                    if isinstance(entry[0], QComboBox):
+                        entry[0].setCurrentIndex(1 if seen else 0)
+                except RuntimeError:
+                    pass
 
-    def _list(self, pid: str) -> None:
-        values = self._values(pid)          # before processEvents — see _test
-        self._say(pid, "reading…", C.TEXT_DIM)
-        QApplication.processEvents()
-        try:
-            inst = self._registry.build(pid, values)
-            if hasattr(inst, "models"):
-                items, key = [(m, m) for m in inst.models()], "model"
-            elif hasattr(inst, "voices"):
-                items, key = list(inst.voices()), "voice_id"
-            else:
-                self._say(pid, "Nothing to list for this one.", C.TEXT_DIM)
-                return
-        except Exception as e:
-            self._say(pid, f"✕  {type(e).__name__}: {str(e)[:150]}", C.RED)
+    def _test(self, pid: str) -> None:
+        values = self._values(pid)
+        self._say(pid, "checking…", C.TEXT_DIM)
+
+        def work():
+            try:
+                inst = self._registry.build(pid, values)
+                probe = getattr(inst, "probe", None)
+                if probe is None:
+                    self._status_sig.emit(pid, "Nothing to check for this one.", C.TEXT_DIM)
+                    return
+                ok, msg = probe()
+                seen = (getattr(inst, "caps", {}) or {}).get("vision")
+                self._test_done_sig.emit(pid, bool(ok), str(msg or ""), seen)
+            except Exception as e:
+                self._test_done_sig.emit(pid, False, f"✕  {type(e).__name__}: {str(e)[:150]}", None)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_list_done(self, pid: str, items, key: str, err: str) -> None:
+        if err:
+            self._say(pid, err, C.RED)
             return
-
+        if items is None:
+            self._say(pid, "Nothing to list for this one.", C.TEXT_DIM)
+            return
+        items = list(items)
         entry = self._edits.get(pid, {}).get(key)
         if entry is None or not items:
             self._say(pid, f"✓  {len(items)} found." if items else "None found.",
                       C.GREEN if items else C.TEXT_DIM)
             return
         box = entry[0]
-        if isinstance(box, QComboBox):
-            keep = self._combo_value(box)
-            box.clear()
-            for value, label in items:
-                box.addItem(str(label), str(value))
-            j = box.findData(keep)
-            if j < 0 and keep:
-                j = box.findText(keep)
-            box.setCurrentIndex(j if j >= 0 else 0)
-        else:
-            self._say(pid, f"✓  {len(items)} available: "
-                           f"{', '.join(str(v) for v, _ in items[:8])}", C.GREEN)
-            return
-        self._say(pid, f"✓  {len(items)} available — pick one above.", C.GREEN)
+        try:
+            if isinstance(box, QComboBox):
+                keep = self._combo_value(box)
+                box.clear()
+                for value, label in items:
+                    box.addItem(str(label), str(value))
+                j = box.findData(keep)
+                if j < 0 and keep:
+                    j = box.findText(keep)
+                box.setCurrentIndex(j if j >= 0 else 0)
+            else:
+                self._say(pid, f"✓  {len(items)} available: "
+                               f"{', '.join(str(v) for v, _ in items[:8])}", C.GREEN)
+                return
+            self._say(pid, f"✓  {len(items)} available — pick one above.", C.GREEN)
+        except RuntimeError:
+            pass
+
+    def _list(self, pid: str) -> None:
+        values = self._values(pid)
+        self._say(pid, "reading…", C.TEXT_DIM)
+
+        def work():
+            try:
+                inst = self._registry.build(pid, values)
+                if hasattr(inst, "models"):
+                    items, key = [(m, m) for m in inst.models()], "model"
+                elif hasattr(inst, "voices"):
+                    items, key = list(inst.voices()), "voice_id"
+                else:
+                    self._list_done_sig.emit(pid, None, "", "")
+                    return
+                self._list_done_sig.emit(pid, items, key, "")
+            except Exception as e:
+                self._list_done_sig.emit(pid, [], "", f"✕  {type(e).__name__}: {str(e)[:150]}")
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _install(self, pid: str) -> None:
         """Fetch a provider's optional dependency, off the Qt thread — pip takes
@@ -1125,8 +1150,7 @@ class ProvidersOverlay(_HudOverlay):
                        if good else (tail[-1][:150] if tail else "pip failed"))
             except Exception as e:
                 good, msg = False, f"{type(e).__name__}: {str(e)[:120]}"
-            QTimer.singleShot(0, lambda: self._say(pid, msg,
-                                                   C.GREEN if good else C.RED))
+            self._status_sig.emit(pid, msg, C.GREEN if good else C.RED)
 
         threading.Thread(target=work, daemon=True).start()
 

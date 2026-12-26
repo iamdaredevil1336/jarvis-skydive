@@ -120,10 +120,9 @@ class HudCanvas(QWidget):
         # (0.0–1.0), _amp_disp is the smoothed value the paint code reads.
         self._live_amp  = 0.0
         self._amp_disp  = 0.0
-        # (frames, start_time, hop) posted by the playback thread — see
-        # push_visemes(). None means "no schedule; use the plain level".
         self._visemes = None
         self._vis_i = None        # first schedule frame not yet handed to the mouth
+        self._audio_lock = threading.Lock()
         self._base_scale = 1.0    # slow "breathing" target; amp is added per-frame
         self._base_halo  = 55.0
 
@@ -167,28 +166,29 @@ class HudCanvas(QWidget):
             hop = max(1e-3, float(hop))
             at = float(at)
             new = list(frames)
-            cur = self._visemes
-            if cur is not None:
-                old, t0, ohop = cur
-                if abs(ohop - hop) < 1e-6:
-                    # Where in the existing timeline does this batch land?
-                    i = int(round((at - t0) / hop))
-                    if 0 <= i <= len(old) + 1:
-                        # Continues (or slightly overlaps) what is already
-                        # queued: extend rather than restart. Drop whatever has
-                        # already been played so the list cannot grow without
-                        # bound over a long reply.
-                        merged = old[:i] + new
-                        played = int((time.time() - t0) / hop) - 2
-                        if played > 60:
-                            merged = merged[played:]
-                            t0 += played * hop
-                            if self._vis_i is not None:
-                                self._vis_i = max(0, self._vis_i - played)
-                        self._visemes = (merged, t0, hop)
-                        return
-            self._visemes = (new, at, hop)
-            self._vis_i = None
+            with self._audio_lock:
+                cur = self._visemes
+                if cur is not None:
+                    old, t0, ohop = cur
+                    if abs(ohop - hop) < 1e-6:
+                        # Where in the existing timeline does this batch land?
+                        i = int(round((at - t0) / hop))
+                        if 0 <= i <= len(old) + 1:
+                            # Continues (or slightly overlaps) what is already
+                            # queued: extend rather than restart. Drop whatever has
+                            # already been played so the list cannot grow without
+                            # bound over a long reply.
+                            merged = old[:i] + new
+                            played = int((time.time() - t0) / hop) - 2
+                            if played > 60:
+                                merged = merged[played:]
+                                t0 += played * hop
+                                if self._vis_i is not None:
+                                    self._vis_i = max(0, self._vis_i - played)
+                            self._visemes = (merged, t0, hop)
+                            return
+                self._visemes = (new, at, hop)
+                self._vis_i = None
         except Exception:
             pass
 
@@ -204,8 +204,9 @@ class HudCanvas(QWidget):
             lv = 0.0
         elif lv > 1.0:
             lv = 1.0
-        if lv > self._live_amp:
-            self._live_amp = lv
+        with self._audio_lock:
+            if lv > self._live_amp:
+                self._live_amp = lv
 
     def _make_grid(self, W: int, H: int) -> QPixmap:
         """Pre-render the static backdrop — atmosphere, workshop floor, bokeh
@@ -306,33 +307,29 @@ class HudCanvas(QWidget):
         # level the audio threads pushed in.
         v_open = v_wide = v_level = None
         v_seq = None
-        sched = self._visemes
-        if sched is not None:
-            frames, t0, hop = sched
-            i = int((now - t0) / hop)
-            if 0 <= i < len(frames):
-                # Hand over *every* frame since the last tick, not just the one
-                # under the cursor. This timer runs at 60 Hz but the paint is
-                # throttled and the machine may be busy, so a tick can span two
-                # or three 20 ms frames — and a consonant closure is only two
-                # frames long. Sampling one and discarding the rest is how the
-                # closures between words went missing.
-                j = self._vis_i if self._vis_i is not None else i
-                v_seq = frames[max(0, j):i + 1]
-                self._vis_i = max(j, i + 1)
-                v_level, v_open, v_wide = frames[i]
-                if v_seq:
-                    peak = max(f[0] for f in v_seq)
-                    if peak > self._live_amp:
-                        self._live_amp = peak
-            elif i >= len(frames):
-                self._visemes = None        # schedule spent
-                self._vis_i = None
+        with self._audio_lock:
+            sched = self._visemes
+            if sched is not None:
+                frames, t0, hop = sched
+                i = int((now - t0) / hop)
+                if 0 <= i < len(frames):
+                    j = self._vis_i if self._vis_i is not None else i
+                    v_seq = frames[max(0, j):i + 1]
+                    self._vis_i = max(j, i + 1)
+                    v_level, v_open, v_wide = frames[i]
+                    if v_seq:
+                        peak = max(f[0] for f in v_seq)
+                        if peak > self._live_amp:
+                            self._live_amp = peak
+                elif i >= len(frames):
+                    self._visemes = None        # schedule spent
+                    self._vis_i = None
 
-        # Audio threads push peaks into _live_amp; decay it toward silence so
-        # gaps between chunks fade out instead of freezing, then smooth it.
-        self._live_amp *= 0.86
-        self._amp_disp += (self._live_amp - self._amp_disp) * 0.45
+            # Audio threads push peaks into _live_amp; decay it toward silence so
+            # gaps between chunks fade out instead of freezing, then smooth it.
+            self._live_amp *= 0.86
+            live_amp_snap = self._live_amp
+        self._amp_disp += (live_amp_snap - self._amp_disp) * 0.45
         amp = self._amp_disp
 
         # The avatar animates off the very same smoothed level the waveform

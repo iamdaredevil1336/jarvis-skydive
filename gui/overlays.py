@@ -43,7 +43,23 @@ from gui.theme import (
 from gui.style import hud_font
 
 
-class SetupOverlay(QWidget):
+class _HudOverlay(QWidget):
+    """Base for floating HUD overlays so hiding/closing repaints underneath without ghosting."""
+
+    def hideEvent(self, e):
+        p = self.parentWidget()
+        if p is not None:
+            p.update(self.geometry())
+        super().hideEvent(e)
+
+    def closeEvent(self, e):
+        p = self.parentWidget()
+        if p is not None:
+            p.update(self.geometry())
+        super().closeEvent(e)
+
+
+class SetupOverlay(_HudOverlay):
     done = pyqtSignal(str, str)
 
     def __init__(self, parent=None):
@@ -282,7 +298,7 @@ class HueWheel(QWidget):
             self.hue_committed.emit(self.color())
 
 
-class CustomizeOverlay(QWidget):
+class CustomizeOverlay(_HudOverlay):
     """Floating overlay — change assistant name, user name, UI colour, voice, and HUD face."""
 
     saved = pyqtSignal(str, str, str, str)   # assistant_name, user_name, ui_color, voice
@@ -614,7 +630,7 @@ class CustomizeOverlay(QWidget):
         self.hide()
 
 
-class PluginManagerOverlay(QWidget):
+class PluginManagerOverlay(_HudOverlay):
     """Floating overlay — lists discovered plugins with per-plugin ON/OFF toggles."""
 
     _OW = 420
@@ -723,28 +739,6 @@ class PluginManagerOverlay(QWidget):
         new_val = not get_plugin_enabled(name)
         save_plugin_enabled(name, new_val)
         self._style_toggle(btn, new_val)
-
-
-class _HudOverlay(QWidget):
-    """Base for the floating panels placed by hand over the HUD.
-
-    They are children of the central widget but sit in no layout, so Qt never
-    invalidates the region they occupy when they hide or shrink: the HUD keeps
-    painting around them and their last frame stays on screen as a ghost. Any
-    overlay positioned with _centre_overlay needs this."""
-
-    def hideEvent(self, e):
-        p = self.parentWidget()
-        if p is not None:
-            # Repaint exactly what we were covering, before we stop covering it.
-            p.update(self.geometry())
-        super().hideEvent(e)
-
-    def closeEvent(self, e):
-        p = self.parentWidget()
-        if p is not None:
-            p.update(self.geometry())
-        super().closeEvent(e)
 
 
 class ConfirmBanner(_HudOverlay):
@@ -1531,7 +1525,7 @@ class ClipboardPanel(QWidget):
         self._dismiss_timer.start(8000)
 
 
-class PluginSettingsOverlay(QWidget):
+class PluginSettingsOverlay(_HudOverlay):
     """Floating overlay — renders per-plugin settings forms.
 
     Fully generic: it iterates the settings schemas a plugin declared via its
@@ -1787,7 +1781,7 @@ class PluginSettingsOverlay(QWidget):
         lbl.setStyleSheet(f"color: {color}; background: transparent;")
 
 
-class RemoteKeyOverlay(QWidget):
+class RemoteKeyOverlay(_HudOverlay):
     """Floating overlay — QR code for instant phone pairing + manual key fallback."""
 
     closed = pyqtSignal()

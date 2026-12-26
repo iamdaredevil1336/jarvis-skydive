@@ -1,3 +1,4 @@
+import copy
 import functools
 import json
 import os
@@ -117,7 +118,7 @@ def load_api_keys() -> dict:
         fsize = int(st.st_size)
         with _CONFIG_CACHE_LOCK:
             if _CONFIG_CACHE is not None and _CONFIG_CACHE[:3] == (path_key, mtime_ns, fsize):
-                return dict(_CONFIG_CACHE[3])
+                return copy.deepcopy(_CONFIG_CACHE[3])
     except OSError:
         mtime_ns = -1
         fsize = -1
@@ -127,7 +128,7 @@ def load_api_keys() -> dict:
             parsed = data if isinstance(data, dict) else {}
             if mtime_ns >= 0:
                 with _CONFIG_CACHE_LOCK:
-                    _CONFIG_CACHE = (path_key, mtime_ns, fsize, dict(parsed))
+                    _CONFIG_CACHE = (path_key, mtime_ns, fsize, copy.deepcopy(parsed))
             return parsed
         except Exception as e:
             if attempt == 2:
@@ -403,10 +404,10 @@ def get_turn_tuning() -> dict:
 
     return {
         "enabled":    bool(cfg.get("enabled", False)),
-        "silence_ms": _int("silence_ms", 550, 200, 3000),
+        "silence_ms": _int("silence_ms", 1100, 200, 3000),
         "prefix_ms":  _int("prefix_ms", 150, 0, 1000),
-        # "high" = quicker to decide speech has ended.
-        "end_sensitivity":   str(cfg.get("end_sensitivity", "high")).lower(),
+        # "default" avoids cutting the user off mid-sentence.
+        "end_sensitivity":   str(cfg.get("end_sensitivity", "default")).lower(),
         "start_sensitivity": str(cfg.get("start_sensitivity", "default")).lower(),
     }
 
@@ -682,9 +683,14 @@ def get_sidecar_provider() -> str:
     return str(get_providers().get("sidecar", "") or "").strip()
 
 
+def _read_providers_for_write() -> dict:
+    p = _read_for_write().get("providers")
+    return _upgrade_ids(dict(p)) if isinstance(p, dict) else {}
+
+
 @_locked
 def _patch_providers(**fields) -> None:
-    p = get_providers()
+    p = _read_providers_for_write()
     p.update(fields)
     _patch_config(providers=p)
 
@@ -700,10 +706,12 @@ def save_provider_mode(mode: str) -> None:
 def save_provider_config(provider_id: str, values: dict) -> None:
     """Merge settings for one provider. Only the given keys are touched, so the
     panel can save one field without reading and rewriting the rest."""
-    p = get_providers()
+    p = _read_providers_for_write()
     creds = p.get("creds")
     if not isinstance(creds, dict):
         creds = {}
+    else:
+        creds = dict(creds)
     cur = creds.get(provider_id)
     cur = dict(cur) if isinstance(cur, dict) else {}
     cur.update(values or {})
@@ -715,7 +723,7 @@ def save_provider_config(provider_id: str, values: dict) -> None:
 @_locked
 def save_pipeline(stt: str = None, llm: str = None, tts: str = None) -> None:
     """Set one or more pipeline slots. `None` leaves a slot alone; '' clears it."""
-    p = get_providers()
+    p = _read_providers_for_write()
     pipe = p.get("pipeline")
     pipe = dict(pipe) if isinstance(pipe, dict) else {}
     for slot, value in (("stt", stt), ("llm", llm), ("tts", tts)):

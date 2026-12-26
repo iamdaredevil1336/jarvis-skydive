@@ -112,8 +112,7 @@ class JarvisUI:
 
     @muted.setter
     def muted(self, v: bool):
-        if v != self._win._muted:
-            self._win._toggle_mute()
+        self._win._set_muted_sig.emit(bool(v))
 
     @property
     def current_file(self) -> str | None:
@@ -250,7 +249,7 @@ class JarvisUI:
             pass
 
     def notify_phone_connected(self) -> None:
-        self._win.notify_phone_connected()
+        self._win._phone_conn_sig.emit()
 
     def set_state(self, state: str):
         self._win._state_sig.emit(state)

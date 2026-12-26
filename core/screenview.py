@@ -86,6 +86,7 @@ import io
 import json
 import os
 import platform
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -309,21 +310,27 @@ def _looks_like_browser(process_name: str) -> bool:
     return fold(stem) in {fold(name) for name in _BROWSER_EXES}
 
 
-# A window that blew its budget once is not asked again. Re-asking costs the
-# same seconds every step and reaches the same answer, and the caller has
-# already been told to use vision for this surface.
-_slow_windows: set[str] = set()
+# A window that blew its budget once cools down briefly instead of disabling UIA permanently.
+_SLOW_TTL_S = 60.0
+_slow_windows: dict[str, float] = {}
 _slow_lock = threading.Lock()
 
 
 def _is_slow(key: str) -> bool:
+    now = time.monotonic()
     with _slow_lock:
-        return key in _slow_windows
+        until = _slow_windows.get(key)
+        if not until:
+            return False
+        if now < until:
+            return True
+        _slow_windows.pop(key, None)
+        return False
 
 
 def _mark_slow(key: str) -> None:
     with _slow_lock:
-        _slow_windows.add(key)
+        _slow_windows[key] = time.monotonic() + _SLOW_TTL_S
 
 
 def forget_slow_windows() -> None:
@@ -420,6 +427,35 @@ class Element:
         return d
 
 
+_SPOKEN_UI_NOISE = re.compile(r"\s+(?:button|tab|link|field|switch|checkbox|radio|icon|bar|option|menuitem|वाला|वाली)$", re.I)
+_OCR_LEAD_NOISE = re.compile(r"^(?:ii|ll|il|li)\s+", re.I)
+_DEVANAGARI_UI_MAP = {
+    "सर्च": "search",
+    "खोजें": "search",
+    "सेटिंग्स": "settings",
+    "सेटिंग": "settings",
+    "नेक्स्ट": "next",
+    "अगला": "next",
+    "पिछला": "previous",
+    "होम": "home",
+    "बैक": "back",
+    "वापस": "back",
+    "कनेक्ट": "connect",
+    "डिस्कनेक्ट": "disconnect",
+    "हेल्प": "help",
+    "सहायता": "help",
+}
+
+
+def _clean_spoken_ui_target(raw: str) -> str:
+    s = str(raw or "").strip()
+    if s in _DEVANAGARI_UI_MAP:
+        s = _DEVANAGARI_UI_MAP[s]
+    s_low = re.sub(r"^(?:the|my)\s+", "", s, flags=re.I).strip()
+    s_low = _SPOKEN_UI_NOISE.sub("", s_low).strip()
+    return fold(s_low)
+
+
 @dataclass
 class View:
     """One reading of the screen. Immutable in practice: nothing mutates a View
@@ -474,6 +510,7 @@ class View:
         caller asks "what buttons are there".
         """
         want = fold(text)
+        want_clean = _clean_spoken_ui_target(text) if text else ""
         wanted_roles = {r for r in ([role] if role else []) + list(roles) if r}
 
         scored: list[tuple[int, int, Element]] = []
@@ -503,6 +540,10 @@ class View:
                 # The screen truncates: a control named "Docum..." for
                 # "Documents". Weakest rank, but the alternative is missing it.
                 rank = 5
+            elif want_clean:
+                stripped_name = fold(_OCR_LEAD_NOISE.sub("", _SPOKEN_UI_NOISE.sub("", str(el.name or "").strip())))
+                if stripped_name and (stripped_name == want_clean or (len(want_clean) >= 3 and want_clean in stripped_name)):
+                    rank = 10 if stripped_name == want_clean else 11
             if rank is None:
                 continue
             # An interactable element outranks a label with the same text,
@@ -888,7 +929,17 @@ def _foreground_windows() -> tuple[str, str, int, Any]:
     name = ""
     try:
         import psutil
-        name = psutil.Process(int(pid.value)).name()
+        eff_pid = int(pid.value)
+        name = psutil.Process(eff_pid).name()
+        if name.lower() == "applicationframehost.exe":
+            core_hwnd = user32.FindWindowExW(hwnd, None, "Windows.UI.Core.CoreWindow", None)
+            if core_hwnd:
+                cpid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(core_hwnd, ctypes.byref(cpid))
+                if cpid.value and int(cpid.value) != eff_pid:
+                    cname = psutil.Process(int(cpid.value)).name()
+                    if cname:
+                        name = cname
     except Exception:
         pass
     return name, title, int(pid.value), int(hwnd)
@@ -1472,14 +1523,14 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     $p = $line.Trim()
     if (-not $p) { continue }
     if ($p -eq '__EXIT__') { break }
+    $stream = $null
+    $bmp = $null
     try {
         $file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile])
         $stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
         $dec = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])
         $bmp = Await ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
         $res = Await ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult])
-        $bmp.Dispose()
-        $stream.Dispose()
         $items = @()
         foreach ($ln in $res.Lines) {
             $x1 = 999999; $y1 = 999999; $x2 = 0; $y2 = 0
@@ -1499,6 +1550,9 @@ while ($null -ne ($line = [Console]::In.ReadLine())) {
     } catch {
         @{ ok = $false; error = $_.Exception.Message } | ConvertTo-Json -Compress
         [Console]::Out.Flush()
+    } finally {
+        if ($null -ne $bmp) { try { $bmp.Dispose() } catch {} }
+        if ($null -ne $stream) { try { $stream.Dispose() } catch {} }
     }
 }
 """

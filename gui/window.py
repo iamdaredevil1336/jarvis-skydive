@@ -122,6 +122,8 @@ class MainWindow(QMainWindow):
     _skydive_cursor_sig = pyqtSignal(object)  # Separate AI cursor flight target
     _skydive_clear_sig = pyqtSignal()        # clear all Skydive annotations
     _skydive_preview_sig = pyqtSignal(bytes)  # throttled live perception thumbnail
+    _phone_conn_sig   = pyqtSignal()          # thread-safe remote connection banner update
+    _set_muted_sig    = pyqtSignal(bool)      # thread-safe mute state setter
 
     def __init__(self, face_path: str):
         super().__init__()
@@ -436,6 +438,8 @@ class MainWindow(QMainWindow):
         self._skydive_cursor_sig.connect(self._on_skydive_cursor)
         self._skydive_clear_sig.connect(self._on_skydive_clear)
         self._skydive_preview_sig.connect(self._on_skydive_preview)
+        self._phone_conn_sig.connect(self.notify_phone_connected)
+        self._set_muted_sig.connect(self._set_muted)
         self._cam_stop = threading.Event()
 
         # Camera preview overlay (child of central widget, positioned in resizeEvent)
@@ -1179,11 +1183,11 @@ class MainWindow(QMainWindow):
                 ow, oh,
             )
         if self._customize_overlay and self._customize_overlay.isVisible():
-            ow, oh = CustomizeOverlay._OW, CustomizeOverlay._OH
+            ow, oh = CustomizeOverlay._OW, min(CustomizeOverlay._OH, cw.height() - 16)
             self._customize_overlay.setGeometry(
-                (cw.width()  - ow) // 2,
-                (cw.height() - oh) // 2,
-                ow, oh,
+                max(0, (cw.width() - ow) // 2),
+                max(0, (cw.height() - oh) // 2),
+                ow, max(200, oh),
             )
         # Camera preview — bottom-right corner of the center/HUD area
         pw = _CameraPreview._W
@@ -2897,10 +2901,33 @@ class MainWindow(QMainWindow):
         self._brief_btn.setText("☀  MORNING BRIEF: ON" if enabled else "☀  MORNING BRIEF: OFF")
         self._brief_btn.setStyleSheet(btn_css("on" if enabled else "off"))
 
+    def _close_modal_overlays(self, *, keep: str = "") -> None:
+        """Ensure modal overlays never leak or stack blindly on top of each other."""
+        self._close_setup()
+        self._close_controls()
+        for attr in (
+            "_customize_overlay",
+            "_audio_overlay",
+            "_providers_overlay",
+            "_memory_overlay",
+            "_plugin_manager_overlay",
+            "_plugin_settings_overlay",
+            "_remote_overlay",
+        ):
+            if attr == keep:
+                continue
+            ov = getattr(self, attr, None)
+            if ov is not None:
+                try:
+                    ov.hide()
+                    ov.deleteLater()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
+
     def _open_customize(self):
         cfg = _read_full_config()
-        if self._customize_overlay:
-            self._customize_overlay.hide()
+        self._close_modal_overlays()
         cw = self.centralWidget()
         ov = CustomizeOverlay(
             cfg.get("assistant_name", "JARVIS") or "JARVIS",
@@ -3037,6 +3064,7 @@ class MainWindow(QMainWindow):
     # ── Audio devices ────────────────────────────────────────────────────────
 
     def _open_audio_devices(self):
+        self._close_modal_overlays()
         ov = AudioDeviceOverlay(parent=self.centralWidget())
         ov.picked.connect(self._on_audio_devices_applied)
         self._centre_overlay(ov)
@@ -3056,6 +3084,7 @@ class MainWindow(QMainWindow):
         deleted, which is the point of it being a folder, and the honest answer
         to that is a line in the log rather than a traceback.
         """
+        self._close_modal_overlays()
         try:
             ov = ProvidersOverlay(parent=self.centralWidget())
         except ImportError:
@@ -3085,6 +3114,7 @@ class MainWindow(QMainWindow):
     # ── Memory panel ─────────────────────────────────────────────────────────
 
     def _open_memory_panel(self):
+        self._close_modal_overlays()
         ov = MemoryOverlay(parent=self.centralWidget())
         self._centre_overlay(ov)
         self._memory_overlay = ov
@@ -3117,6 +3147,7 @@ class MainWindow(QMainWindow):
             self._log.append_log(f"ERR: Confirmation failed — {e}")
 
     def _open_plugin_manager(self):
+        self._close_modal_overlays()
         plugins = self.get_plugins() if self.get_plugins else []
         cw = self.centralWidget()
         ov = PluginManagerOverlay(plugins, parent=cw)
@@ -3131,6 +3162,7 @@ class MainWindow(QMainWindow):
         self._plugin_manager_overlay = ov   # keep a reference so it isn't GC'd
 
     def _open_plugin_settings(self):
+        self._close_modal_overlays()
         sections = self.get_plugin_settings() if self.get_plugin_settings else []
         cw = self.centralWidget()
         ov = PluginSettingsOverlay(sections, parent=cw)
@@ -3175,6 +3207,16 @@ class MainWindow(QMainWindow):
     # ────────────────────────────────────────────────────────────────────────────
 
     def _do_interrupt(self):
+        # Dismiss open HUD overlays first if any are visible before interrupting live audio.
+        for attr in (
+            "_customize_overlay", "_audio_overlay", "_providers_overlay",
+            "_memory_overlay", "_plugin_manager_overlay", "_plugin_settings_overlay",
+            "_remote_overlay",
+        ):
+            ov = getattr(self, attr, None)
+            if ov is not None and ov.isVisible():
+                self._close_modal_overlays()
+                return
         if self.on_interrupt:
             self.on_interrupt()
 

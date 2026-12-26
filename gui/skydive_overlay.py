@@ -52,6 +52,30 @@ def apply_exclude_from_capture(widget: QWidget) -> bool:
     return False
 
 
+_GWL_EXSTYLE = -20
+_WS_EX_NOACTIVATE = 0x08000000
+
+
+def apply_no_activate(widget: QWidget, enable: bool = True) -> bool:
+    """Enforce or clear Win32 WS_EX_NOACTIVATE so clicks/shows never steal focus from apps."""
+    if sys.platform != "win32":
+        return False
+    try:
+        hwnd = int(widget.winId())
+        if not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
+        set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
+        style = int(get_long(hwnd, _GWL_EXSTYLE))
+        new_style = (style | _WS_EX_NOACTIVATE) if enable else (style & ~_WS_EX_NOACTIVATE)
+        if new_style != style:
+            set_long(hwnd, _GWL_EXSTYLE, new_style)
+        return True
+    except Exception:
+        return False
+
+
 def _palette_for_color(name: str) -> QColor:
     key = str(name or "cyan").strip().lower()
     if key.startswith("#"):
@@ -102,6 +126,7 @@ class _AnnotationCloseBtn(QPushButton):
     def showEvent(self, event):
         super().showEvent(event)
         apply_exclude_from_capture(self)
+        apply_no_activate(self, True)
 
 
 class SkydiveAnnotationOverlay(QWidget):
@@ -125,6 +150,7 @@ class SkydiveAnnotationOverlay(QWidget):
         self._close_btns: dict[str, _AnnotationCloseBtn] = {}
         self._ai_cursor: dict | None = None
         self._desktop_rect: tuple[int, int, int, int] = virtual_logical_rect()
+        self._screen_map_cache: list[tuple[tuple[int, int, int, int], QRect]] = []
         self._prev_dirty: QRect = QRect()
         self._tick = QTimer(self)
         self._tick.setInterval(200)
@@ -133,6 +159,7 @@ class SkydiveAnnotationOverlay(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         apply_exclude_from_capture(self)
+        apply_no_activate(self, True)
 
     def add_annotation(self, payload: dict) -> None:
         """Add or replace a screen-space annotation and show the overlay."""
@@ -182,7 +209,14 @@ class SkydiveAnnotationOverlay(QWidget):
         origin_x, origin_y = int(self.x()), int(self.y())
         btn_x = origin_x + int(round(fx + fw + 4)) if fw > 0 else origin_x + int(round(fx + 28))
         btn_y = origin_y + int(round(fy - 22))
-        btn_y = max(4, btn_y)
+        app = QApplication.instance()
+        scr = app.screenAt(QPoint(origin_x + int(round(fx)), origin_y + int(round(fy)))) if app is not None else None
+        avail = scr.availableGeometry() if scr is not None else (app.primaryScreen().availableGeometry() if (app is not None and app.primaryScreen() is not None) else None)
+        if avail is not None and avail.isValid():
+            btn_x = max(avail.x() + 4, min(avail.right() - 22, btn_x))
+            btn_y = max(avail.y() + 4, min(avail.bottom() - 22, btn_y))
+        else:
+            btn_y = max(4, btn_y)
         btn.move(btn_x, btn_y)
         if not btn.isVisible():
             btn.show()
@@ -259,7 +293,7 @@ class SkydiveAnnotationOverlay(QWidget):
             "persistent": persistent,
             "label": lbl,
             "color": str(payload.get("color") or "green"),
-            "pulse_until": (now + dur_s + 0.04) if lbl.upper() not in ("", "DRIVE", "ACT", "AUTO", "BACKGROUND") else 0.0,
+            "pulse_until": (now + dur_s + min(0.22, max(0.05, dur_s * 0.8))) if lbl.upper() not in ("", "DRIVE", "ACT", "AUTO", "BACKGROUND") else 0.0,
         }
         self._sync_geometry()
         if not self.isVisible():
@@ -284,26 +318,17 @@ class SkydiveAnnotationOverlay(QWidget):
         return cx, cy
 
     def _to_widget_rect(self, x: float, y: float, w: float, h: float) -> tuple[float, float, float, float]:
-        """Map desktop logical coords (including negative multi-monitor origins) into widget Qt DIP space."""
-        app = QApplication.instance()
-        if app is not None and sys.platform == "win32":
-            try:
-                from core.skydive import monitors_logical
-                screens = app.screens()
-                mons = monitors_logical()
-                if len(screens) > 1 and len(screens) == len(mons):
-                    cx = float(x) + float(w) * 0.5
-                    cy = float(y) + float(h) * 0.5
-                    for scr, (ml, mt, mw, mh) in zip(screens, mons):
-                        if mw > 0 and mh > 0 and ml <= cx < ml + mw and mt <= cy < mt + mh:
-                            sg = scr.geometry()
-                            sx_m = float(max(1, sg.width())) / float(mw)
-                            sy_m = float(max(1, sg.height())) / float(mh)
-                            wx = (sg.x() - self.x()) + (float(x) - ml) * sx_m
-                            wy = (sg.y() - self.y()) + (float(y) - mt) * sy_m
-                            return wx, wy, float(w) * sx_m, float(h) * sy_m
-            except Exception:
-                pass
+        """Map desktop logical coords (including negative multi-monitor origins) into cached Qt DIP space."""
+        if len(self._screen_map_cache) > 1:
+            cx = float(x) + float(w) * 0.5
+            cy = float(y) + float(h) * 0.5
+            for (ml, mt, mw, mh), sg in self._screen_map_cache:
+                if mw > 0 and mh > 0 and ml <= cx < ml + mw and mt <= cy < mt + mh:
+                    sx_m = float(max(1, sg.width())) / float(mw)
+                    sy_m = float(max(1, sg.height())) / float(mh)
+                    wx = (sg.x() - self.x()) + (float(x) - ml) * sx_m
+                    wy = (sg.y() - self.y()) + (float(y) - mt) * sy_m
+                    return wx, wy, float(w) * sx_m, float(h) * sy_m
         dl, dt, dw, dh = self._desktop_rect
         dw = max(1, int(dw))
         dh = max(1, int(dh))
@@ -351,6 +376,33 @@ class SkydiveAnnotationOverlay(QWidget):
     def _sync_geometry(self) -> None:
         self._desktop_rect = virtual_logical_rect()
         app = QApplication.instance()
+        self._screen_map_cache = []
+        if app is not None and sys.platform == "win32":
+            try:
+                from core.skydive import monitors_logical
+                screens = list(app.screens())
+                mons = list(monitors_logical())
+                if len(screens) > 1 and mons:
+                    used = set()
+                    for scr in screens:
+                        sg = scr.geometry()
+                        dpr = float(scr.devicePixelRatio() or 1.0)
+                        s_phys_cx = sg.x() + (sg.width() * dpr) * 0.5
+                        s_phys_cy = sg.y() + (sg.height() * dpr) * 0.5
+                        best_idx = -1
+                        best_dist = float("inf")
+                        for idx, (ml, mt, mw, mh) in enumerate(mons):
+                            if idx in used or mw <= 0 or mh <= 0:
+                                continue
+                            dist = abs((ml + mw * 0.5) - s_phys_cx) + abs((mt + mh * 0.5) - s_phys_cy)
+                            if dist < best_dist:
+                                best_dist = dist
+                                best_idx = idx
+                        if best_idx >= 0:
+                            used.add(best_idx)
+                            self._screen_map_cache.append((mons[best_idx], sg))
+            except Exception:
+                self._screen_map_cache = []
         if app is None:
             return
         scr = app.primaryScreen()
@@ -365,18 +417,22 @@ class SkydiveAnnotationOverlay(QWidget):
     def _on_tick(self) -> None:
         now = time.monotonic()
         kept: list[dict] = []
+        had_expired = False
         for it in self._items:
             if it["expires"] > now:
                 kept.append(it)
             else:
+                had_expired = True
                 btn = self._close_btns.pop(it["aid"], None)
                 if btn is not None:
                     btn.close()
         self._items = kept
         cursor_flying = False
+        cursor_expired = False
         if self._ai_cursor is not None:
             if not self._ai_cursor.get("persistent", False) and self._ai_cursor["expires"] <= now:
                 self._ai_cursor = None
+                cursor_expired = True
             else:
                 pulse_end = float(self._ai_cursor.get("pulse_until") or 0.0)
                 cursor_flying = now < max(self._ai_cursor["start"] + self._ai_cursor["dur_s"] + 0.05, pulse_end)
@@ -388,7 +444,11 @@ class SkydiveAnnotationOverlay(QWidget):
             self._tick.stop()
             self.hide()
             return
-        self._update_dirty()
+        if self._items or cursor_flying or cursor_expired or had_expired:
+            self._update_dirty()
+        else:
+            # Stationary persistent cursor needs no 5 Hz background repaints once settled
+            self._tick.stop()
 
     def closeEvent(self, event):
         for btn in list(self._close_btns.values()):
@@ -736,7 +796,23 @@ class SkydiveFloatingBar(QWidget):
     def showEvent(self, event):
         super().showEvent(event)
         apply_exclude_from_capture(self)
+        apply_no_activate(self, self._input_channel != "text")
         self._position_top_center()
+
+    def _set_text_focusable(self, can_focus: bool) -> None:
+        apply_no_activate(self, not can_focus)
+        want_no_focus = not can_focus
+        cur_has_no_focus = bool(self.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus)
+        if cur_has_no_focus != want_no_focus:
+            was_vis = self.isVisible()
+            self.setWindowFlag(Qt.WindowType.WindowDoesNotAcceptFocus, want_no_focus)
+            if was_vis:
+                self.show()
+                apply_exclude_from_capture(self)
+                apply_no_activate(self, want_no_focus)
+        if can_focus and self._quick_input.isVisible():
+            self.activateWindow()
+            self._quick_input.setFocus(Qt.FocusReason.ShortcutFocusReason)
 
     def _position_top_center(self) -> None:
         app = QApplication.instance()
@@ -910,7 +986,13 @@ class SkydiveFloatingBar(QWidget):
             f"border: 1px solid {ch_col}; padding: 0 8px; }}"
             f"QPushButton:hover {{ color: {C.WHITE}; }}"
         )
+        was_text = bool(not (self.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus))
         self._quick_input.setVisible(is_text and self._mode != "off")
+        if is_text and self._mode != "off":
+            if not was_text:
+                self._set_text_focusable(True)
+        elif was_text:
+            self._set_text_focusable(False)
         is_dict = self._voice_mode == "dictation"
         self._btn_vmode.setText("DICT" if is_dict else "CMD")
         vm_col = C.GREEN if is_dict else C.PRI

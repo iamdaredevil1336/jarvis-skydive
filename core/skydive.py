@@ -231,12 +231,23 @@ def normalized_to_logical(
     h: float = 0.0,
     *,
     rect: tuple[int, int, int, int] | None = None,
+    monitor: tuple[int, int, int, int] | dict[str, int] | None = None,
     coord_space: str = "normalized",
     monitor_index: int | None = None,
     frame_size: tuple[int, int] | None = None,
 ) -> tuple[int, int, int, int]:
     """Convert `[0..1000]` normalized, resized-screenshot `image`, or `logical` coords to desktop logical px."""
     target_rect = rect
+    if target_rect is None and monitor is not None:
+        if isinstance(monitor, dict) and monitor.get("width") and monitor.get("height"):
+            target_rect = (
+                int(monitor.get("left", 0) or 0),
+                int(monitor.get("top", 0) or 0),
+                int(monitor["width"]),
+                int(monitor["height"]),
+            )
+        elif isinstance(monitor, (tuple, list)) and len(monitor) == 4 and monitor[2] and monitor[3]:
+            target_rect = (int(monitor[0]), int(monitor[1]), int(monitor[2]), int(monitor[3]))
     if target_rect is None:
         if monitor_index == 0:
             target_rect = virtual_logical_rect()
@@ -332,6 +343,11 @@ _GUIDE_QUESTION_RE = re.compile(
     r"which\s+(?:button|menu|tab|option)\b|what\s+(?:does|is)\b|explain\b)",
     re.I,
 )
+_POLITE_ACTION_Q_RE = re.compile(
+    r"^\s*(?:jarvis,?\s+)?(?:can|could|would|will|please)\s+you\s+"
+    r"(?!tell\b|explain\b|show\b|teach\b|describe\b)",
+    re.I,
+)
 _PREVIEW_RE = re.compile(r"\b(?:dry[\s-]*run|preview|simulate|what\s+would\s+you\s+do)\b", re.I)
 
 
@@ -346,10 +362,11 @@ def classify_auto_route(
 
     - Explanatory / ``how do I`` questions -> ``guide`` (marks & notes only).
     - Simulation / preview requests or unconfirmed destructive risk -> ``dry_run``.
-    - Action requests -> ``background`` when Windows UIA is available, else ``act`` (Drive).
+    - Action requests (including polite "Can you open X?") -> ``background`` when Windows UIA is available, else ``act`` (Drive).
     """
     clean = " ".join(str(utterance or "").split()).strip()
-    if not clean or clean.endswith("?") or _GUIDE_QUESTION_RE.search(clean):
+    is_polite_action = bool(_POLITE_ACTION_Q_RE.search(clean))
+    if not clean or _GUIDE_QUESTION_RE.search(clean) or (clean.endswith("?") and not is_polite_action):
         return "guide", "Auto → Guide (explanatory question)"
     if _PREVIEW_RE.search(clean):
         return "dry_run", "Auto → Dry-run (preview requested)"
@@ -402,7 +419,7 @@ class SkydiveController:
                 saved_m = normalize_skydive_mode(get_skydive_mode()) if persist_fn is not None else "act"
             except Exception:
                 saved_m = "act"
-            mode = saved_m if saved_m in SKYDIVE_MODES and saved_m != "off" else "act"
+            mode = saved_m if saved_m in SKYDIVE_MODES else "act"
         else:
             mode = str(initial_mode).strip().lower()
             if mode not in SKYDIVE_MODES:
@@ -420,6 +437,7 @@ class SkydiveController:
         self._task_active: bool = False
         self._ai_guard_until: float = 0.0
         self._human_watch_until: float = 0.0
+        self._active_monitor_rect: tuple[int, int, int, int] | None = None
 
         # UI / session callbacks (set by JarvisLive).
         self.on_state_change: Callable[[dict], None] | None = None
@@ -606,9 +624,17 @@ class SkydiveController:
             target = (
                 "off"
                 if current != "off"
-                else (preferred_mode if preferred_mode in ("auto", "guide", "act", "dry_run") else self._last_nonzero_mode)
+                else (preferred_mode if preferred_mode in ("auto", "guide", "background", "act", "dry_run") else self._last_nonzero_mode)
             )
         return self.set_mode(target, by_user=by_user)
+
+    def set_active_monitor_rect(self, rect: tuple[int, int, int, int] | None) -> None:
+        with self._lock:
+            self._active_monitor_rect = tuple(int(v) for v in rect) if (rect and len(rect) == 4) else None
+
+    def get_active_monitor_rect(self) -> tuple[int, int, int, int] | None:
+        with self._lock:
+            return self._active_monitor_rect
 
     def set_stream_status(self, sharing: bool, target: str = "") -> None:
         clean_target = str(target or "").strip()[:48] if sharing else ""

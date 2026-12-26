@@ -107,12 +107,14 @@ class PipelineEngine:
     """STT -> LLM -> TTS, wearing the Live session's interface."""
 
     def __init__(self, llm, stt=None, tts=None, *, config=None,
+                 declarations=None,
                  log=None, history_chars: int = _DEFAULT_HISTORY_CHARS):
         self._llm = llm
         self._stt = stt
         self._tts = tts
         self._log = log or (lambda m: None)
         self._history_chars = history_chars
+        self._deferred_contents: list[dict] = []
 
         self.caps = dict(DEFAULT_CAPS)
         llm_caps = getattr(llm, "caps", {}) or {}
@@ -137,8 +139,8 @@ class PipelineEngine:
         self._system = ""
         self._tools: Optional[list] = None
         self._declarations: list = []
-        if config is not None:
-            self._read_config(config)
+        if config is not None or declarations is not None:
+            self._read_config(config, declarations=declarations)
 
         self._history: list[dict] = []
         self._queue: asyncio.Queue = asyncio.Queue()
@@ -173,17 +175,18 @@ class PipelineEngine:
         self._timing: dict = {}
 
     # ── configuration ────────────────────────────────────────────────────────
-    def _read_config(self, config) -> None:
-        si = getattr(config, "system_instruction", None)
+    def _read_config(self, config, *, declarations=None) -> None:
+        si = getattr(config, "system_instruction", None) if config is not None else None
         if si:
             self._system = si if isinstance(si, str) else str(si)
 
-        decls: list = []
-        for group in (getattr(config, "tools", None) or []):
-            fd = (group.get("function_declarations") if isinstance(group, dict)
-                  else getattr(group, "function_declarations", None))
-            if fd:
-                decls.extend(fd)
+        decls: list = list(declarations) if declarations is not None else []
+        if not decls and config is not None:
+            for group in (getattr(config, "tools", None) or []):
+                fd = (group.get("function_declarations") if isinstance(group, dict)
+                      else getattr(group, "function_declarations", None))
+                if fd:
+                    decls.extend(fd)
 
         self._declarations = schema.budget(
             decls,
@@ -304,7 +307,11 @@ class PipelineEngine:
         max_bytes = int(_a.MIC_RATE * _VAD_MAX_TURN_S) * _a.SAMPLE_WIDTH
         if self._vad_quiet_ms >= self._vad_silence_ms or self._mic_bytes >= max_bytes:
             self._reset_vad()
-            await self.flush_microphone()
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self.flush_microphone())
+            except RuntimeError:
+                await self.flush_microphone()
 
     def set_vad_silence_ms(self, silence_ms: int) -> None:
         self._vad_silence_ms = max(450, min(5000, int(silence_ms)))
@@ -339,6 +346,9 @@ class PipelineEngine:
         # the MICROPHONE heard and nothing else, so injected text never appears
         # there. The engine matches it — the transcript is emitted where speech
         # is actually recognised, in `flush_microphone`.
+        if self._awaiting:
+            self._deferred_contents.append({"role": "user", "content": content})
+            return
         self._history.append({"role": "user", "content": content})
         self._done_calls.clear()
         self._rounds = 0
@@ -372,6 +382,12 @@ class PipelineEngine:
 
         # Only ask the model again once every call it made has an answer.
         if not self._awaiting:
+            if self._deferred_contents:
+                queued = list(self._deferred_contents)
+                self._deferred_contents.clear()
+                self._history.extend(queued)
+                self._done_calls.clear()
+                self._rounds = 0
             self._start_generation()
 
     async def receive(self) -> AsyncIterator[Msg]:
@@ -786,17 +802,13 @@ class PipelineEngine:
             return ""
         self._timing["stt"] = time.monotonic() - t0
         if text:
-            # THIS is what the user said, and the only thing that should reach
-            # the activity log as "You:". Emitted here rather than in
-            # `send_client_content`, which is also how the app injects system
-            # alerts and screenshots — see the comment there.
-            await self._emit(Msg.heard(text))
             consumed = False
             if self.on_speech_text is not None:
                 try:
                     consumed = bool(self.on_speech_text(text))
                 except Exception:
                     consumed = False
+            await self._emit(Msg.heard(text))
             if not consumed:
                 await self.send_client_content(
                     turns={"role": "user", "parts": [{"text": text}]})

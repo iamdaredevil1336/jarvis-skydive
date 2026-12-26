@@ -167,42 +167,27 @@ PROVIDER_PREFIX = "prov:"
 # created before their retirement can still use them.
 _LADDERS = {
     FAST: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", LIVE,
-           "gemini-3.1-flash-lite", "gemini-3.5-flash",
            "gemini-3.6-flash", "gemini-3.8-flash", "gemini-flash-latest",
-           "gemini-3-flash-preview", "gemini-2.5-flash-lite", "gemini-2.5-flash"),
-    SMART: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", LIVE,
-            "gemini-3.5-flash", "gemini-3.8-flash", "gemini-3.6-flash",
-            "gemini-flash-latest", "gemini-3.7-flash", "gemini-3.1-flash-lite",
-            "gemini-3-flash-preview", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+           "gemini-3.1-flash-lite", "gemini-3-flash-preview"),
+    SMART: ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash",
+            "gemini-flash-lite-latest", LIVE, "gemini-flash-latest",
+            "gemini-3.7-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview"),
     # Grounded search needs response.candidates[...].grounding_metadata, which a
     # Live turn does not produce. REST only, and it says so rather than silently
     # returning an answer with no sources behind it.
-    SEARCH: ("gemini-3.5-flash", "gemini-flash-latest", "gemini-3.8-flash",
-             "gemini-3.6-flash", "gemini-2.5-flash", "gemini-2.5-flash-lite"),
+    SEARCH: ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite",
+             "gemini-flash-latest"),
 }
 
-# The conversation's own model, and ONE careful fallback behind it.
-#
-# Deliberately not a long ladder. The Live quota is not the one that runs out —
-# the text models are — and Live models are not interchangeable the way text
-# models are: they differ in which config fields they accept and in what they
-# can do, so falling through a list of them risks connecting to something that
-# behaves like a different assistant. The key also offers transcribe-live,
-# live-translate and a robotics streaming model, none of which are assistants
-# at all.
-#
-# So there are two: the current one, and the native-audio model this assistant
-# used before it, which is known to work here. A mismatch in config is already
-# survivable — the connect loop drops the tuning and proactive-audio fields and
-# reconnects when the server rejects them.
 LIVE_MODELS = (
+    "models/gemini-3.8-live",
     "models/gemini-3.1-flash-live-preview",
     "models/gemini-2.5-flash-native-audio-preview-12-2025",
 )
 
 # The Live model to use for one-shot calls. main.py owns the real one; this is
 # only the fallback for when this module is imported without it (tests).
-_LIVE_FALLBACK = "models/gemini-3.1-flash-live-preview"
+_LIVE_FALLBACK = "models/gemini-3.8-live"
 
 # How many one-shot Live sessions may exist at once.
 #
@@ -259,10 +244,46 @@ _GONE_SECONDS = 6 * 60 * 60
 # Overloaded or timing out. Usually passes, so a shorter rest than "gone" —
 # but long enough that the fourteen-second wait is paid once, not repeatedly.
 _UNAVAILABLE_SECONDS = 30 * 60
-_cooldown: dict[str, float] = {}
+_thread_last_err = threading.local()
+
+
+def last_error() -> str:
+    """Most recent failure message from `call()` on the current thread."""
+    return str(getattr(_thread_last_err, "msg", "") or "")
+
+
+def sanitize_rest_config(config, model: str):
+    """Strip deprecated sampling params on Gemini 3.5+/3.6+/3.8+/4 models and disable AFC."""
+    if config is None:
+        return None
+    low_m = str(model or "").lower()
+    modern_3x = any(tok in low_m for tok in ("3.5-flash-lite", "3.6", "3.7", "3.8", "gemini-4"))
+    try:
+        from google.genai import types as gtypes
+        if isinstance(config, dict):
+            out = dict(config)
+            if modern_3x:
+                for k in ("temperature", "top_p", "top_k", "candidate_count"):
+                    out.pop(k, None)
+            if "automatic_function_calling" not in out:
+                out["automatic_function_calling"] = gtypes.AutomaticFunctionCallingConfig(disable=True)
+            return out
+        if hasattr(config, "model_copy"):
+            upd: dict = {}
+            if modern_3x:
+                for k in ("temperature", "top_p", "top_k", "candidate_count"):
+                    if getattr(config, k, None) is not None:
+                        upd[k] = None
+            if getattr(config, "automatic_function_calling", None) is None:
+                upd["automatic_function_calling"] = gtypes.AutomaticFunctionCallingConfig(disable=True)
+            return config.model_copy(update=upd) if upd else config
+    except Exception:
+        pass
+    return config
 # The rungs resting because they are not there for this key at all (404, 403) —
 # as opposed to busy. Kept apart so that "every rung is resting" does not put a
 # retired model back in front of a call.
+_cooldown: dict[str, float] = {}
 _gone: set[str] = set()
 _cool_lock = threading.Lock()
 
@@ -552,20 +573,23 @@ async def _live_turn(parts: list, system: str, key: str, timeout_s: float) -> st
             turns={"role": "user", "parts": parts}, turn_complete=True)
         chunks: list[str] = []
 
+        saw_turn_complete = False
+
         async def drain():
+            nonlocal saw_turn_complete
             async for resp in session.receive():
                 sc = getattr(resp, "server_content", None)
                 if sc and sc.output_transcription and sc.output_transcription.text:
                     chunks.append(sc.output_transcription.text)
+                if sc and getattr(sc, "turn_complete", False):
+                    saw_turn_complete = True
 
         await asyncio.wait_for(drain(), timeout=timeout_s)
-        # The transcription can trail the audio turn by a beat; a short second
-        # drain stops a reply being cut mid-token. chat_takeover learned this
-        # the same way and for the same reason.
-        try:
-            await asyncio.wait_for(drain(), timeout=1.5)
-        except asyncio.TimeoutError:
-            pass
+        if not saw_turn_complete:
+            try:
+                await asyncio.wait_for(drain(), timeout=0.2)
+            except asyncio.TimeoutError:
+                pass
         return "".join(chunks).strip()
     finally:
         try:
@@ -794,6 +818,7 @@ def call(contents, tier: str = FAST, config=None,
             print("[Gemini] nothing on this ladder can read a recording")
             return None
 
+    _thread_last_err.msg = ""
     keys_to_try = [resolved_key] if key else ([resolved_key] + fallback_keys() if resolved_key else [])
     for idx_k, active_key in enumerate(keys_to_try or [""]):
         cl = None
@@ -814,11 +839,13 @@ def call(contents, tier: str = FAST, config=None,
                 if cl is None:
                     cl = client(timeout_ms=timeout_ms, key=active_key)
                 kwargs = {"model": model, "contents": contents}
-                if config is not None:
-                    kwargs["config"] = config
+                clean_cfg = sanitize_rest_config(config, model)
+                if clean_cfg is not None:
+                    kwargs["config"] = clean_cfg
                 return cl.models.generate_content(**kwargs)
             except Exception as e:
                 msg = str(e)
+                _thread_last_err.msg = msg
                 if is_key_error(msg) and not model.startswith(PROVIDER_PREFIX):
                     key_refused = True
                     print(f"[Gemini] the API key was refused — {msg[:120]}")
