@@ -181,6 +181,23 @@ ALIASES: dict[str, dict[str, str]] = {
     "steam":              {"Windows": "steam",             "Darwin": "Steam",                "Linux": "steam"},
     "epic":               {"Windows": "EpicGamesLauncher", "Darwin": "Epic Games Launcher",  "Linux": "legendary"},
     "epic games":         {"Windows": "EpicGamesLauncher", "Darwin": "Epic Games Launcher",  "Linux": "legendary"},
+    "krom":               {"Windows": "chrome",            "Darwin": "Google Chrome",        "Linux": "google-chrome"},
+    "क्रोम":              {"Windows": "chrome",            "Darwin": "Google Chrome",        "Linux": "google-chrome"},
+    "नोटपैड":            {"Windows": "notepad.exe",       "Darwin": "TextEdit",             "Linux": "gedit"},
+    "कैलकुलेटर":         {"Windows": "calc.exe",          "Darwin": "Calculator",           "Linux": "gnome-calculator"},
+    "सेटिंग्स":          {"Windows": "ms-settings:",      "Darwin": "System Preferences",   "Linux": "gnome-control-center"},
+    "टर्मिनल":            {"Windows": "wt",                "Darwin": "Terminal",             "Linux": "x-terminal-emulator"},
+    "फाइल एक्सप्लोरर":   {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
+    "फ़ाइल एक्सप्लोरर":   {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
+    "ms paint":           {"Windows": "mspaint.exe",       "Darwin": "Preview",              "Linux": "gimp"},
+    "mspaint":            {"Windows": "mspaint.exe",       "Darwin": "Preview",              "Linux": "gimp"},
+    "v s code":           {"Windows": "code",              "Darwin": "Visual Studio Code",   "Linux": "code"},
+    "वीएस कोड":           {"Windows": "code",              "Darwin": "Visual Studio Code",   "Linux": "code"},
+    "ક્રોમ":              {"Windows": "chrome",            "Darwin": "Google Chrome",        "Linux": "google-chrome"},
+    "નોટપેડ":            {"Windows": "notepad.exe",       "Darwin": "TextEdit",             "Linux": "gedit"},
+    "કેલ્ક્યુલેટર":        {"Windows": "calc.exe",          "Darwin": "Calculator",           "Linux": "gnome-calculator"},
+    "સેટિંગ્સ":           {"Windows": "ms-settings:",      "Darwin": "System Preferences",   "Linux": "gnome-control-center"},
+    "ફાઈલ એક્સપ્લોરર":   {"Windows": "explorer.exe",      "Darwin": "Finder",               "Linux": "nautilus"},
 }
 
 
@@ -775,7 +792,12 @@ def wait_for_launch(spoken: str, before: set[int],
 # ─────────────────────────────────────────────────────────────────────────────
 #  Closing
 # ─────────────────────────────────────────────────────────────────────────────
-def _post_close_windows(pid: int, *, title_queries: list[str] | None = None) -> int:
+def _post_close_windows(
+    pid: int,
+    *,
+    title_queries: list[str] | None = None,
+    explorer_only: bool = False,
+) -> int:
     """Ask each matching visible window of `pid` to close via WM_CLOSE."""
     if _OS != "Windows":
         return 0
@@ -787,6 +809,8 @@ def _post_close_windows(pid: int, *, title_queries: list[str] | None = None) -> 
         WM_CLOSE = 0x0010
         asked = 0
         q_folded = [fold(q) for q in (title_queries or []) if fold(q)]
+        shell_classes = {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "notifyiconoverflowwindow"}
+        explorer_folder_classes = {"cabinetwclass", "explorewclass"}
 
         WNDENUMPROC = ctypes.WINFUNCTYPE(
             wintypes.BOOL, wintypes.HWND, wintypes.LPARAM
@@ -799,6 +823,13 @@ def _post_close_windows(pid: int, *, title_queries: list[str] | None = None) -> 
             owner = wintypes.DWORD()
             user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
             if int(owner.value) == pid:
+                cb = ctypes.create_unicode_buffer(128)
+                user32.GetClassNameW(hwnd, cb, 128)
+                cls_low = (cb.value or "").strip().lower()
+                if cls_low in shell_classes:
+                    return True
+                if explorer_only and cls_low not in explorer_folder_classes:
+                    return True
                 if q_folded:
                     ln = user32.GetWindowTextLengthW(hwnd)
                     if ln <= 0:
@@ -808,8 +839,8 @@ def _post_close_windows(pid: int, *, title_queries: list[str] | None = None) -> 
                     title_f = fold(buf.value)
                     if not any((q in title_f or title_f in q) for q in q_folded):
                         return True
-                user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
-                asked += 1
+                if user32.PostMessageW(hwnd, WM_CLOSE, 0, 0):
+                    asked += 1
             return True
 
         user32.EnumWindows(WNDENUMPROC(_maybe_close), 0)
@@ -889,8 +920,23 @@ def request_close(match: Match, timeout: float = 6.0, spoken: str = "") -> tuple
                        "found or closed - run: pip install psutil")
 
     is_uwp_host = os.path.splitext(match.name or "")[0].lower() == "applicationframehost"
+    is_explorer_shell = os.path.splitext(match.name or "")[0].lower() == "explorer"
     title_queries = spelling_variants(spoken) if (is_uwp_host and spoken) else None
-    asked = _post_close_windows(match.pid, title_queries=title_queries)
+    asked = _post_close_windows(
+        match.pid,
+        title_queries=title_queries,
+        explorer_only=is_explorer_shell,
+    )
+    if is_explorer_shell:
+        if asked == 0:
+            return False, "no open File Explorer folder window was found to close"
+        deadline = time.monotonic() + min(3.0, timeout)
+        while time.monotonic() < deadline:
+            remaining = _post_close_windows(match.pid, title_queries=None, explorer_only=True) if False else None
+            if not [t for t in (_windows_by_pid().get(match.pid) or []) if t]:
+                return True, ""
+            time.sleep(0.15)
+        return True, "File Explorer folder close requested"
     if asked == 0 and not is_uwp_host:
         try:
             psutil.Process(match.pid).terminate()
@@ -922,7 +968,7 @@ def request_close(match: Match, timeout: float = 6.0, spoken: str = "") -> tuple
 
 
 def _hwnds_for(pid: int) -> list[int]:
-    """Visible top-level window handles belonging to one process (Windows)."""
+    """Visible non-cloaked top-level window handles with non-zero rect belonging to one process."""
     if _OS != "Windows":
         return []
     try:
@@ -930,16 +976,33 @@ def _hwnds_for(pid: int) -> list[int]:
         from ctypes import wintypes
 
         user32 = ctypes.WinDLL("user32", use_last_error=True)
+        try:
+            dwmapi = ctypes.WinDLL("dwmapi", use_last_error=False)
+        except Exception:
+            dwmapi = None
+        DWMWA_CLOAKED = 14
         found: list[int] = []
         WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND,
                                          wintypes.LPARAM)
 
         def _collect(hwnd, _lparam):
-            if user32.IsWindowVisible(hwnd):
-                owner = wintypes.DWORD()
-                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
-                if int(owner.value) == pid:
-                    found.append(int(hwnd))
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            owner = wintypes.DWORD()
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(owner))
+            if int(owner.value) != pid:
+                return True
+            if dwmapi is not None:
+                cloaked = wintypes.DWORD(0)
+                if dwmapi.DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)) == 0:
+                    if int(cloaked.value):
+                        return True
+            if not user32.IsIconic(hwnd):
+                rc = wintypes.RECT()
+                if user32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                    if (rc.right - rc.left) <= 2 or (rc.bottom - rc.top) <= 2:
+                        return True
+            found.append(int(hwnd))
             return True
 
         user32.EnumWindows(WNDENUMPROC(_collect), 0)

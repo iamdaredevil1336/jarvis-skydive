@@ -163,7 +163,16 @@ def _random_data(data_type: str) -> str:
     return f"random_{data_type}_{random.randint(1000, 9999)}"
 
 def _user_profile() -> dict:
-    """Read identity fields from long-term memory."""
+    """Read identity fields from long-term memory (SQLite + JSON)."""
+    try:
+        from memory.memory_manager import load_memory
+
+        data = load_memory()
+        identity = data.get("identity", {})
+        if isinstance(identity, dict):
+            return {k: (v.get("value", "") if isinstance(v, dict) else str(v or "")) for k, v in identity.items()}
+    except Exception:
+        pass
     try:
         if _MEMORY_PATH.exists():
             data     = json.loads(_MEMORY_PATH.read_text(encoding="utf-8"))
@@ -212,7 +221,11 @@ def _focus_previous_non_self_window() -> bool:
         if not found_hwnd:
             return False
         try:
-            user32.ShowWindow(found_hwnd, 9)  # SW_RESTORE
+            from core import screenact
+            if hasattr(screenact, "restore_non_self_hwnd"):
+                return screenact.restore_non_self_hwnd(found_hwnd)
+            if user32.IsIconic(found_hwnd):
+                user32.ShowWindow(found_hwnd, 9)  # SW_RESTORE only if minimized
             user32.SetForegroundWindow(found_hwnd)
             time.sleep(0.08)
             return True
@@ -247,7 +260,7 @@ def _ensure_keyboard_target(params: dict | None = None) -> tuple[Any, str | None
         _focus_window(want_title)
 
     if has_point_arg:
-        pt, el = _resolve_target(p, prefer_roles=("textbox", "combobox", "searchbox"))
+        pt, el = _resolve_target(p, prefer_roles=("edit", "textbox", "combobox", "searchbox"))
         if pt is None:
             lbl = str(p.get("target_text") or p.get("description") or "").strip()
             return None, f"Element not found on screen: '{lbl}'"
@@ -255,7 +268,15 @@ def _ensure_keyboard_target(params: dict | None = None) -> tuple[Any, str | None
         lbl = str(p.get("target_text") or p.get("description") or "field").strip()
         _notify_cursor(pt[0], pt[1], lbl or "type")
         orig = f"uia:{getattr(el, 'role', '')}" if (el is not None and getattr(el, "role", "")) else "vision"
-        return screenact.Point(pt[0], pt[1], origin=orig, label=lbl), None
+        return screenact.Point(
+            pt[0],
+            pt[1],
+            origin=orig,
+            label=lbl,
+            protected=bool(getattr(el, "protected", False)),
+            enabled=bool(getattr(el, "enabled", True)),
+            role=str(getattr(el, "role", "") or ""),
+        ), None
 
     try:
         from core import screenact
@@ -538,8 +559,18 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: 
         try:
             from core import screenact
             if screenact.available()[0]:
+                orig = f"uia:{getattr(target_el, 'role', '')}" if (target_el is not None and getattr(target_el, "role", "")) else "vision"
+                click_tgt = screenact.Point(
+                    ix,
+                    iy,
+                    origin=orig,
+                    label=target_label or "click",
+                    protected=bool(getattr(target_el, "protected", False)),
+                    enabled=bool(getattr(target_el, "enabled", True)),
+                    role=str(getattr(target_el, "role", "") or ""),
+                )
                 res = screenact.click(
-                    screenact.Point(ix, iy, origin="vision", label=target_label or "click"),
+                    click_tgt,
                     button=button,
                     clicks=clicks,
                 )
@@ -558,6 +589,9 @@ def _click(x=None, y=None, button: str = "left", clicks: int = 1, target_label: 
                     detail=getattr(res, "verify_detail", "") or getattr(res, "detail", ""),
                     error=getattr(res, "error", ""),
                 )
+                if res.ok and getattr(res, "verified", None) is False and (getattr(target_el, "name", "") or target_label):
+                    # Surface explicit unverified state cleanly when UI did not respond
+                    return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}] (unverified: {getattr(res, 'verify_detail', 'no_ui_delta')})"
                 if res.ok:
                     return f"{'Double-c' if clicks == 2 else 'C'}licked ({ix}, {iy}) [{button}]"
                 return outcome.failed("computer_control", res.error or "click failed", point=(ix, iy))
@@ -830,13 +864,45 @@ def _focus_window(title: str) -> str:
 
     if os_name == "windows":
         try:
-            script = f'(New-Object -ComObject WScript.Shell).AppActivate("{title}")'
-            subprocess.run(
-                ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
-                capture_output=True, timeout=5, **_WIN_HIDE,
-            )
-            time.sleep(0.3)
-            return f"Focused window: {title}"
+            want = str(title or "").strip().lower()
+            if not want:
+                return "focus_window (Windows) failed: empty title"
+            from core import appidentity, screenact, screenview
+            ms = appidentity.running(want)
+            if ms and appidentity.focus(ms[0]):
+                return f"Focused window: {title}"
+            import ctypes
+            from ctypes import wintypes
+            user32 = ctypes.WinDLL("user32", use_last_error=False)
+            best_hwnd = 0
+            best_score = -1
+            WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+            def _visit(hwnd, _lp):
+                nonlocal best_hwnd, best_score
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                ln = user32.GetWindowTextLengthW(hwnd)
+                if ln <= 0:
+                    return True
+                pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if pid.value and screenview.is_own_pid(int(pid.value)):
+                    return True
+                buf = ctypes.create_unicode_buffer(ln + 1)
+                user32.GetWindowTextW(hwnd, buf, ln + 1)
+                tl = (buf.value or "").strip().lower()
+                if want == tl:
+                    best_hwnd, best_score = int(hwnd), 3
+                    return False
+                if want in tl and 2 > best_score:
+                    best_hwnd, best_score = int(hwnd), 2
+                return True
+
+            user32.EnumWindows(WNDENUMPROC(_visit), 0)
+            if best_hwnd and screenact.restore_non_self_hwnd(best_hwnd):
+                return f"Focused window: {title}"
+            return outcome.failed("computer_control", f"no matching window for '{title}'")
         except Exception as e:
             return f"focus_window (Windows) failed: {e}"
 
@@ -1198,8 +1264,17 @@ def computer_control(
 
         if action == "hotkey":
             _ensure_keyboard_target({"app_name": params.get("app_name"), "title": params.get("title")})
-            raw  = params.get("keys", "")
-            keys = [k.strip() for k in raw.split("+")] if isinstance(raw, str) else list(raw or [])
+            raw = params.get("keys", "")
+            if isinstance(raw, str):
+                raw_s = raw.strip()
+                if raw_s == "+":
+                    keys = ["plus"]
+                else:
+                    keys = [k.strip() for k in raw_s.split("+") if k.strip()]
+                    if raw_s.endswith("+") and keys:
+                        keys.append("plus")
+            else:
+                keys = [str(k).strip() for k in (raw or []) if str(k).strip()]
             chord = "+".join(k for k in keys if k)
             verdict = assess_action("press", {"keys": chord, **params}, label=chord)
             if verdict.decision == "deny":
@@ -1335,16 +1410,19 @@ def computer_control(
             el = None
             try:
                 from core import screenview
-                view = screenview.look(budget_s=1.2, allow_ocr=True)
+                view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
                 el = _find_dismiss_target(view, extra_labels=(hint,) if hint else ())
             except Exception:
                 el = None
             if el is not None:
                 lbl = str(getattr(el, "name", "") or hint or "Close").strip()
                 res = _click(el.center[0], el.center[1], "left", 1, target_label=lbl, target_el=el)
-                return outcome.done("computer_control", action=action, method="click", target=lbl, detail=res)
+                if not str(res).startswith("status=failed "):
+                    return outcome.done("computer_control", action=action, method="click", target=lbl, detail=res)
             esc_res = _press("esc")
-            return outcome.done("computer_control", action=action, method="esc", detail=esc_res)
+            if not str(esc_res).startswith("status=failed "):
+                return outcome.done("computer_control", action=action, method="esc", detail=esc_res)
+            return esc_res
 
         if action in ("close_app", "close_application", "quit_app"):
             return _close_app(
@@ -1405,7 +1483,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "type | smart_type | click | double_click | right_click | hotkey | press | scroll | move | search_app | dismiss | cancel | close_popup | read_selection | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
+                "description": "type | smart_type | click | double_click | right_click | drag | hotkey | press | scroll | move | search_app | dismiss | cancel | close_popup | read_selection | copy | paste | screenshot | wait | clear_field | focus_window | close_app | screen_find | screen_click | random_data | user_data"
             },
             "app_name": {
                 "type": "STRING",
@@ -1434,6 +1512,38 @@ TOOL = {
             "y": {
                 "type": "INTEGER",
                 "description": "Y coordinate"
+            },
+            "x1": {
+                "type": "NUMBER",
+                "description": "Start X coordinate for drag"
+            },
+            "y1": {
+                "type": "NUMBER",
+                "description": "Start Y coordinate for drag"
+            },
+            "x2": {
+                "type": "NUMBER",
+                "description": "End X coordinate for drag"
+            },
+            "y2": {
+                "type": "NUMBER",
+                "description": "End Y coordinate for drag"
+            },
+            "end_x": {
+                "type": "NUMBER",
+                "description": "Optional destination X alias for drag"
+            },
+            "end_y": {
+                "type": "NUMBER",
+                "description": "Optional destination Y alias for drag"
+            },
+            "end_text": {
+                "type": "STRING",
+                "description": "Optional destination UI element text for drag"
+            },
+            "button": {
+                "type": "STRING",
+                "description": "Mouse button for click: 'left' | 'right' | 'middle'"
             },
             "keys": {
                 "type": "STRING",
@@ -1481,7 +1591,7 @@ TOOL = {
             },
             "clear_first": {
                 "type": "BOOLEAN",
-                "description": "Clear field before typing (default: true)"
+                "description": "Clear field before typing (defaults: false for type, true for smart_type)"
             },
             "path": {
                 "type": "STRING",

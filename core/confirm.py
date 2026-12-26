@@ -53,9 +53,10 @@ class _Pending:
     detail:  str
     run:     Callable[[], str]
     at:      float
+    restore_hwnd: int = 0
 
 
-_pending: Optional[_Pending] = None
+_queue: list[_Pending] = []
 _lock = threading.Lock()
 
 # Set once at startup by main.py. Signature: (title, detail) -> None for show,
@@ -79,29 +80,70 @@ def _log(msg: str) -> None:
             pass
 
 
+def _prune_expired_locked(now: float) -> None:
+    while _queue and (now - _queue[0].at > TIMEOUT_SECONDS):
+        exp = _queue.pop(0)
+        _log(f"SYS: Confirmation expired — {exp.title}")
+
+
+def _capture_restore_hwnd() -> int:
+    try:
+        from core import screenact
+        if hasattr(screenact, "capture_non_self_foreground_hwnd"):
+            return int(screenact.capture_non_self_foreground_hwnd() or 0)
+    except Exception:
+        pass
+    return 0
+
+
+def _restore_target_hwnd(hwnd: int) -> None:
+    try:
+        from core import screenact
+        if screenact._self_has_keyboard() and hasattr(screenact, "restore_non_self_hwnd"):
+            screenact.restore_non_self_hwnd(hwnd)
+    except Exception:
+        pass
+
+
 def request(key: str, title: str, detail: str, run: Callable[[], str]) -> str:
     """Park an irreversible action behind the on-screen gate.
 
     Returns the sentence the tool should hand back to the model — phrased as an
     instruction so the assistant asks the user out loud in their own language,
     rather than reading an English string verbatim."""
-    global _pending
-
     if _show_cb is None:
         # No interface bound (headless, or a very early call). Refuse rather
         # than silently performing something irreversible.
         return (f"I cannot confirm '{title}' right now because the interface is "
                 f"not available, so I have not done it.")
 
+    restore_hwnd = _capture_restore_hwnd()
+    item = _Pending(
+        key=key,
+        title=title,
+        detail=detail,
+        run=run,
+        at=time.monotonic(),
+        restore_hwnd=restore_hwnd,
+    )
     with _lock:
-        _pending = _Pending(key=key, title=title, detail=detail,
-                            run=run, at=time.monotonic())
+        _prune_expired_locked(item.at)
+        # Replace same-key retry if it wasn't answered yet; otherwise queue cleanly
+        _queue[:] = [p for p in _queue if p.key != key]
+        _queue.append(item)
+        show_now = _queue[0]
 
     try:
-        _show_cb(title, detail)
+        _show_cb(show_now.title, show_now.detail)
     except Exception as e:
         with _lock:
-            _pending = None
+            _queue[:] = [p for p in _queue if p is not item]
+            nxt = _queue[0] if _queue else None
+        if nxt is not None:
+            try:
+                _show_cb(nxt.title, nxt.detail)
+            except Exception:
+                pass
         return f"Could not ask for confirmation: {e}. Nothing was done."
 
     _log(f"SYS: Awaiting confirmation — {title}")
@@ -118,12 +160,18 @@ def resolve(accepted: bool) -> None:
     Runs the stored callable on a worker thread — this is invoked from the Qt
     thread, and shutting the machine down from inside a button handler would
     freeze the interface on its way out."""
-    global _pending
-
+    now = time.monotonic()
     with _lock:
-        p, _pending = _pending, None
+        _prune_expired_locked(now)
+        p = _queue.pop(0) if _queue else None
+        nxt = _queue[0] if _queue else None
 
-    if _hide_cb:
+    if nxt is not None and _show_cb:
+        try:
+            _show_cb(nxt.title, nxt.detail)
+        except Exception:
+            pass
+    elif _hide_cb:
         try:
             _hide_cb()
         except Exception:
@@ -132,7 +180,7 @@ def resolve(accepted: bool) -> None:
     if p is None:
         return
 
-    if time.monotonic() - p.at > TIMEOUT_SECONDS:
+    if now - p.at > TIMEOUT_SECONDS:
         _log(f"SYS: Confirmation expired — {p.title}")
         return
 
@@ -142,6 +190,9 @@ def resolve(accepted: bool) -> None:
 
     def _worker():
         try:
+            # Clicking CONFIRM on the HUD moves keyboard focus onto JARVIS; restore
+            # the original target window before executing confirmed key/type callbacks.
+            _restore_target_hwnd(p.restore_hwnd)
             result = p.run() or "Done."
             _log(f"SYS: Confirmed — {p.title}. {result}")
         except Exception as e:
@@ -153,9 +204,7 @@ def resolve(accepted: bool) -> None:
 
 def pending_title() -> str:
     """'' when nothing is waiting. Lets an action avoid stacking two banners."""
+    now = time.monotonic()
     with _lock:
-        if _pending is None:
-            return ""
-        if time.monotonic() - _pending.at > TIMEOUT_SECONDS:
-            return ""
-        return _pending.title
+        _prune_expired_locked(now)
+        return _queue[0].title if _queue else ""

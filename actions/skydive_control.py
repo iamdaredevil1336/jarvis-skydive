@@ -140,11 +140,21 @@ def _resolve_target(params: dict, *, allow_focus: bool = False) -> tuple[screenv
             )
 
     if params.get("x") is not None and params.get("y") is not None:
+        mon_rect = None
+        try:
+            _c = get_controller()
+            mon_rect = _c.get_active_monitor_rect() if hasattr(_c, "get_active_monitor_rect") else None
+        except Exception:
+            mon_rect = None
+        if mon_rect is None:
+            from core.skydive import active_monitor_logical_rect
+            mon_rect = active_monitor_logical_rect()
         lx, ly, lw, lh = normalized_to_logical(
             float(params["x"]),
             float(params["y"]),
             float(params.get("w") or 0),
             float(params.get("h") or 0),
+            rect=mon_rect,
             coord_space=coord_space,
         )
         # If w/h were supplied alongside top-left corner, center the click inside box;
@@ -332,8 +342,9 @@ def _execute_act(
                 if target is None or params.get("end_x") is None or params.get("end_y") is None:
                     return outcome.failed("skydive_control", "drag requires start target and end_x/end_y.")
                 coord_space = str(params.get("coord_space") or "normalized").lower()
+                mon_rect = ctrl.get_active_monitor_rect() if hasattr(ctrl, "get_active_monitor_rect") else None
                 ex, ey, _, _ = normalized_to_logical(
-                    float(params["end_x"]), float(params["end_y"]), coord_space=coord_space
+                    float(params["end_x"]), float(params["end_y"]), rect=mon_rect, coord_space=coord_space
                 )
                 ctrl.emit_ai_cursor(ex, ey, label=label, color="green", duration_ms=int(prof.get("drag_duration_s", 0.35) * 1000))
                 end_pt = screenact.Point(ex, ey, origin="vision", label="drag-end")
@@ -347,7 +358,11 @@ def _execute_act(
             else:
                 return outcome.failed("skydive_control", f"Unknown skydive action: {action}")
         finally:
-            ctrl.end_ai_action(cursor_pos=end_cursor if end_cursor is not None else get_cursor_pos())
+            if action != "drag" and getattr(screenact, "PRESERVE_PERSONAL_CURSOR", False):
+                anchor = get_cursor_pos()
+            else:
+                anchor = end_cursor if end_cursor is not None else get_cursor_pos()
+            ctrl.end_ai_action(cursor_pos=anchor)
 
         try:
             from core import action_logger
@@ -399,14 +414,14 @@ def _execute_act(
 
 
 def _record_episode(params: dict, eff_mode: str, action: str, el: screenview.Element | None, res: str) -> None:
-    """Persist successful task steps into SQLite episodic memory."""
+    """Persist successful task steps into SQLite episodic & procedural memory."""
     if "status=done" not in res:
         return
     goal = str(params.get("goal") or params.get("label") or "").strip()
     if not goal:
         return
     try:
-        from memory.memory_manager import record_task_episode
+        from memory.memory_manager import record_task_episode, record_workflow_pattern
 
         app_name = str(params.get("app_name") or (el.name if el else "") or "").strip()
         step_desc = f"{action}: {params.get('label') or params.get('target_text') or params.get('text') or params.get('keys') or ''}".strip(": ")
@@ -416,6 +431,19 @@ def _record_episode(params: dict, eff_mode: str, action: str, el: screenview.Ele
             app_name=app_name,
             outcome_status="done",
             steps=[step_desc],
+        )
+        record_workflow_pattern(
+            goal,
+            app_name=app_name,
+            intent=eff_mode,
+            steps=[{
+                "action": action,
+                "target_text": str(params.get("target_text") or (el.name if el else "") or "").strip()[:80],
+                "role": str(getattr(el, "role", "") or "") if el is not None else "",
+                "keys": str(params.get("keys") or "").strip()[:40],
+                "target": str(params.get("target") or params.get("app_name") or "").strip()[:120],
+            }],
+            ok=True,
         )
     except Exception:
         pass
@@ -496,8 +524,12 @@ def skydive_control(parameters: dict, player=None, **_ctx) -> str:
             can_focus, _why = ctrl.can_act(intent=str(params.get("intent") or "act"))
             if can_focus:
                 screenact.focus_app(want_app)
-        view = screenview.look(budget_s=1.2, allow_ocr=True)
-        rect = primary_logical_rect()
+        view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+        mon = screenview.monitor_rect(view)
+        if mon and mon.get("width", 0) > 0 and mon.get("height", 0) > 0:
+            rect = (int(mon["left"]), int(mon["top"]), int(mon["width"]), int(mon["height"]))
+        else:
+            rect = primary_logical_rect()
         items = []
         for el in view.elements[:60]:
             nx, ny, nw, nh = logical_to_normalized(*el.rect, rect=rect)

@@ -133,11 +133,22 @@ class Point:
     y: int
     origin: str = "vision"
     label: str = ""
+    protected: bool = False
+    enabled: bool = True
+    role: str = ""
 
     @staticmethod
     def from_element(el: Element) -> "Point":
         cx, cy = el.center
-        return Point(cx, cy, origin="element", label=el.label)
+        return Point(
+            cx,
+            cy,
+            origin="element",
+            label=el.label,
+            protected=bool(getattr(el, "protected", False)),
+            enabled=bool(getattr(el, "enabled", True)),
+            role=str(getattr(el, "role", "") or ""),
+        )
 
 
 Target = Union[Element, Point]
@@ -306,6 +317,19 @@ def _resolve(target: Target, action: str, *, for_typing: bool = False
     screenshot or a round trip.
     """
     if isinstance(target, Point):
+        if not getattr(target, "enabled", True):
+            return None, _fail(
+                action,
+                "that control is disabled, so clicking it would do nothing",
+                target=target.label, origin=target.origin,
+            )
+        if for_typing and getattr(target, "protected", False):
+            return None, _fail(
+                action,
+                "that is a password or other secret field; the user has to type "
+                "in it themselves",
+                target=target.label, origin=target.origin,
+            )
         # A bare point has already skipped every check an element allows, which
         # is precisely why its origin is recorded and surfaced.
         if not _on_screen(target.x, target.y):
@@ -636,11 +660,91 @@ def _focused_is_editable(target: Optional[Target] = None) -> bool | None:
     if target is not None:
         role = str(getattr(target, "role", "") or "").lower()
         origin_s = str(getattr(target, "origin", "") or "").lower()
-        if role in ("textbox", "combobox", "searchbox") or any(r in origin_s for r in ("textbox", "combobox", "searchbox")):
+        if role in ("edit", "textbox", "combobox", "searchbox") or any(r in origin_s for r in ("edit", "textbox", "combobox", "searchbox")):
             return True
         if role in ("button", "link", "menuitem", "tab", "checkbox", "radio", "slider", "text"):
             return False
     return None
+
+
+def capture_non_self_foreground_hwnd() -> int:
+    """Return the active non-self foreground HWND on Windows (or 0)."""
+    if _OS != "windows":
+        return 0
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        fg, _ = _win_fg_state()
+        if fg:
+            u32 = ctypes.WinDLL("user32", use_last_error=False)
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(fg, ctypes.byref(pid))
+            from core import screenview
+            if pid.value and not screenview.is_own_pid(int(pid.value)):
+                return int(fg)
+        u32 = ctypes.WinDLL("user32", use_last_error=False)
+        skip_classes = {"progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "windows.ui.core.corewindow"}
+        found = 0
+        from core import screenview
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        def _visit(hwnd, _lp):
+            nonlocal found
+            if not u32.IsWindowVisible(hwnd) or u32.IsIconic(hwnd):
+                return True
+            if u32.GetWindowTextLengthW(hwnd) <= 0:
+                return True
+            cb = ctypes.create_unicode_buffer(64)
+            u32.GetClassNameW(hwnd, cb, 64)
+            if cb.value.strip().lower() in skip_classes:
+                return True
+            pid = wintypes.DWORD(0)
+            u32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if pid.value and not screenview.is_own_pid(int(pid.value)):
+                found = int(hwnd)
+                return False
+            return True
+
+        u32.EnumWindows(WNDENUMPROC(_visit), 0)
+        return found
+    except Exception:
+        return 0
+
+
+def restore_non_self_hwnd(hwnd: int = 0) -> bool:
+    """Raise `hwnd` (or top non-self window) without un-maximizing maximized windows."""
+    if _OS != "windows":
+        return False
+    try:
+        import ctypes
+        u32 = ctypes.WinDLL("user32", use_last_error=False)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=False)
+        target_hwnd = int(hwnd or 0)
+        if not target_hwnd or not u32.IsWindow(target_hwnd) or not u32.IsWindowVisible(target_hwnd):
+            target_hwnd = capture_non_self_foreground_hwnd()
+        if not target_hwnd:
+            return False
+        if u32.IsIconic(target_hwnd):
+            u32.ShowWindow(target_hwnd, 9)  # SW_RESTORE only if minimized
+        if u32.SetForegroundWindow(target_hwnd):
+            time.sleep(0.05)
+            return True
+        fore = u32.GetForegroundWindow()
+        their = u32.GetWindowThreadProcessId(fore, None) if fore else 0
+        ours = k32.GetCurrentThreadId()
+        if their and their != ours and u32.AttachThreadInput(ours, their, True):
+            try:
+                u32.BringWindowToTop(target_hwnd)
+                ok = bool(u32.SetForegroundWindow(target_hwnd))
+                if ok:
+                    time.sleep(0.05)
+                return ok
+            finally:
+                u32.AttachThreadInput(ours, their, False)
+    except Exception:
+        pass
+    return False
 
 
 def click(target: Target, *, button: str = "left", clicks: int = 1,
@@ -1003,6 +1107,12 @@ def normalise_key(name: str) -> str:
     return key
 
 
+_GLOBAL_MEDIA_KEYS = frozenset({
+    "playpause", "mediaplaypause", "nexttrack", "prevtrack", "mediastop",
+    "volumemute", "volumedown", "volumeup",
+})
+
+
 def press(keys: str, *, presses: int = 1) -> Act:
     """A key or a chord: "enter", "esc", "ctrl+s", "alt+tab", "ctrl+shift+n"."""
     ok, why = available()
@@ -1018,7 +1128,8 @@ def press(keys: str, *, presses: int = 1) -> Act:
             parts.append("plus")
     if not parts:
         return _fail("press", "no key was given")
-    if _self_has_keyboard():
+    is_global_media = len(parts) == 1 and parts[0] in _GLOBAL_MEDIA_KEYS
+    if not is_global_media and _self_has_keyboard():
         return _fail("press", SELF_FOCUS, target="+".join(parts))
 
     presses = max(1, min(50, int(presses or 1)))
@@ -1055,7 +1166,8 @@ def _is_ascii(text: str) -> bool:
 
 def type_text(text: str, *, target: Optional[Target] = None,
               clear_first: bool = False,
-              restore_cursor: Optional[bool] = None) -> Act:
+              restore_cursor: Optional[bool] = None,
+              auto_focus: Optional[bool] = None) -> Act:
     """Type into the focused field, or into `target` after clicking it.
 
     TEXT IS SENT AS CHARACTERS, NOT AS KEYS
@@ -1100,11 +1212,12 @@ def type_text(text: str, *, target: Optional[Target] = None,
             return refusal
         assert point is not None
         label, origin = point.label, point.origin
-        clicked = click(target, restore_cursor=restore_cursor)
-        if not clicked.ok:
-            return _fail("type", f"the field could not be focused: {clicked.error}",
-                         target=label, origin=origin)
-        time.sleep(HOVER_S)
+        if auto_focus is not False:
+            clicked = click(target, restore_cursor=restore_cursor)
+            if not clicked.ok:
+                return _fail("type", f"the field could not be focused: {clicked.error}",
+                             target=label, origin=origin)
+            time.sleep(HOVER_S)
     elif _self_has_keyboard():
         return _fail("type", SELF_FOCUS)
 
@@ -1394,6 +1507,9 @@ _WIN_VK: dict[str, tuple[int, bool]] = {
     "backslash": (0xDC, False), "\\": (0xDC, False),
     "bracketright": (0xDD, False), "]": (0xDD, False),
     "numlock": (0x90, True),
+    "volumemute": (0xAD, True), "volumedown": (0xAE, True), "volumeup": (0xAF, True),
+    "nexttrack": (0xB0, True), "prevtrack": (0xB1, True), "mediastop": (0xB2, True),
+    "playpause": (0xB3, True), "mediaplaypause": (0xB3, True),
     **{f"f{i}": (0x6F + i, False) for i in range(1, 13)},
     **{str(i): (0x30 + i, False) for i in range(10)},
     **{f"num{i}": (0x60 + i, False) for i in range(10)},

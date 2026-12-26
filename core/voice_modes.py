@@ -22,8 +22,8 @@ _ENTER_DICTATION_RE = re.compile(
     re.I,
 )
 _EXIT_DICTATION_RE = re.compile(
-    r"^\s*(?:jarvis,?\s+)?(?:stop|exit|disable|leave|end|turn\s+off|switch\s+(?:back\s+)?to\s+command(?:\s+mode)?)\s*(?:dictation(?:\s+mode)?)?[.!?\s]*$"
-    r"|^\s*(?:jarvis,?\s+)?command\s+mode[.!?\s]*$",
+    r"^\s*(?:jarvis,?\s+)?(?:stop|exit|disable|leave|end|turn\s+off)\s+dictation(?:\s+mode)?[.!?\s]*$"
+    r"|^\s*(?:jarvis,?\s+)?(?:switch\s+(?:back\s+)?to\s+)?command(?:\s+mode)?[.!?\s]*$",
     re.I,
 )
 _PAUSE_DICTATION_RE = re.compile(r"^\s*(?:jarvis,?\s+)?pause\s+dictation[.!?\s]*$", re.I)
@@ -236,7 +236,7 @@ class VoiceModeController:
     def _default_type(self, text: str) -> dict[str, Any]:
         from core import action_logger, screenact
 
-        r = screenact.type_text(text, target=None, clear_first=False, auto_focus=False)
+        r = screenact.type_text(text, target=None, clear_first=False)
         try:
             action_logger.log_action(
                 "dictation_type",
