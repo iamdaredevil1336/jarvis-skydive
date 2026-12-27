@@ -157,7 +157,7 @@ def _pcm_level(samples) -> float:
 # F2 is high for spread vowels (/i/, /e/) and low for rounded ones (/u/, /o/).
 # Extra time beyond the device's reported output latency before the microphone
 # is trusted again: covers room decay and the speaker's own settling.
-_TAIL_MARGIN = 0.25
+_TAIL_MARGIN = 0.45
 
 # How long a sent turn may go unanswered before the session is presumed dead.
 #
@@ -1487,11 +1487,10 @@ class JarvisLive:
         if value:
             self._tail_until = 0.0
         else:
-            # Hold the guard open across the device's own output latency plus a
-            # margin for the room. The microphone is NOT muted during it — the
-            # guard still lets a genuine reply through, so answering instantly
-            # still works. Only our own echo is dropped.
-            self._tail_until = time.monotonic() + self._out_latency + _TAIL_MARGIN
+            # Hold the guard open across both remaining queued audio in WASAPI
+            # and device output latency + room decay so mic never catches tail echo.
+            rem_audio = max(0.0, min(1.5, float(getattr(self, "_play_cursor", 0.0)) - time.time()))
+            self._tail_until = time.monotonic() + rem_audio + self._out_latency + _TAIL_MARGIN
         if not value:
             # The echo history is deliberately NOT cleared here: the tail above
             # still needs it to recognise our own voice. It is dropped when the
@@ -2122,12 +2121,12 @@ class JarvisLive:
                         screen_ctx = ""
                         try:
                             from core import perception
-                            info = await loop.run_in_executor(None, lambda: perception.read_screen_text(max_lines=25, allow_ocr=False))
+                            info = await loop.run_in_executor(None, lambda: perception.read_screen_text(max_lines=60, allow_ocr=True))
                             if info.get("app") or info.get("title"):
                                 screen_ctx = f"\n[ACTIVE WINDOW: {info.get('app','')} | {info.get('title','')}]"
-                                lines_txt = "\n".join(str(x) for x in (info.get("lines") or [])[:15])
+                                lines_txt = "\n".join(str(x) for x in (info.get("lines") or [])[:40])
                                 if lines_txt:
-                                    screen_ctx += f"\n[VISIBLE UI TEXT]:\n{lines_txt}"
+                                    screen_ctx += f"\n[VISIBLE UI & OCR TEXT]:\n{lines_txt}"
                         except Exception:
                             pass
                         if screen_ctx:
@@ -2650,7 +2649,7 @@ class JarvisLive:
                                     currently_speaking = self._is_speaking
                                 if currently_speaking and (
                                     asst_kw in low_partial
-                                    or any(w in low_partial.split() for w in ("stop", "wait", "quiet", "ruko", "cancel"))
+                                    or any(w in low_partial.split() for w in ("stop", "quiet", "ruko", "cancel"))
                                 ):
                                     self.interrupt()
                                 if confirm_gate.has_pending():
@@ -2883,10 +2882,15 @@ class JarvisLive:
 
                 self.set_speaking(True)
 
-                # Batch all immediately-available chunks into one write to reduce
-                # thread-pool round-trips (was one asyncio.to_thread per 50ms slice).
-                # Cap at ~200 ms so interrupt() still stops audio within ~200 ms.
+                # Batch immediately-available chunks; if resuming from silence wait briefly
+                # (~40 ms max) for a second slice so initial syllables never click/underflow.
                 batch = bytearray(chunk)
+                if time.time() > float(getattr(self, "_play_cursor", 0.0)) + 0.05 and len(batch) < 4800:
+                    try:
+                        nxt = await asyncio.wait_for(self.audio_in_queue.get(), timeout=0.04)
+                        batch.extend(nxt)
+                    except asyncio.TimeoutError:
+                        pass
                 while len(batch) < 9600:   # 9600 bytes ≈ 200 ms at 24 kHz / 16-bit mono
                     try:
                         batch.extend(self.audio_in_queue.get_nowait())
@@ -3449,9 +3453,13 @@ class JarvisLive:
         # cannot be opened at them.
         audio_devices.configure(SEND_SAMPLE_RATE, RECEIVE_SAMPLE_RATE)
 
-        # Enumerate audio devices off-thread. The settings drawer must never pay
-        # for host-API enumeration on the Qt thread.
+        # Enumerate audio devices and warm Windows OCR worker off-thread.
         audio_devices.prefetch()
+        try:
+            from core import screenview
+            screenview.warm_ocr()
+        except Exception:
+            pass
 
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:

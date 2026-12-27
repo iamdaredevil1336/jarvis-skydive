@@ -413,11 +413,11 @@ def get_turn_tuning() -> dict:
 
     return {
         "enabled":    bool(cfg.get("enabled", False)),
-        "silence_ms": _int("silence_ms", 1100, 200, 3000),
-        "prefix_ms":  _int("prefix_ms", 150, 0, 1000),
-        # "default" avoids cutting the user off mid-sentence.
+        "silence_ms": _int("silence_ms", 1150, 700, 3000),
+        "prefix_ms":  _int("prefix_ms", 220, 0, 1000),
+        # "low"/"default" avoids cutting the user off mid-sentence or interrupting on noise.
         "end_sensitivity":   str(cfg.get("end_sensitivity", "default")).lower(),
-        "start_sensitivity": str(cfg.get("start_sensitivity", "default")).lower(),
+        "start_sensitivity": str(cfg.get("start_sensitivity", "low")).lower(),
     }
 
 

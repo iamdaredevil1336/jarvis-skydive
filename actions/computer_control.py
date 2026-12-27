@@ -982,6 +982,10 @@ def _close_app(app_name: str, confirmed_index: int | None = None) -> str:
     app_name = (app_name or "").strip()
     if not app_name:
         return outcome.failed("close_app", "no application name was given")
+    if re.search(r"\btabs?\b", app_name, re.I):
+        from actions import browser_control
+        cleaned = re.sub(r"\b(?:chrome|browser|tabs?|close)\b", " ", app_name, flags=re.I).strip()
+        return browser_control.browser_control({"action": "close_tab", "target": cleaned or "current", "browser": "chrome"})
 
     if not appidentity._PSUTIL:
         return outcome.failed(

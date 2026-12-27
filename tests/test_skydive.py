@@ -3846,6 +3846,126 @@ class Phase6RegressionTests(unittest.TestCase):
         finally:
             confirm._show_cb, confirm._hide_cb, confirm._log_cb = prev_cbs
 
+    def test_phase_improvements_echo_ocr_tabs_chess_remote_debug_and_ui(self):
+        from PyQt6.QtWidgets import QApplication
+        from actions import browser_control, chess_assistant, computer_control
+        from core import app_adapters, echo, perception, screenact, screenview
+        from gui.skydive_overlay import SkydiveFloatingBar
+
+        # 1) Unconfirmed barge-in block during playback does not leak mic audio to Gemini
+        d_unconf = echo.evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=True, tail_active=False,
+            full_mic_always=True, skydive_active=True, skydive_barge_in=True,
+            is_user_speech=True, barge_hits=0, required_blocks=4,
+        )
+        self.assertFalse(d_unconf.stream)
+        self.assertFalse(d_unconf.interrupt)
+        self.assertEqual(d_unconf.barge_hits, 1)
+
+        d_conf = echo.evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=True, tail_active=False,
+            full_mic_always=True, skydive_active=True, skydive_barge_in=True,
+            is_user_speech=True, barge_hits=3, required_blocks=4,
+        )
+        self.assertTrue(d_conf.stream)
+        self.assertTrue(d_conf.interrupt)
+        self.assertEqual(d_conf.barge_hits, 0)
+
+        # 2) Perception sorts OCR + UIA lines in clean top-to-bottom visual reading order
+        snap = perception.ScreenPerception(
+            app="chrome.exe",
+            title="Test",
+            ocr_lines=[
+                {"text": "Bottom footer", "rect": [20, 600, 120, 20]},
+                {"text": "Right header", "rect": [420, 40, 100, 20]},
+                {"text": "Left header", "rect": [20, 42, 100, 20]},
+            ],
+            elements=[
+                screenview.Element(eid=1, role="text", name="Middle row", value="", left=30, top=220, width=90, height=20),
+                screenview.Element(eid=2, role="text", name="Left header", value="", left=20, top=42, width=100, height=20),
+            ],
+        )
+        self.assertEqual(snap.text_lines(), ["Left header", "Right header", "Middle row", "Bottom footer"])
+
+        # 3) Chrome desktop close_tab("current") closes via Ctrl+W without calling switch_tab("current")
+        with mock.patch.object(app_adapters._CHROME, "focus_or_launch", return_value={"ok": True, "hwnd": 123, "title": "YouTube - Google Chrome", "rect": (0, 0, 1280, 800)}), \
+             mock.patch.object(app_adapters, "_chrome_title", side_effect=["YouTube - Google Chrome", "New Tab - Google Chrome"]), \
+             mock.patch.object(app_adapters, "_find_chrome_windows", return_value=[(123, "New Tab - Google Chrome", (0, 0, 1280, 800))]), \
+             mock.patch.object(app_adapters._CHROME, "switch_tab", side_effect=AssertionError("must not switch_tab for 'current'")), \
+             mock.patch("core.screenact.press", return_value=screenact.Act(ok=True, action="hotkey")) as m_press:
+            res_cur = app_adapters._CHROME.close_tab_desktop("current")
+        self.assertTrue(res_cur["ok"])
+        self.assertTrue(res_cur["verified"])
+        m_press.assert_called_with("ctrl+w")
+
+        # computer_control close_app with "tab" routes cleanly to browser_control close_tab
+        with mock.patch.object(browser_control, "browser_control", return_value="status=done action=browser_control closed_tab=youtube") as m_bc:
+            routed = computer_control.computer_control({"action": "close_app", "app_name": "youtube tab"})
+        self.assertIn("status=done", routed)
+        m_bc.assert_called_once()
+        self.assertEqual(m_bc.call_args[0][0]["action"], "close_tab")
+        self.assertEqual(m_bc.call_args[0][0]["target"], "youtube")
+
+        # 4) "turn on remote debugging tab on my say": browser_control enable_remote_debugging
+        fake_toggle = screenview.Element(
+            eid=10, role="checkbox", name="Allow remote debugging", value="",
+            left=240, top=260, width=180, height=28,
+        )
+        fake_inspect_view = screenview.View(
+            app="chrome.exe", title="Inspect with Chrome Developer Tools",
+            bounds=(0, 0, 1280, 800), source="uia+ocr", elements=[fake_toggle],
+        )
+        with mock.patch.object(browser_control, "discover_chrome_cdp", side_effect=[
+            {"ok": False, "endpoints": [], "diagnostic": "off"},
+            {"ok": True, "endpoints": ["http://127.0.0.1:9222"], "diagnostic": "on"},
+        ]), \
+             mock.patch.object(app_adapters._CHROME, "new_tab_desktop", return_value={"ok": True, "hwnd": 123, "rect": (0, 0, 1280, 800)}), \
+             mock.patch("core.screenview.look", return_value=fake_inspect_view), \
+             mock.patch("core.screenact.click", return_value=screenact.Act(ok=True, action="click")) as m_clk, \
+             mock.patch("core.app_adapters._chrome_title", return_value="Inspect with Chrome Developer Tools"), \
+             mock.patch("core.app_adapters.time.sleep"):
+            dbg_res = browser_control.browser_control({"action": "enable_remote_debugging"})
+        self.assertIn("status=done", dbg_res)
+        self.assertIn("cdp_active=true", dbg_res.lower())
+        m_clk.assert_called_once()
+
+        # 5) Chess focuses Chess window before capturing image
+        call_order = []
+        fake_img = Image.new("RGB", (800, 600), (20, 20, 20))
+        with mock.patch.object(chess_assistant, "_detect_board_via_cdp", return_value=None), \
+             mock.patch.object(chess_assistant, "_focus_open_chess_window", side_effect=lambda: (call_order.append("focus"), True)[1]), \
+             mock.patch.object(chess_assistant, "_capture_screen_pil", side_effect=lambda: (call_order.append("capture"), (fake_img, {"left": 0, "top": 0, "width": 800, "height": 600}, (0, 0, 800, 600)))[1]), \
+             mock.patch("core.chess_engine.detect_board_opencv", return_value=(100, 100, 400, 400)), \
+             mock.patch("core.chess_engine.infer_bottom_side_local", return_value="white"):
+            rect_c, side_c, err_c = chess_assistant._get_or_detect_board(force=True)
+        self.assertEqual(call_order, ["focus", "capture"])
+        self.assertEqual(side_c, "white")
+        self.assertEqual(err_c, "")
+        self.assertIsNotNone(rect_c)
+
+        # 6) Redesigned SkydiveFloatingBar shows inline step, share badge, pause, and details cleanly
+        app = QApplication.instance() or QApplication([])
+        bar = SkydiveFloatingBar()
+        try:
+            bar.set_state({
+                "mode": "act", "effective_mode": "act", "paused": False,
+                "screen_sharing": True, "stream_target": "Gemini",
+                "current_step": "Clicking YouTube search bar",
+                "active_app": "chrome.exe", "perception_source": "uia+ocr",
+                "model_name": "gemini-3.5-flash-lite", "task_status": "running",
+            })
+            self.assertIn("Clicking YouTube", bar._inline_step.text())
+            self.assertIn("LIVE", bar._share_pill.text())
+            self.assertTrue(bar._btn_pause.isVisible())
+            self.assertFalse(bar._details_box.isVisible())
+            bar._toggle_details()
+            self.assertTrue(bar._details_box.isVisible())
+            app.processEvents()
+        finally:
+            bar.close()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -245,11 +245,13 @@ def _detect_board_via_cdp() -> dict[str, Any] | None:
 
                     const border = cw * 0.5;
                     const topChrome = Math.max(0, ch - border);
+                    const dpr = Number(window.devicePixelRatio || 1.0) || 1.0;
                     return {
-                        left: Math.round((window.screenX || 0) + border + r.left),
-                        top: Math.round((window.screenY || 0) + topChrome + r.top),
-                        width: Math.round(r.width),
-                        height: Math.round(r.height),
+                        left: Math.round(((window.screenX || 0) + border + r.left) * dpr),
+                        top: Math.round(((window.screenY || 0) + topChrome + r.top) * dpr),
+                        width: Math.round(r.width * dpr),
+                        height: Math.round(r.height * dpr),
+                        dpr: dpr,
                         bottom_side: black ? 'black' : 'white',
                         fen_board: fenPlacement,
                     };
@@ -258,8 +260,19 @@ def _detect_board_via_cdp() -> dict[str, Any] | None:
 
         info = sess.run(_probe(), timeout=5)
         if isinstance(info, dict) and info.get("width", 0) >= 120:
+            # Convert physical px (dpr-scaled) into logical coord space if host app uses logical!=1.0
+            try:
+                from core import screenview
+                host_scale = float(screenview.scale_factor() or 1.0)
+            except Exception:
+                host_scale = 1.0
             return {
-                "rect": (int(info["left"]), int(info["top"]), int(info["width"]), int(info["height"])),
+                "rect": (
+                    int(round(info["left"] * host_scale)),
+                    int(round(info["top"] * host_scale)),
+                    int(round(info["width"] * host_scale)),
+                    int(round(info["height"] * host_scale)),
+                ),
                 "bottom_side": str(info.get("bottom_side") or "white"),
                 "fen_board": str(info.get("fen_board") or ""),
             }
@@ -349,11 +362,12 @@ def _get_or_detect_board(*, force: bool = False, bottom_override: str = "", img_
         side = ("black" if bottom_override.lower().startswith("b") else "white") if bottom_override else _BOARD_CACHE["bottom_side"]
         return _BOARD_CACHE["rect"], side, ""
 
+    # Focus an open Chess window BEFORE capturing so occluded boards or secondary
+    # monitors don't capture JARVIS's HUD or the wrong screen.
+    if img_ctx is None:
+        _focus_open_chess_window()
     img, _pm, mon_log = img_ctx or _capture_screen_pil()
     cv_rect = chess_engine.detect_board_opencv(img)
-    if cv_rect is None and _focus_open_chess_window():
-        img, _pm, mon_log = _capture_screen_pil()
-        cv_rect = chess_engine.detect_board_opencv(img)
     if cv_rect is not None:
         log_rect = _phys_rect_to_logical(cv_rect, img.size, mon_log)
         if bottom_override:
@@ -576,7 +590,7 @@ def move_piece(
             )
             if not getattr(r1, "ok", False):
                 return {"ok": False, "error": getattr(r1, "error", "") or f"Could not click {f_sq}."}
-            time.sleep(0.08)
+            time.sleep(0.15)
             _notify_cursor(tx, ty, f"Move → {t_sq.upper()}", duration_ms=170)
             r2 = screenact.click(
                 screenact.Point(tx, ty, origin="chess_board", label=t_sq),
@@ -587,7 +601,7 @@ def move_piece(
             err_s = getattr(r2, "error", "")
 
             if ok and pre_to_patch is not None and hasattr(screenact, "_patch_diff_metrics"):
-                time.sleep(0.19)
+                time.sleep(0.26)
                 post_to_patch = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
                 mad, ratio = screenact._patch_diff_metrics(pre_to_patch, post_to_patch)
                 if mad < 0.35 and ratio < 0.015:
@@ -597,12 +611,12 @@ def move_piece(
                     res_d = screenact.drag(
                         screenact.Point(fx, fy, origin="chess_board", label=f_sq),
                         screenact.Point(tx, ty, origin="chess_board", label=t_sq),
-                        duration=0.30,
+                        duration=0.36,
                     )
                     ok = bool(getattr(res_d, "ok", False))
                     err_s = getattr(res_d, "error", "")
                     if ok:
-                        time.sleep(0.18)
+                        time.sleep(0.24)
                         post_drag = screenact._capture_patch_luma(tx, ty, radius=sq_rad)
                         d_mad, d_ratio = screenact._patch_diff_metrics(pre_to_patch, post_drag)
                         if d_mad < 0.35 and d_ratio < 0.015:

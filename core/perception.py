@@ -64,20 +64,25 @@ class ScreenPerception:
         return hits[:limit]
 
     def text_lines(self, *, max_lines: int = 80) -> list[str]:
-        out: list[str] = []
-        seen: set[str] = set()
+        rows: list[tuple[int, int, int, str]] = []
         for line in self.ocr_lines:
             t = str(line.get("text") or "").strip()
-            k = t.lower()
-            if t and k not in seen:
-                seen.add(k)
-                out.append(t)
+            rect = line.get("rect") or [0, 0, 0, 0]
+            if t:
+                rows.append((int(rect[1]) // 18, int(rect[0]), 0, t))
         for el in self.elements:
             t = str(el.name or el.value or "").strip()
-            k = t.lower()
-            if t and k not in seen:
-                seen.add(k)
-                out.append(t)
+            if t:
+                rows.append((int(el.top) // 18, int(el.left), 1, t))
+        rows.sort(key=lambda r: (r[0], r[1], r[2]))
+        out: list[str] = []
+        seen: set[str] = set()
+        for _ry, _rx, _prio, t in rows:
+            k = " ".join(t.lower().split())
+            if not k or k in seen:
+                continue
+            seen.add(k)
+            out.append(t)
             if len(out) >= max_lines:
                 break
         return out[:max_lines]
@@ -238,7 +243,7 @@ def perceive(
 
 def read_screen_text(*, max_lines: int = 80, allow_ocr: bool = True) -> dict[str, Any]:
     """Return active window metadata, UIA+OCR lines, and popup/loading flags."""
-    p = perceive(allow_ocr=allow_ocr, fuse_ocr=True, allow_cv=False, capture_image=False, budget_s=1.4)
+    p = perceive(allow_ocr=allow_ocr, fuse_ocr=True, allow_cv=False, capture_image=False, budget_s=2.2)
     return {
         "app": p.app,
         "title": p.title,

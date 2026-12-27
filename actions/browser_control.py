@@ -1722,6 +1722,16 @@ def browser_control(
         _log(player, result)
         return result
 
+    if action in ("enable_remote_debugging", "remote_debugging", "enable_cdp"):
+        from core.app_adapters import _CHROME
+        dres = _CHROME.enable_remote_debugging_desktop()
+        if dres.get("ok"):
+            result = outcome.done("browser_control", action="enable_remote_debugging", **dres)
+        else:
+            result = outcome.failed("browser_control", str(dres.get("error") or "Could not open Chrome remote debugging tab."))
+        _log(player, result)
+        return result
+
     if action == "cdp_status":
         diag = discover_chrome_cdp()
         attached = bool(
@@ -2105,7 +2115,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "cdp_status | go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | dom_snapshot | list_tabs | switch_tab | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
+                "description": "cdp_status | enable_remote_debugging | go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | dom_snapshot | list_tabs | switch_tab | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
             },
             "browser": {
                 "type": "STRING",

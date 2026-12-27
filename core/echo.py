@@ -59,7 +59,7 @@ import numpy as np
 _BAND_EDGES = (200, 400, 700, 1100, 1700, 2600, 3800, 5200, 7000)
 
 _HISTORY_S = 1.5      # how far back an echo could plausibly have been played
-_MIN_LEVEL = 0.06     # below this the mic is room noise; nothing to decide
+_MIN_LEVEL = 0.075    # below this the mic is room noise; nothing to decide
 
 # The threshold is not a tuned constant. It is placed just above essentially ALL
 # the echo this particular room has been seen to produce. Residuals measured on
@@ -75,7 +75,7 @@ _MIN_LEVEL = 0.06     # below this the mic is room noise; nothing to decide
 # quiet setup even a voice whose formants sit close to ours stands clear of the
 # echo, and in a bad one nothing reliably does. The right response to the last
 # row is to say so — not to interrupt at random.
-_MIN_USER = 0.15      # never call anything below this a voice
+_MIN_USER = 0.21      # never call anything below this a voice
 _HEAD_Q = 97          # percentile of observed echo the threshold must clear
 _HEAD_MULT = 1.15     # ...with this much headroom above it
 
@@ -84,7 +84,7 @@ _HEAD_MULT = 1.15     # ...with this much headroom above it
 # so a level test can never be passed. Time can: echo wobbles around its median
 # while a person talking holds above it, so such rooms hold the evidence longer.
 _UNRELIABLE_FLOOR = 0.22
-_BLOCKS_NORMAL = 3    # ~190 ms of sustained speech to barge in fast on "Jarvis"
+_BLOCKS_NORMAL = 3    # ~190 ms of distinct speech before interrupting playback
 _BLOCKS_NOISY = 5     # ~320 ms in reverberant/noisy rooms
 
 _FLOOR_WINDOW = 60    # blocks kept to characterise the room's echo
@@ -421,8 +421,10 @@ def evaluate_mic_frame(
                     update_meter=True,
                     barge_hits=0,
                 )
+            # Withhold streaming unconfirmed blocks while speaking so speaker bleed
+            # never triggers Gemini's server-side VAD into cutting itself off mid-word.
             return MicDecision(
-                stream=bool(full_mic_always),
+                stream=False,
                 interrupt=False,
                 update_meter=True,
                 barge_hits=nxt_hits,

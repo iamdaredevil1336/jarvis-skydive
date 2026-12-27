@@ -655,34 +655,46 @@ class SkydiveFloatingBar(QWidget):
         outer = QVBoxLayout(self)
         outer.setContentsMargins(6, 6, 6, 6)
 
-        frame = QWidget(self)
-        frame.setObjectName("SkydiveBarFrame")
-        frame.setStyleSheet(
-            f"#SkydiveBarFrame {{ background: {C.PANEL}; border: 1px solid {C.BORDER_B}; }}"
+        self._frame = QWidget(self)
+        self._frame.setObjectName("SkydiveBarFrame")
+        self._frame.setStyleSheet(
+            f"#SkydiveBarFrame {{ background: rgba(7, 13, 22, 238); border: 1px solid {C.BORDER_B}; border-radius: 8px; }}"
         )
-        outer.addWidget(frame)
+        outer.addWidget(self._frame)
 
-        col_lay = QVBoxLayout(frame)
-        col_lay.setContentsMargins(8, 4, 8, 4)
-        col_lay.setSpacing(3)
+        col_lay = QVBoxLayout(self._frame)
+        col_lay.setContentsMargins(10, 6, 10, 6)
+        col_lay.setSpacing(5)
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(5)
+        row.setSpacing(6)
 
         self._badge = QLabel("SKYDIVE · OFF")
         self._badge.setFont(px_font(10, QFont.Weight.Bold, spacing=0.8))
         row.addWidget(self._badge)
 
+        self._inline_step = QLabel("Ready")
+        self._inline_step.setFont(px_font(9, QFont.Weight.DemiBold))
+        self._inline_step.setStyleSheet(f"color: {C.TEXT_MED}; padding: 0 6px;")
+        self._inline_step.setMaximumWidth(210)
+        row.addWidget(self._inline_step)
+
         self._share_pill = QLabel("○ SCREEN PRIVATE")
-        self._share_pill.setFont(px_font(9, QFont.Weight.DemiBold, spacing=0.5))
+        self._share_pill.setFont(px_font(8, QFont.Weight.Bold, spacing=0.5))
+        self._share_pill.setToolTip("Shows whether screen frames are actively streaming to AI")
+        row.addWidget(self._share_pill)
 
         self._btn_auto = self._mk_btn("AUTO", lambda: self.mode_requested.emit("auto"))
+        self._btn_auto.setToolTip("Auto mode: Guide for 'how do I' questions, UIA/Drive for actions")
         self._btn_guide = self._mk_btn("GUIDE", lambda: self.mode_requested.emit("guide"))
+        self._btn_guide.setToolTip("Guide mode (Cyan): highlights & notes only — never moves mouse")
         self._btn_bg = self._mk_btn("BG", lambda: self.mode_requested.emit("background"))
-        self._btn_bg.setToolTip("Background UIA (acts without moving your pointer)")
+        self._btn_bg.setToolTip("Background UIA mode: acts via accessibility without moving your pointer")
         self._btn_act = self._mk_btn("DRIVE", lambda: self.mode_requested.emit("act"))
+        self._btn_act.setToolTip("Drive mode (Green): full mouse & keyboard control with green AI cursor")
         self._btn_dry = self._mk_btn("DRY", lambda: self.mode_requested.emit("dry_run"))
+        self._btn_dry.setToolTip("Dry-run mode (Amber): previews planned clicks/keys without acting")
         self._btn_channel = self._mk_btn("VOICE", lambda: self.channel_toggled.emit())
         self._btn_channel.setToolTip("Switch Voice / Text mode in same session  [Ctrl+D]")
         self._btn_vmode = self._mk_btn("CMD", lambda: self.voice_mode_toggled.emit())
@@ -697,13 +709,16 @@ class SkydiveFloatingBar(QWidget):
         self._btn_clear.setToolTip("Clear all on-screen Guide marks")
         self._btn_mic = self._mk_btn("MIC ON", self._emit_mic_toggle)
         self._btn_pause = self._mk_btn("PAUSE", self._emit_pause_toggle)
+        self._btn_pause.setToolTip("Pause / Resume active Skydive task")
         self._btn_stop = self._mk_btn("STOP", lambda: self.stop_requested.emit())
+        self._btn_stop.setToolTip("Emergency stop [2×Esc]: cancel task & release keys/cursor")
         self._details_open = False
         self._btn_more = self._mk_btn("⋯", self._toggle_details)
-        self._btn_more.setToolTip("Expand Skydive mode & telemetry controls")
+        self._btn_more.setToolTip("Expand Skydive modes, speed, color & live telemetry")
 
-        # Ultra-compact Dictation pill: Badge + CMD/DICT + VOICE/TEXT + MIC + STOP + ⋯
+        # Sleek primary top bar: Mode · Step · Share · Pause · CMD/DICT · Voice/Text · Mic · Stop · More
         for b in (
+            self._btn_pause,
             self._btn_vmode,
             self._btn_channel,
             self._btn_mic,
@@ -715,58 +730,55 @@ class SkydiveFloatingBar(QWidget):
 
         self._details_box = QWidget()
         det_lay = QVBoxLayout(self._details_box)
-        det_lay.setContentsMargins(0, 2, 0, 0)
-        det_lay.setSpacing(4)
+        det_lay.setContentsMargins(0, 4, 0, 0)
+        det_lay.setSpacing(5)
 
         det_btns1 = QHBoxLayout()
         det_btns1.setContentsMargins(0, 0, 0, 0)
         det_btns1.setSpacing(5)
-        det_btns1.addWidget(self._share_pill)
+        mode_lbl = QLabel("MODE:")
+        mode_lbl.setFont(px_font(8, QFont.Weight.Bold))
+        mode_lbl.setStyleSheet(f"color: {C.TEXT_DIM};")
+        det_btns1.addWidget(mode_lbl)
         for b in (
             self._btn_act,
             self._btn_auto,
             self._btn_guide,
             self._btn_bg,
             self._btn_dry,
-            self._btn_pause,
         ):
             det_btns1.addWidget(b)
-        det_btns1.addStretch(1)
-        det_lay.addLayout(det_btns1)
-
-        det_btns = QHBoxLayout()
-        det_btns.setContentsMargins(0, 0, 0, 0)
-        det_btns.setSpacing(5)
+        det_btns1.addSpacing(8)
         for b in (
             self._btn_speed,
             self._btn_color,
             self._btn_clear,
             self._btn_preview,
         ):
-            det_btns.addWidget(b)
-        det_btns.addStretch(1)
-        det_lay.addLayout(det_btns)
+            det_btns1.addWidget(b)
+        det_btns1.addStretch(1)
+        det_lay.addLayout(det_btns1)
 
         row2 = QHBoxLayout()
         row2.setContentsMargins(0, 0, 0, 0)
-        row2.setSpacing(8)
+        row2.setSpacing(10)
 
         self._step_lbl = QLabel("STEP: Idle")
         self._step_lbl.setFont(px_font(9, QFont.Weight.DemiBold))
         self._step_lbl.setStyleSheet(f"color: {C.PRI};")
-        self._step_lbl.setMaximumWidth(210)
+        self._step_lbl.setMaximumWidth(300)
         row2.addWidget(self._step_lbl)
 
-        self._transcript_lbl = QLabel("Ready · voice or Ctrl+D text")
+        self._transcript_lbl = QLabel("Ready · say a task or press Ctrl+D to type")
         self._transcript_lbl.setFont(px_font(9))
         self._transcript_lbl.setStyleSheet(f"color: {C.TEXT_MED};")
-        self._transcript_lbl.setMaximumWidth(240)
+        self._transcript_lbl.setMaximumWidth(320)
         row2.addWidget(self._transcript_lbl, 1)
 
-        self._caption = QLabel("2×Esc Stop")
-        self._caption.setFont(px_font(9))
+        self._caption = QLabel("Ctrl+Shift+Space Panel · 2×Esc Stop")
+        self._caption.setFont(px_font(8))
         self._caption.setStyleSheet(f"color: {C.TEXT_DIM};")
-        self._caption.setMaximumWidth(140)
+        self._caption.setMaximumWidth(210)
         row2.addWidget(self._caption)
         det_lay.addLayout(row2)
 
@@ -780,8 +792,8 @@ class SkydiveFloatingBar(QWidget):
         det_lay.addLayout(row3)
 
         self._preview_lbl = QLabel()
-        self._preview_lbl.setFixedSize(160, 90)
-        self._preview_lbl.setStyleSheet(f"background: {C.BG}; border: 1px solid {C.BORDER_B};")
+        self._preview_lbl.setFixedSize(180, 100)
+        self._preview_lbl.setStyleSheet(f"background: {C.BG}; border: 1px solid {C.BORDER_B}; border-radius: 4px;")
         self._preview_lbl.hide()
         det_lay.addWidget(self._preview_lbl)
 
@@ -929,17 +941,24 @@ class SkydiveFloatingBar(QWidget):
             step_disp = (plan_txt[:45] + "...") if len(plan_txt) > 48 else plan_txt
             self._step_lbl.setText(step_disp)
             self._step_lbl.setToolTip("\n".join(f"#{i + 1}: {s}" for i, s in enumerate(dry_steps)))
+            self._inline_step.setText((f"Plan: {dry_steps[0]}"[:32] + "...") if len(f"Plan: {dry_steps[0]}") > 35 else f"Plan: {dry_steps[0]}")
         else:
             if not step and caption:
                 step = caption
             step_disp = (step[:45] + "...") if len(step) > 48 else step
             self._step_lbl.setText(f"STEP: {step_disp}" if step_disp else "STEP: Idle")
             self._step_lbl.setToolTip("")
+            if step_disp:
+                self._inline_step.setText((step_disp[:30] + "...") if len(step_disp) > 33 else step_disp)
+            elif self._active_app:
+                self._inline_step.setText(self._active_app[:28])
+            else:
+                self._inline_step.setText("Paused" if self._paused else "Ready")
         if transcript:
             t_disp = ("..." + transcript[-58:]) if len(transcript) > 61 else transcript
             self._transcript_lbl.setText(t_disp)
         else:
-            self._transcript_lbl.setText("Ready · voice or Ctrl+D text")
+            self._transcript_lbl.setText("Ready · say a task or press Ctrl+D to type")
         self._telemetry_lbl.setText(
             f"APP: {self._active_app or '—'}  |  "
             f"SENS: {(self._perception_source or 'UIA+OCR').upper()}  |  "
@@ -992,18 +1011,21 @@ class SkydiveFloatingBar(QWidget):
             badge_col = C.TEXT_DIM
             badge_txt = "SKYDIVE · OFF"
 
+        self._frame.setStyleSheet(
+            f"#SkydiveBarFrame {{ background: rgba(7, 13, 22, 238); border: 1px solid {badge_col}; border-radius: 8px; }}"
+        )
         self._badge.setText(badge_txt)
         self._badge.setStyleSheet(f"color: {badge_col}; padding-right: 4px;")
         if self._screen_sharing:
             dest = self._stream_target or "MODEL"
             self._share_pill.setText(f"● LIVE → {dest}")
             self._share_pill.setStyleSheet(
-                f"color: {C.ACC2}; border: 1px solid {C.ACC2}; padding: 1px 6px;"
+                f"color: {C.ACC2}; border: 1px solid {C.ACC2}; border-radius: 4px; padding: 1px 6px;"
             )
         else:
             self._share_pill.setText("○ SCREEN PRIVATE")
             self._share_pill.setStyleSheet(
-                f"color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; padding: 1px 6px;"
+                f"color: {C.TEXT_DIM}; border: 1px solid {C.BORDER}; border-radius: 4px; padding: 1px 6px;"
             )
         self._btn_pause.setText("RESUME" if self._paused else "PAUSE")
         is_text = self._input_channel == "text"

@@ -424,26 +424,202 @@ class ChromeAdapter:
         if not foc.get("ok"):
             return foc
         hwnd = int(foc.get("hwnd") or 0)
-        tgt = str(target or "").strip()
-        if tgt:
-            sw = self.switch_tab(tgt)
-            if not sw.get("ok"):
-                return {"ok": False, "backend": "chrome_desktop", "error": sw.get("error") or f"Could not find Chrome tab matching {tgt!r}."}
-            time.sleep(0.12)
-        pre_title = _chrome_title(hwnd)
-        ctrl = _ctrl_begin(settle_s=0.5)
-        try:
-            r = screenact.press("ctrl+w")
-            time.sleep(0.28)
-        finally:
-            _ctrl_end(ctrl)
-        post_title = _chrome_title(hwnd)
+        tgt = str(target if target is not None else "").strip()
+        low = tgt.lower()
+
+        def _ctrl_w_once(target_hwnd: int) -> tuple[bool, str, str, bool]:
+            pre_t = _chrome_title(target_hwnd)
+            ctrl = _ctrl_begin(settle_s=0.5)
+            try:
+                r = screenact.press("ctrl+w")
+                time.sleep(0.26)
+            finally:
+                _ctrl_end(ctrl)
+            post_t = _chrome_title(target_hwnd)
+            win_gone = not any(w[0] == target_hwnd for w in _find_chrome_windows())
+            changed = bool(win_gone or not pre_t or post_t != pre_t)
+            return bool(getattr(r, "ok", False)), pre_t, post_t, changed
+
+        if low in ("", "current", "this", "active", "tab", "this tab", "current tab", "close"):
+            ok, pre_title, post_title, changed = _ctrl_w_once(hwnd)
+            return {
+                "ok": ok,
+                "backend": "chrome_desktop",
+                "closed_tab": pre_title or "current",
+                "title": post_title,
+                "verified": changed,
+            }
+
+        if low == "all":
+            dres = self.close_desktop()
+            return {
+                "ok": bool(dres.get("ok")),
+                "backend": "chrome_desktop",
+                "closed_tab": "all",
+                "verified": bool(dres.get("verified", dres.get("ok"))),
+                "error": dres.get("error", ""),
+            }
+
+        if low == "last":
+            ctrl = _ctrl_begin(settle_s=0.4)
+            try:
+                screenact.press("ctrl+9")
+                time.sleep(0.14)
+            finally:
+                _ctrl_end(ctrl)
+            ok, pre_title, post_title, changed = _ctrl_w_once(hwnd)
+            return {
+                "ok": ok,
+                "backend": "chrome_desktop",
+                "closed_tab": pre_title or "last",
+                "title": post_title,
+                "verified": changed,
+            }
+
+        if low in ("others", "other", "left", "right"):
+            tabs_info = self.list_tabs()
+            tabs = tabs_info.get("tabs") or []
+            cur_idx = next((i for i, t in enumerate(tabs) if t.get("active")), 0) if tabs else 0
+            if low in ("others", "other"):
+                n_close = max(0, len(tabs) - 1) if tabs else 0
+                step_combo = "ctrl+tab"
+            elif low == "right":
+                n_close = max(0, len(tabs) - 1 - cur_idx) if tabs else 1
+                step_combo = "ctrl+tab"
+            else:  # left
+                n_close = cur_idx if tabs else 1
+                step_combo = "ctrl+shift+tab"
+            if n_close <= 0:
+                return {"ok": True, "backend": "chrome_desktop", "closed_tab": 0, "title": _chrome_title(hwnd), "verified": True}
+            closed_cnt = 0
+            for _ in range(min(n_close, 12)):
+                ctrl = _ctrl_begin(settle_s=0.35)
+                try:
+                    screenact.press(step_combo)
+                    time.sleep(0.10)
+                finally:
+                    _ctrl_end(ctrl)
+                ok_i, _pre_i, _post_i, chg_i = _ctrl_w_once(hwnd)
+                if ok_i and chg_i:
+                    closed_cnt += 1
+            return {
+                "ok": closed_cnt > 0,
+                "backend": "chrome_desktop",
+                "closed_tab": f"{low} ({closed_cnt})",
+                "title": _chrome_title(hwnd),
+                "verified": closed_cnt > 0,
+                "error": "" if closed_cnt > 0 else f"Could not close Chrome tabs ({low}).",
+            }
+
+        if low.startswith("index:"):
+            tgt = tgt.split(":", 1)[1].strip()
+        elif low.startswith("title:"):
+            tgt = tgt.split(":", 1)[1].strip()
+
+        sw = self.switch_tab(tgt)
+        if not sw.get("ok"):
+            return {"ok": False, "backend": "chrome_desktop", "error": sw.get("error") or f"Could not find Chrome tab matching {tgt!r}."}
+        hwnd_after = int(sw.get("hwnd") or hwnd)
+        time.sleep(0.14)
+        ok, pre_title, post_title, changed = _ctrl_w_once(hwnd_after)
         return {
-            "ok": bool(getattr(r, "ok", False)),
+            "ok": ok,
             "backend": "chrome_desktop",
             "closed_tab": tgt or pre_title,
             "title": post_title,
-            "verified": bool(not pre_title or post_title != pre_title),
+            "verified": changed,
+        }
+
+    def enable_remote_debugging_desktop(self) -> dict[str, Any]:
+        """Open `chrome://inspect/#remote-debugging` in normal Chrome and toggle remote debugging if off."""
+        from actions.browser_control import discover_chrome_cdp
+        from core import screenact, screenview
+
+        diag0 = discover_chrome_cdp()
+        if diag0.get("ok"):
+            return {
+                "ok": True,
+                "already_enabled": True,
+                "cdp_active": True,
+                "backend": "cdp",
+                "endpoints": diag0.get("endpoints", []),
+                "detail": diag0.get("diagnostic", "Chrome remote debugging is already enabled."),
+            }
+
+        nav = self.new_tab_desktop("chrome://inspect/#remote-debugging")
+        if not nav.get("ok"):
+            return {"ok": False, "cdp_active": False, "error": nav.get("error") or "Could not open chrome://inspect/#remote-debugging."}
+
+        hwnd = int(nav.get("hwnd") or 0)
+        rect = nav.get("rect")
+        time.sleep(0.9)
+
+        toggled = False
+        toggle_label = ""
+        try:
+            view = screenview.look(budget_s=2.0, allow_ocr=True, fuse_ocr=True)
+            candidates = []
+            for query in ("allow remote debugging", "remote debugging", "discover usb devices", "enable", "turn on"):
+                found = view.find(query, interactable_only=False, limit=6)
+                for el in found:
+                    cx, cy = _el_center(el)
+                    if _rect_contains(rect, cx, cy) and (not rect or cy > (rect[1] + 110)):
+                        candidates.append(el)
+            # Prefer real checkbox / toggle / button controls inside viewport
+            candidates.sort(
+                key=lambda e: (
+                    0 if str(getattr(e, "role", "") or "").lower() in ("checkbox", "switch", "toggle", "button") else 1,
+                    _el_center(e)[1],
+                )
+            )
+            for el in candidates:
+                nm = str(getattr(el, "name", "") or "").lower()
+                if any(bad in nm for bad in ("close", "reload", "address", "search", "devices", "inspect#")):
+                    continue
+                if bool(getattr(el, "selected", False)) or str(getattr(el, "value", "") or "").lower() in ("true", "checked", "on", "1"):
+                    toggle_label = str(getattr(el, "name", "") or "Remote debugging")
+                    break
+                tx, ty = _el_center(el)
+                _notify_ai_cursor(tx, ty, label="Enable Remote Debug", duration_ms=180)
+                ctrl = _ctrl_begin(settle_s=0.6)
+                try:
+                    r = screenact.click(el, verify=False, expect_process="chrome.exe")
+                    time.sleep(0.65)
+                finally:
+                    _ctrl_end(ctrl, (tx, ty))
+                if getattr(r, "ok", False):
+                    toggled = True
+                    toggle_label = str(getattr(el, "name", "") or "Remote debugging toggle")
+                    break
+        except Exception:
+            pass
+
+        diag1 = discover_chrome_cdp()
+        cdp_now = bool(diag1.get("ok"))
+        if cdp_now:
+            return {
+                "ok": True,
+                "cdp_active": True,
+                "toggled": toggled,
+                "toggle_label": toggle_label,
+                "backend": "chrome_desktop",
+                "endpoints": diag1.get("endpoints", []),
+                "title": _chrome_title(hwnd),
+                "verified": True,
+            }
+        return {
+            "ok": True,
+            "cdp_active": False,
+            "tab_opened": True,
+            "toggled": toggled,
+            "toggle_label": toggle_label,
+            "backend": "chrome_desktop",
+            "title": _chrome_title(hwnd),
+            "verified": False,
+            "detail": (
+                "Opened chrome://inspect/#remote-debugging in Chrome, but Chrome's security switch "
+                "needs you to click Allow / Discover checkbox inside the opened tab before CDP attaches."
+            ),
         }
 
     def nav_shortcut_desktop(self, cmd: str) -> dict[str, Any]:
@@ -715,9 +891,9 @@ class ChromeAdapter:
             try:
                 from core import screenview
                 top_hwnd, top_title, top_rect = wins[0]
-                view = screenview.look(budget_s=0.9, allow_ocr=False)
+                view = screenview.look(budget_s=1.2, allow_ocr=False)
                 tab_top = top_rect[1] if top_rect else 0
-                tab_bot = (tab_top + 76) if top_rect else 76
+                tab_bot = (tab_top + 125) if top_rect else 125
                 tab_els = [
                     e for e in (getattr(view, "elements", []) or [])
                     if str(getattr(e, "role", "") or "").lower() in ("tab", "tabitem", "tab_item")
@@ -752,34 +928,52 @@ class ChromeAdapter:
                 return {"ok": f"status={outcome.DONE}" in str(res), "detail": str(res)}
             except Exception as exc:
                 return {"ok": False, "error": str(exc)}
-        # Desktop fallback: Ctrl+1..8 for numeric index, or focus matching window title
+        # Desktop fallback: Ctrl+1..8 for numeric index, Chrome window match, or tab-strip UIA+OCR click
         from core import screenact
 
         foc = self.focus_or_launch(launch_if_closed=False)
         if not foc.get("ok"):
             return foc
+        hwnd = int(foc.get("hwnd") or 0)
         raw = str(target or "").strip()
         if raw.isdigit():
             idx = int(raw)
-            if 1 <= idx <= 8:
+            key_num = 1 if idx == 0 else idx
+            if 1 <= key_num <= 8:
                 ctrl = _ctrl_begin(settle_s=0.4)
                 try:
-                    screenact.press(f"ctrl+{idx}")
+                    screenact.press(f"ctrl+{key_num}")
                     time.sleep(0.2)
                 finally:
                     _ctrl_end(ctrl)
-                return {"ok": True, "backend": "chrome_desktop", "title": _chrome_title(int(foc.get("hwnd") or 0))}
+                return {"ok": True, "backend": "chrome_desktop", "hwnd": hwnd, "title": _chrome_title(hwnd)}
         if raw:
+            low_raw = raw.lower()
+            # 1) Check ALL open Chrome windows first (e.g. target tab is in window #2)
+            wins = _find_chrome_windows()
+            for w_hwnd, w_title, _w_rect in wins:
+                if low_raw in (w_title or "").lower():
+                    if hasattr(screenact, "_win_focus_hwnd"):
+                        screenact._win_focus_hwnd(w_hwnd)
+                        time.sleep(0.18)
+                    return {"ok": True, "backend": "chrome_desktop", "hwnd": w_hwnd, "tab": raw, "title": _chrome_title(w_hwnd) or w_title}
+
+            # 2) Search inside top Chrome tab strip (0..125px from window top) via UIA+OCR
             try:
                 from core import screenview
-                view = screenview.look(budget_s=1.2, allow_ocr=True, fuse_ocr=True)
+                view = screenview.look(budget_s=1.4, allow_ocr=True, fuse_ocr=True)
                 rect = foc.get("rect")
                 tab_top = rect[1] if rect else 0
-                tab_bot = (tab_top + 68) if rect else 68
-                candidates = view.find(raw, roles=("tab", "button", "text"), limit=8) or view.find(raw, interactable_only=False, limit=8)
+                tab_bot = (tab_top + 125) if rect else 125
+                candidates = (
+                    view.find(raw, roles=("tab", "tabitem", "tab_item", "button", "text"), limit=12)
+                    or view.find(raw, interactable_only=False, limit=12)
+                )
                 tab_hits = [
                     e for e in candidates
-                    if _rect_contains(rect, *_el_center(e)) and tab_top <= _el_center(e)[1] <= tab_bot
+                    if _rect_contains(rect, *_el_center(e))
+                    and tab_top <= _el_center(e)[1] <= tab_bot
+                    and "close" not in str(getattr(e, "name", "") or "").lower()
                 ]
                 if tab_hits:
                     chosen = tab_hits[0]
@@ -792,13 +986,10 @@ class ChromeAdapter:
                     finally:
                         _ctrl_end(ctrl, (tx, ty))
                     if getattr(r, "ok", False):
-                        return {"ok": True, "backend": "chrome_desktop", "tab": raw, "title": _chrome_title(int(foc.get("hwnd") or 0))}
+                        return {"ok": True, "backend": "chrome_desktop", "hwnd": hwnd, "tab": raw, "title": _chrome_title(hwnd)}
             except Exception:
                 pass
-            res = self.smart_click_desktop(raw, content_only=False)
-            if res.get("ok"):
-                return res
-        return {"ok": False, "error": err or f"Could not switch to tab {target!r}."}
+        return {"ok": False, "error": err or f"Could not switch to Chrome tab {target!r}."}
 
     def close_desktop(self, *, timeout_s: float = 5.0) -> dict[str, Any]:
         """Politely close all open Normal Chrome windows via WM_CLOSE and verify they closed."""

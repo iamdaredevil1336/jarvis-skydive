@@ -123,16 +123,19 @@ def _capture_screen() -> tuple[bytes, str]:
         if _PIL and mask_own_windows is not None:
             try:
                 img = PIL.Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
+                scale_f = max(0.1, float(screenview.scale_factor() or 1.0))
                 if mon_log is None:
-                    mon_log = active_monitor_logical_rect()
-                px_per_log = float(shot.size[0]) / float(max(1, target["width"])) * float(screenview.scale_factor() or 1.0)
-                mon_d = {
-                    "left": int(target["left"] / max(0.1, float(screenview.scale_factor() or 1.0))),
-                    "top": int(target["top"] / max(0.1, float(screenview.scale_factor() or 1.0))),
-                    "width": max(1, int(target["width"] / max(0.1, float(screenview.scale_factor() or 1.0)))),
-                    "height": max(1, int(target["height"] / max(0.1, float(screenview.scale_factor() or 1.0)))),
-                }
-                img, _ = mask_own_windows(img, mon_d, px_per_logical=float(screenview.scale_factor() or 1.0), own_rects=screenview.own_window_rects())
+                    mon_d = {
+                        "left": int(round(target["left"] / scale_f)),
+                        "top": int(round(target["top"] / scale_f)),
+                        "width": max(1, int(round(target["width"] / scale_f))),
+                        "height": max(1, int(round(target["height"] / scale_f))),
+                    }
+                    px_per_log = float(shot.size[0]) / float(mon_d["width"])
+                else:
+                    mon_d = {"left": mon_log[0], "top": mon_log[1], "width": mon_log[2], "height": mon_log[3]}
+                    px_per_log = float(shot.size[0]) / float(max(1, mon_log[2]))
+                img, _ = mask_own_windows(img, mon_d, px_per_logical=px_per_log, own_rects=screenview.own_window_rects())
                 img.thumbnail((_IMG_MAX_W, _IMG_MAX_H), PIL.Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
                 img.save(buf, format="JPEG", quality=_JPEG_Q, optimize=False)

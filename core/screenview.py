@@ -1729,9 +1729,9 @@ def _scan_ocr(monitor: dict, deadline: float) -> list[Element]:
             "no OCR engine is installed; install rapidocr-onnxruntime to read "
             "surfaces that expose no accessibility information"
         )
-    if was_cold:
-        # First ONNX runtime model load must not starve the actual inference step.
-        deadline = max(deadline, time.monotonic() + 2.5)
+    # Guarantee enough runtime for WinRT/ONNX inference after worker startup
+    # so cold initialization never aborts OCR before it runs.
+    deadline = max(deadline, time.monotonic() + (4.5 if was_cold else 1.8))
     if not (_HAS_MSS and _HAS_PIL):
         raise RuntimeError("screen capture needs mss and pillow")
 
