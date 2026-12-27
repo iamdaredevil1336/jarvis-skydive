@@ -727,7 +727,30 @@ def sleep_display():
     if _OS == "Windows":
         try:
             import ctypes
-            ctypes.windll.user32.SendMessageW(0xFFFF, 0x0112, 0xF170, 2)
+            from ctypes import wintypes
+
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.SendMessageTimeoutW.argtypes = [
+                wintypes.HWND,
+                wintypes.UINT,
+                wintypes.WPARAM,
+                wintypes.LPARAM,
+                wintypes.UINT,
+                wintypes.UINT,
+                ctypes.POINTER(ctypes.c_size_t),
+            ]
+            u32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
+            res = ctypes.c_size_t(0)
+            # SMTO_ABORTIFHUNG (0x0002) with 1s timeout prevents broadcast deadlocks on hung apps.
+            u32.SendMessageTimeoutW(
+                wintypes.HWND(0xFFFF),
+                0x0112,
+                0xF170,
+                2,
+                0x0002,
+                1000,
+                ctypes.byref(res),
+            )
         except Exception as e:
             print(f"[Settings] sleep_display failed: {e}")
     elif _OS == "Darwin":

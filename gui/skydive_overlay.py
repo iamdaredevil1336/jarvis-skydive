@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import ctypes
 import sys
+import threading
 import time
 import uuid
 
@@ -37,6 +38,33 @@ from gui.style import chamfer, px_font, with_alpha
 from gui.theme import C, qcol
 
 _WDA_EXCLUDEFROMCAPTURE = 0x00000011
+_USER32_LOCK = threading.Lock()
+_USER32_DLL = None
+
+
+def _win_user32():
+    """Return user32 with explicit 64-bit argtypes/restypes for overlay HWND calls."""
+    global _USER32_DLL
+    with _USER32_LOCK:
+        if _USER32_DLL is not None:
+            return _USER32_DLL
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.SetWindowDisplayAffinity.argtypes = [wintypes.HWND, wintypes.DWORD]
+        u32.SetWindowDisplayAffinity.restype = wintypes.BOOL
+        for fname in ("GetWindowLongPtrW", "GetWindowLongW"):
+            fn = getattr(u32, fname, None)
+            if fn is not None:
+                fn.argtypes = [wintypes.HWND, ctypes.c_int]
+                fn.restype = ctypes.c_ssize_t
+        for fname in ("SetWindowLongPtrW", "SetWindowLongW"):
+            fn = getattr(u32, fname, None)
+            if fn is not None:
+                fn.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_ssize_t]
+                fn.restype = ctypes.c_ssize_t
+        _USER32_DLL = u32
+        return _USER32_DLL
 
 
 def apply_exclude_from_capture(widget: QWidget) -> bool:
@@ -46,7 +74,7 @@ def apply_exclude_from_capture(widget: QWidget) -> bool:
     try:
         hwnd = int(widget.winId())
         if hwnd:
-            return bool(ctypes.windll.user32.SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE))
+            return bool(_win_user32().SetWindowDisplayAffinity(hwnd, _WDA_EXCLUDEFROMCAPTURE))
     except Exception:
         pass
     return False
@@ -64,7 +92,7 @@ def apply_no_activate(widget: QWidget, enable: bool = True) -> bool:
         hwnd = int(widget.winId())
         if not hwnd:
             return False
-        user32 = ctypes.windll.user32
+        user32 = _win_user32()
         get_long = getattr(user32, "GetWindowLongPtrW", user32.GetWindowLongW)
         set_long = getattr(user32, "SetWindowLongPtrW", user32.SetWindowLongW)
         style = int(get_long(hwnd, _GWL_EXSTYLE))

@@ -48,8 +48,8 @@ from .base import DEFAULT_CAPS, Field, FunctionCall
 # order it the other way, which is exactly why it gets shipped broken — it works
 # on the developer's machine.
 # Spare Gemini models, fastest first, for when the chosen one is out of quota.
-_GEMINI_SPARES = ("gemini-3.1-flash-lite", "gemini-3.5-flash", "gemini-3-flash-preview",
-                  "gemini-flash-lite-latest")
+_GEMINI_SPARES = ("gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash",
+                  "gemini-4-hydrogen", "gemini-flash-lite-latest")
 _gemini_rest: dict[str, float] = {}     # model -> monotonic time it may be tried again
 
 PRESETS: dict[str, str] = {
@@ -134,7 +134,7 @@ CATALOG = (
     {"id": "gemini",     "label": "Google Gemini",
      "note": "cloud · leave the key empty to use your Gemini key", "local": False,
      "values": {"base_url": PRESETS["Google Gemini"], **_CLOUD,
-                "model": "gemini-3.5-flash"}},
+                "model": "gemini-4-hydrogen"}},
     {"id": "minimax",    "label": "MiniMax",
      "note": "cloud · needs a key", "local": False,
      "values": {"base_url": PRESETS["MiniMax"], **_CLOUD,

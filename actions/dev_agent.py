@@ -3,6 +3,7 @@ import sys
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import threading
 import time
@@ -305,11 +306,14 @@ def _open_vscode(project_dir: Path) -> bool:
     ]
     for cmd in vscode_candidates:
         try:
+            exe = shutil.which(cmd) or (cmd if Path(cmd).is_file() else None)
+            if not exe:
+                continue
             subprocess.Popen(
-                [cmd, str(project_dir)],
-                shell=True,
+                [exe, str(project_dir)],
+                shell=False,
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL
+                stderr=subprocess.DEVNULL,
             )
             time.sleep(1.5)
             print(f"[DevAgent] 💻 VSCode opened: {project_dir}")
@@ -321,7 +325,13 @@ def _open_vscode(project_dir: Path) -> bool:
 def _run_project(run_command: str, project_dir: Path, timeout: int = 30) -> str:
     print(f"[DevAgent] 🚀 Running: {run_command}")
     try:
-        parts = run_command.split()
+        raw_parts = shlex.split(run_command, posix=(sys.platform != "win32"))
+        parts = [
+            (p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p)
+            for p in raw_parts
+        ]
+        if not parts:
+            return "Run error: empty command"
         if parts[0].lower() == "python":
             parts[0] = sys.executable
 

@@ -1972,7 +1972,7 @@ class JarvisLive:
                 response={"result": "ok", "silent": True}
             )
 
-        loop   = asyncio.get_event_loop()
+        loop   = asyncio.get_running_loop()
         result = "Done."
 
         try:
@@ -2317,7 +2317,7 @@ class JarvisLive:
         from core.echo import evaluate_mic_frame
 
         print("[JARVIS] 🎤 Mic started (full continuous access active)")
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
 
         def callback(indata, frames, time_info, status):
             with self._speaking_lock:
@@ -2837,7 +2837,7 @@ class JarvisLive:
         extra     = str(options.get("extra") or "").strip()
 
         # Start fetching news immediately — runs in parallel while phase 1 plays
-        loop = asyncio.get_event_loop()
+        loop = asyncio.get_running_loop()
         news_future = (loop.run_in_executor(None, _fetch_news_sync, topic)
                        if want_news else None)
 
@@ -3280,7 +3280,7 @@ class JarvisLive:
             await engine.close()
 
     async def run(self):
-        self._loop = asyncio.get_event_loop()
+        self._loop = asyncio.get_running_loop()
         self._reconnect_event = asyncio.Event()
         self._live_send_lock = asyncio.Lock()
 

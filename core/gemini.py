@@ -167,16 +167,17 @@ PROVIDER_PREFIX = "prov:"
 # created before their retirement can still use them.
 _LADDERS = {
     FAST: ("gemini-3.5-flash-lite", "gemini-flash-lite-latest", LIVE,
-           "gemini-3.6-flash", "gemini-3.8-flash", "gemini-flash-latest",
-           "gemini-3.1-flash-lite", "gemini-3-flash-preview"),
-    SMART: ("gemini-3.5-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash",
-            "gemini-flash-lite-latest", LIVE, "gemini-flash-latest",
-            "gemini-3.7-flash", "gemini-3.1-flash-lite", "gemini-3-flash-preview"),
+           "gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.8-flash",
+           "gemini-flash-latest", "gemini-3.1-flash-lite", "gemini-3-flash-preview"),
+    SMART: ("gemini-3.5-flash-lite", "gemini-4-hydrogen", "gemini-3.8-flash",
+            "gemini-3.6-flash", "gemini-flash-lite-latest", LIVE,
+            "gemini-flash-latest", "gemini-3.7-flash", "gemini-3.1-flash-lite",
+            "gemini-3-flash-preview"),
     # Grounded search needs response.candidates[...].grounding_metadata, which a
     # Live turn does not produce. REST only, and it says so rather than silently
     # returning an answer with no sources behind it.
-    SEARCH: ("gemini-3.6-flash", "gemini-3.8-flash", "gemini-3.5-flash-lite",
-             "gemini-flash-latest"),
+    SEARCH: ("gemini-4-hydrogen", "gemini-3.6-flash", "gemini-3.8-flash",
+             "gemini-3.5-flash-lite", "gemini-flash-latest"),
 }
 
 LIVE_MODELS = (

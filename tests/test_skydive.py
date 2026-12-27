@@ -3659,6 +3659,51 @@ class Phase6RegressionTests(unittest.TestCase):
         asyncio.run(_drive_vad())
         self.assertEqual(len(flushes), 1)
 
+    def test_win32_ctypes_typing_dev_agent_launcher_and_gemini4_models(self):
+        from actions import dev_agent
+        from core import gemini
+        from providers import llm_openai
+
+        # 1) Typed 64-bit Win32 HWND argtypes on overlay & hook helpers
+        if sys.platform == "win32":
+            from ctypes import wintypes
+            from gui import skydive_overlay
+
+            u32 = skydive_overlay._win_user32()
+            self.assertEqual(list(u32.SetWindowDisplayAffinity.argtypes), [wintypes.HWND, wintypes.DWORD])
+
+        # 2) dev_agent._open_vscode launches without shell=True and preserves project_dir
+        popens = []
+        with mock.patch("actions.dev_agent.shutil.which", return_value="C:\\VSCode\\code.exe"), \
+             mock.patch("actions.dev_agent.subprocess.Popen", side_effect=lambda *a, **kw: popens.append((a, kw)) or mock.MagicMock()), \
+             mock.patch("actions.dev_agent.time.sleep"):
+            ok_vsc = dev_agent._open_vscode(Path("C:/Projects/My App"))
+        self.assertTrue(ok_vsc)
+        self.assertEqual(len(popens), 1)
+        self.assertEqual(popens[0][0][0], ["C:\\VSCode\\code.exe", str(Path("C:/Projects/My App"))])
+        self.assertFalse(popens[0][1].get("shell"))
+
+        # _run_project preserves quoted paths/args via shlex
+        runs = []
+        with mock.patch("actions.dev_agent.subprocess.run", side_effect=lambda *a, **kw: (runs.append(a[0]), mock.MagicMock(returncode=0, stdout="ok", stderr=""))[1]):
+            res_run = dev_agent._run_project('python "my app/main.py" --flag "hello world"', Path("."))
+        self.assertIn("ok", res_run)
+        self.assertEqual(runs[0][0], sys.executable)
+        self.assertEqual(runs[0][1], "my app/main.py")
+        self.assertEqual(runs[0][3], "hello world")
+
+        # 3) Gemini 4 Hydrogen (Free Tier GA) included in ladders & OpenAI preset without retired 3.5-flash default
+        self.assertIn("gemini-4-hydrogen", gemini._LADDERS[gemini.SMART])
+        self.assertIn("gemini-4-hydrogen", gemini._LADDERS[gemini.FAST])
+        self.assertIn("gemini-4-hydrogen", gemini._LADDERS[gemini.SEARCH])
+        self.assertNotIn("gemini-3.5-flash", llm_openai._GEMINI_SPARES)
+        gem_entry = next(c for c in llm_openai.CATALOG if c["id"] == "gemini")
+        self.assertEqual(gem_entry["values"]["model"], "gemini-4-hydrogen")
+
+        san = gemini.sanitize_rest_config({"temperature": 0.7, "max_output_tokens": 128}, "gemini-4-hydrogen")
+        self.assertNotIn("temperature", san)
+        self.assertIn("automatic_function_calling", san)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

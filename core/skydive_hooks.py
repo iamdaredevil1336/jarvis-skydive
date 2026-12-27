@@ -150,6 +150,23 @@ class TakeoverMonitor:
             return False
 
 
+def _post_thread_message(tid: int, msg: int, wparam: int = 0, lparam: int = 0) -> bool:
+    """Typed PostThreadMessageW wrapper avoiding 64-bit WPARAM/LPARAM truncation."""
+    if sys.platform != "win32" or not tid:
+        return False
+    try:
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        u32.PostThreadMessageW.argtypes = [
+            wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+        ]
+        u32.PostThreadMessageW.restype = wintypes.BOOL
+        return bool(u32.PostThreadMessageW(int(tid), int(msg), int(wparam), int(lparam)))
+    except Exception:
+        return False
+
+
 class Win32LowLevelHook:
     """Runs listen-only WH_KEYBOARD_LL + WH_MOUSE_LL on a dedicated Win32 message thread."""
 
@@ -177,10 +194,7 @@ class Win32LowLevelHook:
         self._want_mouse_watch = want
         tid = self._thread_id
         if sys.platform == "win32" and tid and self._active:
-            try:
-                ctypes.windll.user32.PostThreadMessageW(tid, _WM_MOUSE_TOGGLE, 1 if want else 0, 0)
-            except Exception:
-                pass
+            _post_thread_message(tid, _WM_MOUSE_TOGGLE, 1 if want else 0, 0)
 
     def start(self) -> bool:
         if sys.platform != "win32":
@@ -197,10 +211,7 @@ class Win32LowLevelHook:
         self._stop = True
         tid = self._thread_id
         if sys.platform == "win32" and tid:
-            try:
-                ctypes.windll.user32.PostThreadMessageW(tid, _WM_QUIT, 0, 0)
-            except Exception:
-                pass
+            _post_thread_message(tid, _WM_QUIT, 0, 0)
         t, self._thread = self._thread, None
         if t is not None and t.is_alive():
             t.join(timeout=1.0)
