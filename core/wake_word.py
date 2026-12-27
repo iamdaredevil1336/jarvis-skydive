@@ -21,6 +21,7 @@ import queue
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -243,3 +244,144 @@ class WakeWordDetector:
                 self._queue.get_nowait()
         except Exception:
             pass
+
+
+class ClapDetector:
+    """Offline pure-NumPy double-clap detector for hands-free waking.
+
+    Designed for real-time 16 kHz mono int16 mic chunks (`CHUNK_SIZE = 1024`).
+    Detects two impulsive, broadband high-frequency hand-clap bursts separated
+    by `min_gap_s..max_gap_s` seconds while rejecting steady tones, background
+    fan noise, music chords, single bumps, and sustained speech.
+    """
+
+    def __init__(
+        self,
+        on_detect: Callable[[], None],
+        *,
+        sample_rate: int = SAMPLE_RATE,
+        min_peak: float = 0.14,
+        crest_threshold: float = 2.8,
+        ambient_ratio: float = 4.2,
+        hf_ratio_min: float = 0.35,
+        min_gap_s: float = 0.12,
+        max_gap_s: float = 0.85,
+        cooldown_s: float = 1.5,
+        logger: Callable[[str], None] = print,
+    ):
+        self._on_detect = on_detect
+        self._sample_rate = max(8000, int(sample_rate))
+        self._min_peak = float(min_peak)
+        self._crest_threshold = float(crest_threshold)
+        self._ambient_ratio = float(ambient_ratio)
+        self._hf_ratio_min = float(hf_ratio_min)
+        self._min_gap_s = float(min_gap_s)
+        self._max_gap_s = float(max_gap_s)
+        self._cooldown_s = float(cooldown_s)
+        self._logger = logger
+
+        self._lock = threading.Lock()
+        self._ambient_rms = 0.01
+        self._sample_pos = 0
+        self._first_clap_t: float | None = None
+        self._last_spike_t: float = -10.0
+        self._cooldown_until: float = -10.0
+        self._sustained_loud = 0
+
+    def reset(self) -> None:
+        """Clear pending clap state and reset post-wake cooldown safely."""
+        with self._lock:
+            self._first_clap_t = None
+            self._last_spike_t = -10.0
+            self._sustained_loud = 0
+            self._cooldown_until = (self._sample_pos / float(self._sample_rate)) + 0.35
+
+    def _analyze_window(self, w) -> bool:
+        """Evaluate a 1-D float32 [-1.0, 1.0] block; return True if double-clap completes."""
+        import numpy as np
+
+        n = len(w)
+        if n < 32:
+            return False
+
+        self._sample_pos += n
+        t = self._sample_pos / float(self._sample_rate)
+        if t < self._cooldown_until:
+            return False
+
+        rms = float(np.sqrt(np.mean(w * w)))
+        peak = float(np.max(np.abs(w)))
+        crest = peak / max(rms, 1e-5)
+        diff_rms = float(np.sqrt(np.mean(np.diff(w) ** 2)))
+        hf_ratio = diff_rms / max(rms, 1e-5)
+
+        ambient_gate = max(self._min_peak, self._ambient_rms * self._ambient_ratio)
+        is_clap = (
+            peak >= ambient_gate
+            and crest >= self._crest_threshold
+            and hf_ratio >= self._hf_ratio_min
+        )
+
+        # Invalidate a candidate first clap if loud audio stays sustained across
+        # multiple consecutive blocks (speech/music/laughter rather than a crisp clap).
+        sustained_gate = max(0.08, self._ambient_rms * 3.0)
+        if (not is_clap) and rms >= sustained_gate:
+            self._sustained_loud += 1
+            if self._sustained_loud >= 2:
+                self._first_clap_t = None
+        else:
+            self._sustained_loud = 0
+
+        if not is_clap:
+            alpha = 0.08 if rms > self._ambient_rms else 0.12
+            self._ambient_rms = (1.0 - alpha) * self._ambient_rms + alpha * rms
+            if self._first_clap_t is not None and (t - self._first_clap_t) > self._max_gap_s:
+                self._first_clap_t = None
+            return False
+
+        # Refractory window ignores echoes/reverb tails of the same clap.
+        if (t - self._last_spike_t) < self._min_gap_s:
+            return False
+        self._last_spike_t = t
+
+        if self._first_clap_t is None:
+            self._first_clap_t = t
+            return False
+
+        gap = t - self._first_clap_t
+        if self._min_gap_s <= gap <= self._max_gap_s:
+            self._first_clap_t = None
+            self._cooldown_until = t + self._cooldown_s
+            return True
+
+        # Gap was outside window (expired) — treat this clap as the new first clap.
+        self._first_clap_t = t
+        return False
+
+    def feed(self, frame_int16) -> bool:
+        """Process a 16 kHz PCM int16 block; invokes `on_detect` on double-clap."""
+        try:
+            import numpy as np
+            arr = np.asarray(frame_int16)
+            if arr.ndim > 1:
+                arr = arr[:, 0]
+            w_all = arr.astype(np.float32, copy=False) / 32768.0
+        except Exception:
+            return False
+
+        triggered = False
+        # Process large buffers in ~64 ms chunks so sample clock advances cleanly.
+        step = max(256, int(round(self._sample_rate * 0.064)))
+        with self._lock:
+            for start in range(0, len(w_all), step):
+                if self._analyze_window(w_all[start : start + step]):
+                    triggered = True
+                    break
+
+        if triggered:
+            try:
+                self._logger("Double-clap detected.")
+                self._on_detect()
+            except Exception as exc:
+                self._logger(f"Clap wake: on_detect error — {exc}")
+        return triggered

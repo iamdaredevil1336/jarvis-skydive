@@ -159,6 +159,7 @@ class MainWindow(QMainWindow):
         self.get_plugin_settings = None # callable: () -> list[dict] settings schemas, set by JarvisLive
         self.on_wake_toggle    = None   # callable: (enable: bool) -> str, set by JarvisLive
         self.on_wake_manual    = None   # callable: () -> None — manual sleep/wake
+        self.on_clap_toggle    = None   # callable: (enable: bool) -> bool, set by JarvisLive
         self.on_push_to_talk   = None   # callable: (enable: bool) -> str scope
         self.ptt_hold          = None   # callable: (held: bool) -> None — windowed chord
         self.wake_get_state    = None   # callable: () -> dict {enabled, awake, ready}
@@ -1748,11 +1749,15 @@ class MainWindow(QMainWindow):
 
         self._wake_btn = _row(QPushButton())
         self._wake_btn.clicked.connect(self._toggle_wake_word)
+        self._clap_btn = _row(QPushButton())
+        self._clap_btn.clicked.connect(self._toggle_clap_wake)
         self._wake_sleep_btn = _row(QPushButton())
         self._wake_sleep_btn.clicked.connect(self._tap_wake_manual)
         # Neutral until the real state lands from the background warm-up.
         self._wake_btn.setText("🎙  WAKE WORD")
         self._wake_btn.setStyleSheet(self._BTN_DIM)
+        self._clap_btn.setText("👏  CLAP TO WAKE: ON")
+        self._clap_btn.setStyleSheet(self._BTN_DIM)
         self._wake_sleep_btn.hide()
 
         self._ptt_btn = _row(QPushButton())
@@ -2507,26 +2512,41 @@ class MainWindow(QMainWindow):
     # ── Wake word settings ───────────────────────────────────────────────────
 
     def _wake_state(self) -> dict:
-        """Combined state for the two wake-word buttons. Readiness is a cheap,
-        deterministic on-disk check now (see core.wake_word.is_ready), so there
-        is nothing to cache — the button never flickers to a stale value."""
+        """Combined state for wake-word, clap-to-wake, and sleep/wake buttons.
+
+        Readiness is deterministic on-disk now (see core.wake_word.is_ready), plus
+        zero-download NumPy double-clap detection when clap-to-wake is enabled."""
         if self.wake_get_state:
             try:
                 s = self.wake_get_state()
-                return {"ready": bool(s.get("ready")),
-                        "enabled": bool(s.get("enabled")),
-                        "awake": bool(s.get("awake"))}
+                oww_ready = bool(s.get("oww_ready", s.get("ready")))
+                clap_on = bool(s.get("clap_enabled", True))
+                return {
+                    "ready": bool(s.get("ready")) or oww_ready or clap_on,
+                    "oww_ready": oww_ready,
+                    "clap_enabled": clap_on,
+                    "enabled": bool(s.get("enabled")),
+                    "awake": bool(s.get("awake")),
+                }
             except Exception:
                 pass
         # Before JarvisLive has wired its callback (drawer built at startup).
-        ready, enabled = False, False
+        oww_ready, enabled, clap_on = False, False, True
         try:
             from core.wake_word import is_ready
-            from memory.config_manager import get_wake_word_enabled
-            ready, enabled = is_ready(), get_wake_word_enabled()
+            from memory.config_manager import get_clap_wake_enabled, get_wake_word_enabled
+            oww_ready = is_ready()
+            enabled = get_wake_word_enabled()
+            clap_on = get_clap_wake_enabled()
         except Exception:
             pass
-        return {"ready": ready, "enabled": enabled, "awake": True}
+        return {
+            "ready": oww_ready or clap_on,
+            "oww_ready": oww_ready,
+            "clap_enabled": clap_on,
+            "enabled": enabled,
+            "awake": True,
+        }
 
     def _refresh_wake_btns(self):
         if not hasattr(self, '_wake_btn'):
@@ -2534,10 +2554,19 @@ class MainWindow(QMainWindow):
         st = self._wake_state()
         _on, _off = btn_css("on"), btn_css("off")
         self._wake_btn.setEnabled(True)
-        if not st["ready"]:
+        if not st["oww_ready"] and not st["clap_enabled"]:
             self._wake_btn.setText("⬇  WAKE WORD: DOWNLOAD")
             self._wake_btn.setStyleSheet(_off)
             self._wake_sleep_btn.hide()
+        elif not st["oww_ready"]:
+            self._wake_btn.setText("🎙  SLEEP/WAKE MODE: ON" if st["enabled"] else "⬇  WAKE WORD / SLEEP: OFF")
+            self._wake_btn.setStyleSheet(_on if st["enabled"] else _off)
+            if st["enabled"]:
+                self._wake_sleep_btn.show()
+                self._wake_sleep_btn.setText("😴  SLEEP NOW" if st["awake"] else "👂  WAKE NOW")
+                self._wake_sleep_btn.setStyleSheet(_off)
+            else:
+                self._wake_sleep_btn.hide()
         elif st["enabled"]:
             self._wake_btn.setText("🎙  WAKE WORD: ON")
             self._wake_btn.setStyleSheet(_on)
@@ -2548,6 +2577,9 @@ class MainWindow(QMainWindow):
             self._wake_btn.setText("🎙  WAKE WORD: OFF")
             self._wake_btn.setStyleSheet(_off)
             self._wake_sleep_btn.hide()
+        if hasattr(self, '_clap_btn'):
+            self._clap_btn.setText("👏  CLAP TO WAKE: ON" if st["clap_enabled"] else "👏  CLAP TO WAKE: OFF")
+            self._clap_btn.setStyleSheet(_on if st["clap_enabled"] else _off)
 
     def _refresh_talk_btns(self):
         """Repaint the push-to-talk row from the saved setting."""
@@ -2856,7 +2888,7 @@ class MainWindow(QMainWindow):
 
     def _toggle_wake_word(self):
         st = self._wake_state()
-        if not st["ready"]:
+        if not st["oww_ready"] and not st["clap_enabled"]:
             # First time: download openwakeword + model in a worker thread.
             self._wake_btn.setText("⬇  DOWNLOADING… (one-time)")
             self._wake_btn.setEnabled(False)
@@ -2875,10 +2907,19 @@ class MainWindow(QMainWindow):
                 self._wake_dl_sig.emit(ok, msg)
             threading.Thread(target=_work, daemon=True).start()
             return
-        # Already downloaded → just flip enabled/disabled through JarvisLive.
+        # Already ready (either via openwakeword or clap-to-wake) → flip enabled/disabled.
         if self.on_wake_toggle:
             try:
                 self.on_wake_toggle(not st["enabled"])
+            except Exception:
+                pass
+        self._refresh_wake_btns()
+
+    def _toggle_clap_wake(self):
+        st = self._wake_state()
+        if self.on_clap_toggle:
+            try:
+                self.on_clap_toggle(not st["clap_enabled"])
             except Exception:
                 pass
         self._refresh_wake_btns()

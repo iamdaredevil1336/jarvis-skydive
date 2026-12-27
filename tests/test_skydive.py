@@ -3704,6 +3704,148 @@ class Phase6RegressionTests(unittest.TestCase):
         self.assertNotIn("temperature", san)
         self.assertIn("automatic_function_calling", san)
 
+    def test_clap_wake_detector(self):
+        import numpy as np
+        from core.wake_word import ClapDetector
+
+        wakes = []
+        det = ClapDetector(on_detect=lambda: wakes.append("woke"), cooldown_s=0.8)
+        rng = np.random.default_rng(7)
+
+        def _make_clap(amp: float = 0.72) -> np.ndarray:
+            buf = np.zeros(1024, dtype=np.float32)
+            # Crisp 12ms broadband hand-clap impulse near sample 200
+            decay = np.exp(-np.arange(192, dtype=np.float32) / 48.0)
+            buf[200:392] = amp * decay * rng.uniform(-1.0, 1.0, size=192).astype(np.float32)
+            return np.clip(buf * 32767.0, -32767.0, 32767.0).astype(np.int16)
+
+        quiet = np.zeros(1024, dtype=np.int16)
+        t_idx = np.arange(1024, dtype=np.float32)
+        sine_music = (0.45 * np.sin(2.0 * np.pi * 440.0 * t_idx / 16000.0) * 32767.0).astype(np.int16)
+        low_thud = np.zeros(1024, dtype=np.int16)
+        low_thud[100:500] = (0.6 * np.sin(2.0 * np.pi * 55.0 * np.arange(400) / 16000.0) * 32767.0).astype(np.int16)
+
+        # 1) Music tones and low-frequency desk thuds must never trigger wake
+        for _ in range(12):
+            det.feed(sine_music)
+        det.feed(low_thud)
+        for _ in range(6):
+            det.feed(quiet)
+        det.feed(low_thud)
+        self.assertEqual(wakes, [])
+
+        # 2) Single clap followed by >1s silence must not wake
+        det.feed(_make_clap())
+        for _ in range(20):  # ~1.28s
+            det.feed(quiet)
+        self.assertEqual(wakes, [])
+
+        # 3) Sharp burst followed by sustained loud speech/laughter invalidates clap #1
+        det.feed(_make_clap())
+        sustained_loud = (0.35 * rng.uniform(-1.0, 1.0, size=1024)).astype(np.float32)
+        sustained_pcm = np.clip(sustained_loud * 32767.0, -32767.0, 32767.0).astype(np.int16)
+        for _ in range(4):
+            det.feed(sustained_pcm)
+        det.feed(_make_clap())
+        self.assertEqual(wakes, [])
+
+        # 4) Settle room noise then trigger genuine double-clap (~320ms apart)
+        for _ in range(25):
+            det.feed(quiet)
+        det.feed(_make_clap())
+        for _ in range(4):  # 4 * 64ms = 256ms + 64ms = 320ms gap
+            det.feed(quiet)
+        det.feed(_make_clap())
+        self.assertEqual(len(wakes), 1)
+
+        # 5) Immediate third clap inside cooldown does not double-wake
+        for _ in range(3):
+            det.feed(quiet)
+        det.feed(_make_clap())
+        self.assertEqual(len(wakes), 1)
+
+    def test_voice_confirmations_and_send_message(self):
+        from core import confirm
+        from actions import send_message
+
+        # 1) Parser safety: refusals always win; long chat sentences never match
+        self.assertIs(confirm.parse_voice_confirmation("confirm"), True)
+        self.assertIs(confirm.parse_voice_confirmation("Yes, send it please!"), True)
+        self.assertIs(confirm.parse_voice_confirmation("Hey Jarvis go ahead"), True)
+        self.assertIs(confirm.parse_voice_confirmation("haan bhej do"), True)
+        self.assertIs(confirm.parse_voice_confirmation("no don't send it"), False)
+        self.assertIs(confirm.parse_voice_confirmation("cancel"), False)
+        self.assertIs(confirm.parse_voice_confirmation("Jarvis stop!"), False)
+        self.assertIsNone(confirm.parse_voice_confirmation("send message to mom saying yes I am free"))
+        self.assertIsNone(confirm.parse_voice_confirmation("maybe check Chrome first then tell me yes"))
+
+        shown, hidden, logs = [], [], []
+        prev_cbs = (confirm._show_cb, confirm._hide_cb, confirm._log_cb)
+        confirm.bind(
+            lambda t, d: shown.append((t, d)),
+            lambda: hidden.append(True),
+            lambda m: logs.append(m),
+        )
+        try:
+            with confirm._lock:
+                confirm._queue.clear()
+
+            ran = []
+            with mock.patch("actions.send_message._send_and_report", side_effect=lambda p, pl, r, m: ran.append((pl, r, m)) or "status=done action=send_message"):
+                out = send_message.send_message({
+                    "receiver": "Rahul",
+                    "message_text": "On my way",
+                    "platform": "WhatsApp",
+                })
+                self.assertIn("[CONFIRMATION_PENDING]", out)
+                self.assertTrue(confirm.has_pending())
+                self.assertEqual(len(shown), 1)
+
+                # Must ignore YES while settle window not elapsed or while JARVIS is speaking
+                t0 = confirm.pending_created_at()
+                self.assertEqual(
+                    confirm.try_resolve_from_voice("confirm", allow_yes=True, now=t0 + 0.10),
+                    (False, False, ""),
+                )
+                self.assertEqual(
+                    confirm.try_resolve_from_voice("confirm", allow_yes=False, now=t0 + 2.0),
+                    (False, False, ""),
+                )
+                self.assertTrue(confirm.has_pending())
+
+                # Once settled and user speaks YES, confirm executes off HUD and triggers send
+                handled, accepted, title = confirm.try_resolve_from_voice("yes send it", allow_yes=True, now=t0 + 1.0)
+                self.assertTrue(handled)
+                self.assertTrue(accepted)
+                self.assertEqual(title, "SEND WHATSAPP MESSAGE")
+                self.assertFalse(confirm.has_pending())
+
+                deadline = time.monotonic() + 2.0
+                while not ran and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertEqual(ran, [("WhatsApp", "Rahul", "On my way")])
+                self.assertTrue(hidden)
+
+                # Refusal cancels immediately without waiting for settle window and never sends
+                ran.clear()
+                hidden.clear()
+                send_message.send_message({
+                    "receiver": "Priya",
+                    "message_text": "Test",
+                    "platform": "Telegram",
+                })
+                t1 = confirm.pending_created_at()
+                handled2, accepted2, title2 = confirm.try_resolve_from_voice("no cancel it", allow_yes=False, now=t1 + 0.05)
+                self.assertTrue(handled2)
+                self.assertFalse(accepted2)
+                self.assertEqual(title2, "SEND TELEGRAM MESSAGE")
+                time.sleep(0.1)
+                self.assertEqual(ran, [])
+                self.assertFalse(confirm.has_pending())
+                self.assertTrue(hidden)
+        finally:
+            confirm._show_cb, confirm._hide_cb, confirm._log_cb = prev_cbs
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -205,6 +205,15 @@ def save_wake_word_enabled(enabled: bool) -> None:
     _write_config(data)
 
 
+def get_clap_wake_enabled() -> bool:
+    """Whether double-clap wakes JARVIS while sleeping in wake-word/sleep mode."""
+    return bool(load_api_keys().get("clap_wake_enabled", True))
+
+
+def save_clap_wake_enabled(enabled: bool) -> None:
+    _save_flag("clap_wake_enabled", bool(enabled))
+
+
 def get_full_mic_access() -> bool:
     """Whether JARVIS keeps continuous microphone access anytime not manually muted."""
     return bool(load_api_keys().get("full_mic_access", True))

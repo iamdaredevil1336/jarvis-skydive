@@ -81,9 +81,10 @@ from actions.background_monitor import (
 )
 from actions.web_search        import _news as _fetch_news_sync
 from memory.config_manager     import (
-    get_brief_enabled, get_media_resolution, get_proactive_audio_enabled,
+    get_brief_enabled, get_clap_wake_enabled, get_media_resolution, get_proactive_audio_enabled,
     get_push_to_talk_enabled, get_thinking_enabled, get_turn_tuning, get_voice,
-    get_wake_word_enabled, save_wake_word_enabled,    get_input_device, get_output_device,
+    get_wake_word_enabled, save_clap_wake_enabled, save_wake_word_enabled,
+    get_input_device, get_output_device,
 )
 from core                     import gemini as _gemini
 from core.plugin_loader        import discover_plugins
@@ -94,7 +95,7 @@ from core.action_loader        import discover_actions
 from core.echo                 import EchoGuard
 from core.viseme               import VisemeStream
 from core.wake_word            import (
-    WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
+    ClapDetector, WakeWordDetector, is_ready as wake_is_ready, install_and_download as wake_install,
 )
 
 # How long the assistant stays awake with no user speech before it auto-sleeps
@@ -878,13 +879,24 @@ class JarvisLive:
         except Exception as e:
             print(f"[Routines] unavailable, using the fixed schedules: {e}")
 
-        # ── Wake word ────────────────────────────────────────────────────────
+        # ── Wake word & Clap-to-Start ────────────────────────────────────────
         # _awake gates the mic (see _listen_audio) and the background speakers.
         # It is True whenever wake word is OFF, so default behaviour is unchanged.
-        self._wake_enabled     = get_wake_word_enabled()
-        self._awake            = not self._wake_enabled
+        self._wake_enabled      = get_wake_word_enabled()
+        self._clap_wake_enabled = get_clap_wake_enabled()
+        self._awake             = not self._wake_enabled
         self._wake_detector: WakeWordDetector | None = None
+        self._clap_detector: ClapDetector | None = (
+            ClapDetector(
+                on_detect=self._on_clap_detected,
+                logger=lambda m: print(f"[ClapWake] {m}"),
+            )
+            if self._clap_wake_enabled else None
+        )
         self._wake_sleep_timeout = WAKE_SLEEP_TIMEOUT
+        self._confirm_voice_timer = None
+        self._confirm_consumed_text: str = ""
+        self._confirm_consumed_at: float = 0.0
 
         # Restore the saved push-to-talk preference. Doing it here rather than
         # in __init__ means the hotkey thread only exists once there is a
@@ -894,42 +906,81 @@ class JarvisLive:
                 self.set_push_to_talk(True)
             except Exception as e:
                 print(f"[JARVIS] ⚠ Push-to-talk unavailable: {e}")
-        # UI control surface for the Wake Word settings section.
+        # UI control surface for the Wake Word & Clap-to-Wake settings section.
         self.ui.wake_is_ready    = wake_is_ready          # () -> bool
         self.ui.wake_get_state   = self._wake_state       # () -> dict
         self.ui.on_wake_toggle   = self._ui_wake_toggle   # (enable: bool) -> str
+        self.ui.on_clap_toggle   = self._ui_clap_toggle   # (enable: bool) -> bool
         self.ui.on_wake_manual   = self._ui_wake_manual   # () -> toggle awake/asleep
         self.ui.on_wake_install  = self._ui_wake_install  # () -> (ok, msg)
 
-    # ── Wake word: state machine ─────────────────────────────────────────────
+    # ── Wake word & Clap-to-Start: state machine ─────────────────────────────
 
     def _wake_state(self) -> dict:
-        # A loaded, running detector is definitively ready; otherwise fall back
-        # to the cheap on-disk model-file check (no Model construction).
-        ready = bool(self._wake_detector and self._wake_detector.ready) or wake_is_ready()
-        return {"enabled": self._wake_enabled, "awake": self._awake, "ready": ready}
+        oww_ready = bool(self._wake_detector and self._wake_detector.ready) or wake_is_ready()
+        clap_on = bool(getattr(self, "_clap_wake_enabled", True))
+        return {
+            "enabled": self._wake_enabled,
+            "awake": self._awake,
+            "ready": oww_ready or clap_on,
+            "oww_ready": oww_ready,
+            "clap_enabled": clap_on,
+        }
+
+    def _ensure_clap_detector(self) -> bool:
+        if not getattr(self, "_clap_wake_enabled", False):
+            return False
+        if self._clap_detector is None:
+            self._clap_detector = ClapDetector(
+                on_detect=self._on_clap_detected,
+                logger=lambda m: print(f"[ClapWake] {m}"),
+            )
+        return True
+
+    def _has_active_wake_listener(self) -> bool:
+        oww = bool(self._wake_detector and self._wake_detector.ready)
+        clap = bool(self._clap_wake_enabled and self._clap_detector is not None)
+        return oww or clap
+
+    def _sleep_hint(self) -> str:
+        has_oww = bool(self._wake_detector and self._wake_detector.ready)
+        has_clap = bool(self._clap_wake_enabled and self._clap_detector is not None)
+        if has_oww and has_clap:
+            return "Say 'Hey Jarvis' or clap twice to wake me."
+        if has_clap:
+            return "Clap twice to wake me."
+        return "Say 'Hey Jarvis' to wake me."
 
     def _ensure_wake_detector(self) -> bool:
-        """Load the detector once (model loads on first start). Idempotent."""
-        if self._wake_detector is None:
-            self._wake_detector = WakeWordDetector(
-                on_detect=self._on_wake_detected,
-                logger=lambda m: print(f"[Wake] {m}"),
-                notify=lambda m: self.ui.write_log(f"SYS: {m}"),
-            )
-        if not self._wake_detector.ready:
-            return self._wake_detector.start()
-        return True
+        """Load the wake detector (and clap detector when enabled). Idempotent."""
+        clap_ok = self._ensure_clap_detector()
+        oww_ok = False
+        if wake_is_ready():
+            if self._wake_detector is None:
+                self._wake_detector = WakeWordDetector(
+                    on_detect=self._on_wake_detected,
+                    logger=lambda m: print(f"[Wake] {m}"),
+                    notify=lambda m: self.ui.write_log(f"SYS: {m}"),
+                )
+            oww_ok = True if self._wake_detector.ready else self._wake_detector.start()
+        return oww_ok or clap_ok
 
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when 'Hey Jarvis' is heard."""
         self.wake(reason="wake word")
+
+    def _on_clap_detected(self) -> None:
+        """Called from the mic callback when a double-clap is heard while sleeping."""
+        self.wake(reason="double clap")
 
     def wake(self, reason: str = "wake word") -> None:
         if self._awake:
             return
         self._awake = True
         self._last_user_speech = time.monotonic()   # start the auto-sleep clock now
+        clap_det = getattr(self, "_clap_detector", None)
+        if clap_det is not None:
+            clap_det.reset()
         if not self.ui.muted:
             self.ui.set_state("LISTENING")
         self.ui.write_log(f"SYS: Awake — {reason}.")
@@ -941,18 +992,21 @@ class JarvisLive:
         detector = getattr(self, "_wake_detector", None)
         if detector is not None:
             detector.reset()        # nothing heard before sleeping may wake it again
+        clap_det = getattr(self, "_clap_detector", None)
+        if clap_det is not None:
+            clap_det.reset()
         self.set_speaking(False)
         self.ui.set_state("SLEEPING")
-        self.ui.write_log(f"SYS: Sleeping — {reason}. Say 'Hey Jarvis' to wake me.")
+        self.ui.write_log(f"SYS: Sleeping — {reason}. {self._sleep_hint()}")
 
     async def _run_sleep_watch(self) -> None:
-        """Auto-sleep after the configured silence window (wake-word mode only)."""
+        """Auto-sleep after the configured silence window (wake-word/clap mode only)."""
         while True:
             await asyncio.sleep(5)
             if not self._wake_enabled or not self._awake:
                 continue
             # Asleep with no detector running is asleep for good.
-            if not (self._wake_detector and self._wake_detector.ready):
+            if not self._has_active_wake_listener():
                 continue
             with self._speaking_lock:
                 speaking = self._is_speaking
@@ -964,24 +1018,43 @@ class JarvisLive:
     # ── Wake word: UI callbacks (called from the Qt thread) ──────────────────
 
     def _ui_wake_toggle(self, enable: bool) -> str:
-        """Enable/disable wake word from the settings UI. Returns a status token:
-        'enabled' | 'disabled' | 'need_download'."""
+        """Enable/disable wake mode (voice wake word & clap-to-wake). Returns status token."""
         if enable:
-            if not wake_is_ready():
+            if not wake_is_ready() and not self._clap_wake_enabled:
                 return "need_download"
             self._wake_enabled = True
             save_wake_word_enabled(True)
             if not self._ensure_wake_detector():
-                self.ui.write_log("SYS: Wake word is on, but the detector could not start — "
+                self.ui.write_log("SYS: Wake mode is on, but no wake detector could start — "
                                   "listening normally.")
                 return "enabled"
-            self.sleep(reason="wake word enabled")
+            self.sleep(reason="wake mode enabled")
             return "enabled"
         else:
             self._wake_enabled = False
             save_wake_word_enabled(False)
-            self.wake(reason="wake word disabled")
+            self.wake(reason="wake mode disabled")
             return "disabled"
+
+    def _ui_clap_toggle(self, enable: bool) -> bool:
+        """Enable/disable double-clap waking in sleep mode."""
+        self._clap_wake_enabled = bool(enable)
+        save_clap_wake_enabled(self._clap_wake_enabled)
+        if self._clap_wake_enabled:
+            self._ensure_clap_detector()
+            if not self._wake_enabled:
+                self._wake_enabled = True
+                save_wake_word_enabled(True)
+                self.ui.write_log("SYS: Clap-to-Start ON — double clap wakes JARVIS when sleeping.")
+            else:
+                self.ui.write_log("SYS: Clap-to-Start ON — clap twice anytime JARVIS is sleeping.")
+        else:
+            self.ui.write_log("SYS: Clap-to-Start OFF.")
+            if self._wake_enabled and not (self._wake_detector and self._wake_detector.ready):
+                self._wake_enabled = False
+                save_wake_word_enabled(False)
+                self.wake(reason="no active wake detector")
+        return self._clap_wake_enabled
 
     def _ui_wake_manual(self) -> None:
         """Manual sleep/wake button in the UI."""
@@ -1500,8 +1573,38 @@ class JarvisLive:
         self._skydive.set_voice_mode(v_mode)
         self.ui.write_log(f"SYS: Voice mode → {v_mode.upper()}.")
 
+    def _cancel_voice_confirm_timer(self) -> None:
+        tmr = getattr(self, "_confirm_voice_timer", None)
+        if tmr is not None:
+            try:
+                tmr.cancel()
+            except Exception:
+                pass
+            self._confirm_voice_timer = None
+
+    def _try_voice_confirmation(self, text: str, *, allow_yes: bool = True) -> bool:
+        """Resolve an active confirmation banner from spoken words, if matched."""
+        if not confirm_gate.has_pending():
+            self._cancel_voice_confirm_timer()
+            return False
+        handled, accepted, title = confirm_gate.try_resolve_from_voice(text, allow_yes=allow_yes)
+        if not handled:
+            return False
+        self._cancel_voice_confirm_timer()
+        self._confirm_consumed_text = (text or "").strip().lower()
+        self._confirm_consumed_at = time.monotonic()
+        verb = "confirmed" if accepted else "cancelled"
+        self.ui.write_log(f"SYS: Voice {verb} — {title}.")
+        return True
+
     def _handle_pipeline_speech_text(self, text: str) -> bool:
-        """Route Pipeline STT output through live mid-task control & Dictation Mode."""
+        """Route Pipeline STT output through voice confirmations, live mid-task control & Dictation Mode."""
+        with self._speaking_lock:
+            currently_speaking = self._is_speaking
+        if self._try_voice_confirmation(text, allow_yes=not currently_speaking):
+            if currently_speaking:
+                self.interrupt()
+            return True
         task_running = self._skydive_runner.is_running or bool(getattr(self, "_skydive_task_active", False))
         route = self._speech_router.on_partial(
             text,
@@ -2354,6 +2457,9 @@ class JarvisLive:
                 det = self._wake_detector
                 if det is not None:
                     det.feed(indata)
+                cdet = self._clap_detector
+                if cdet is not None and self._clap_wake_enabled:
+                    cdet.feed(indata)
                 return
             if dec.clear_tail:
                 self._tail_until = 0.0
@@ -2547,22 +2653,44 @@ class JarvisLive:
                                     or any(w in low_partial.split() for w in ("stop", "wait", "quiet", "ruko", "cancel"))
                                 ):
                                     self.interrupt()
-                                self._skydive.set_transcript(partial_in)
-                                route = self._speech_router.on_partial(
-                                    partial_in,
-                                    skydive_active=self._skydive.is_active(),
-                                    task_running=(self._skydive_runner.is_running or bool(getattr(self, "_skydive_task_active", False))),
-                                    voice_mode=self._voice_modes.mode,
-                                )
-                                if route.get("kind") == "stop":
-                                    self._skydive.emergency_stop("voice_stop")
-                                elif route.get("kind") == "pause":
-                                    self._skydive.pause("voice_pause")
-                                elif route.get("kind") == "correct":
-                                    self._skydive_runner.correct_mid_task(route.get("feedback", partial_in))
-                                elif route.get("kind") == "early":
-                                    for _early_cmd in route.get("commands", ()):
-                                        self._skydive_executor.submit(_early_cmd)
+                                if confirm_gate.has_pending():
+                                    vc_ans = confirm_gate.parse_voice_confirmation(partial_in)
+                                    if vc_ans is False:
+                                        if self._try_voice_confirmation(partial_in, allow_yes=False):
+                                            self.ui.write_log(f"You: {partial_in}")
+                                            if currently_speaking:
+                                                self.interrupt()
+                                            in_buf = []
+                                    elif vc_ans is True and not currently_speaking:
+                                        self._cancel_voice_confirm_timer()
+                                        _cand = partial_in
+                                        def _fire_voice_confirm(_t=_cand):
+                                            self._confirm_voice_timer = None
+                                            with self._speaking_lock:
+                                                sp_now = self._is_speaking
+                                            if self._try_voice_confirmation(_t, allow_yes=not sp_now):
+                                                self.ui.write_log(f"You: {_t}")
+                                                self._session_log.append(f"User: {_t}")
+                                        self._confirm_voice_timer = asyncio.get_running_loop().call_later(0.45, _fire_voice_confirm)
+                                    else:
+                                        self._cancel_voice_confirm_timer()
+                                if in_buf:
+                                    self._skydive.set_transcript(partial_in)
+                                    route = self._speech_router.on_partial(
+                                        partial_in,
+                                        skydive_active=self._skydive.is_active(),
+                                        task_running=(self._skydive_runner.is_running or bool(getattr(self, "_skydive_task_active", False))),
+                                        voice_mode=self._voice_modes.mode,
+                                    )
+                                    if route.get("kind") == "stop":
+                                        self._skydive.emergency_stop("voice_stop")
+                                    elif route.get("kind") == "pause":
+                                        self._skydive.pause("voice_pause")
+                                    elif route.get("kind") == "correct":
+                                        self._skydive_runner.correct_mid_task(route.get("feedback", partial_in))
+                                    elif route.get("kind") == "early":
+                                        for _early_cmd in route.get("commands", ()):
+                                            self._skydive_executor.submit(_early_cmd)
 
                         if sc.turn_complete:
                             if self._turn_done_event:
@@ -2577,8 +2705,29 @@ class JarvisLive:
                                 self._visemes.reset()
                                 continue
 
+                            self._cancel_voice_confirm_timer()
                             full_in = " ".join(in_buf).strip()
-                            if full_in:
+                            vc_already = bool(
+                                full_in
+                                and self._confirm_consumed_text
+                                and (time.monotonic() - self._confirm_consumed_at) < 3.0
+                                and full_in.strip().lower() == self._confirm_consumed_text
+                            )
+                            vc_consumed_now = False
+                            if vc_already:
+                                self._confirm_consumed_text = ""
+                                out_buf = []
+                            elif full_in and confirm_gate.has_pending():
+                                with self._speaking_lock:
+                                    speaking_now = self._is_speaking
+                                if self._try_voice_confirmation(full_in, allow_yes=not speaking_now):
+                                    vc_consumed_now = True
+                                    self.ui.write_log(f"You: {full_in}")
+                                    self._session_log.append(f"User: {full_in}")
+                                    if speaking_now:
+                                        self.interrupt()
+                                    out_buf = []
+                            if full_in and not vc_already and not vc_consumed_now:
                                 # Auto-resume transient mouse/keyboard override pause on a fresh spoken user command
                                 # (emergency stopped_locked remains strictly locked for explicit user unlock).
                                 snap_now = self._skydive.snapshot()
@@ -3423,8 +3572,11 @@ class JarvisLive:
                                 "Turn WAKE WORD off and on in CONTROLS to set it up again.")
                     if self._wake_enabled and wake_ok and (first_connect or not self._awake):
                         self._awake = False
+                        clap_det = getattr(self, "_clap_detector", None)
+                        if clap_det is not None:
+                            clap_det.reset()
                         self.ui.set_state("SLEEPING")
-                        self.ui.write_log("SYS: JARVIS online — sleeping. Say 'Hey Jarvis' to wake me.")
+                        self.ui.write_log(f"SYS: JARVIS online — sleeping. {self._sleep_hint()}")
                     else:
                         self._awake = True
                         self.ui.set_state("LISTENING")

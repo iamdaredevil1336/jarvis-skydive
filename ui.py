@@ -200,6 +200,14 @@ class JarvisUI:
         self._win.on_wake_manual = cb
 
     @property
+    def on_clap_toggle(self):
+        return self._win.on_clap_toggle
+
+    @on_clap_toggle.setter
+    def on_clap_toggle(self, cb):
+        self._win.on_clap_toggle = cb
+
+    @property
     def wake_get_state(self):
         return self._win.wake_get_state
 

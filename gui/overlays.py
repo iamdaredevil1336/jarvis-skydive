@@ -816,7 +816,7 @@ class ConfirmBanner(_HudOverlay):
         lay.addLayout(row)
 
         self._remaining_s = 90
-        self._countdown_lbl = QLabel(f"Auto-cancels in {self._remaining_s}s (no answer = cancel)")
+        self._countdown_lbl = QLabel(f"Say 'Confirm' / 'Cancel' or click • Auto-cancels in {self._remaining_s}s")
         self._countdown_lbl.setFont(hud_font(8))
         self._countdown_lbl.setStyleSheet(f"color: {C.TEXT_DIM}; background: transparent;")
         lay.addWidget(self._countdown_lbl)
@@ -846,7 +846,7 @@ class ConfirmBanner(_HudOverlay):
             self._timer.stop()
             self.answered.emit(False)
             return
-        self._countdown_lbl.setText(f"Auto-cancels in {self._remaining_s}s (no answer = cancel)")
+        self._countdown_lbl.setText(f"Say 'Confirm' / 'Cancel' or click • Auto-cancels in {self._remaining_s}s")
 
     def closeEvent(self, event):
         if hasattr(self, "_timer"):

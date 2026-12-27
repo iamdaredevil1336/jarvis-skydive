@@ -482,11 +482,12 @@ TOOL = {
     "name": "send_message",
     "description": (
         "Sends a text message via WhatsApp Desktop, Telegram, or another messaging "
-        "platform — STRICTLY permission-based via on-screen HUD confirmation. "
+        "platform — STRICTLY permission-based via voice or HUD confirmation. "
         "Write 'message_text' in the USER'S OWN LANGUAGE, exactly what they asked "
-        "to be said. When this returns [CONFIRMATION_PENDING], ask the user in "
-        "one short sentence to press CONFIRM on the HUD; never claim the message "
-        "was sent until confirmed and delivered."
+        "to be said. When this returns [CONFIRMATION_PENDING], ask ONE short "
+        "question so the user can say 'Confirm'/'Yes' to send or 'Cancel'/'No' "
+        "(clicking the HUD button also works) — no keyboard press needed; never "
+        "claim the message was sent until confirmed and delivered."
     ),
     "tier": "core",
     "parameters": {

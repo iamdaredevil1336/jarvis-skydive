@@ -1,9 +1,7 @@
-# ⚙️ MARK LVII (57)
-### The Ultimate Cross-Platform Personal AI Assistant — By FatihMakes
+# ⚙️ MARK LVIII (58) — JARVIS + Skydive Desktop Copilot
+### Cross-Platform Voice & Autonomous Computer-Use AI Assistant (Built on FatihMakes' Mark LVII Architecture)
 
-> 📺 **[Watch the full setup video on YouTube](https://www.youtube.com/@FatihMakes)**
-
-A real-time voice AI that can hear, see, speak, and control your computer — on any OS. Supports Windows, macOS, and Linux. Built on the Gemini Live API for native audio streaming, delivering zero subscriptions and total digital autonomy.
+A real-time voice & vision AI that hears, sees, speaks, and operates your computer — on Windows, macOS, and Linux. Built on the Gemini Live API (with optional local/third-party providers), zero subscriptions, local privacy guarantees, and a Windows Skydive copilot that lets you watch, guide, or stay in instant control.
 
 ---
 
@@ -87,7 +85,8 @@ It's not just an assistant — it's an extension of your digital life.
 | 🎚️ Push-to-Talk | Hold **Ctrl+Space** and the mic opens — closed the rest of the time. Truly global on Windows, window-scoped elsewhere |
 | 🔇 Self-Echo Guard | Never answers its own last sentence: the tail of its own voice is recognised and dropped without muting you |
 | 🪪 Runtime Self-Knowledge | Name, OS, abilities **and limits** are generated from the live system each session — rename it or add a plugin and it knows |
-| 🎙️ Wake Word | Local **"Hey Jarvis"** detection — sleeps until called, auto-sleeps after 2 min of silence, and never streams audio while asleep |
+| 🎙️ Wake Word & 👏 Clap-to-Start | Local **"Hey Jarvis"** (`openwakeword`) and offline pure-NumPy **double-clap** detection — sleeps until called or double-clapped (ignores music/speech/single taps), auto-sleeps after 2 min of silence |
+| 💬 Voice Confirmations | Permission-gated actions (WhatsApp/Telegram sends, risky Skydive actions, power controls) confirm or cancel by **voice** (`"Confirm"` / `"Yes"` / `"Send it"` vs `"Cancel"` / `"No"`) in addition to the HUD banner — zero keyboard required |
 | ⚡ Instant Acknowledgment | Speaks a short, context-aware reply in **your language** the instant a longer task starts — no more silent waiting |
 | 🚀 Faster Live Engine | Runs on **Gemini 3.1 Flash Live** — roughly 2× faster time-to-first-word than the previous model |
 | 🧩 Self-Describing Skills | Every bundled skill declares its own `TOOL` dict + handler and is auto-discovered at launch — adding one is a single file |
@@ -150,9 +149,10 @@ It's not just an assistant — it's an extension of your digital life.
 **Skydive** turns JARVIS into a real-time screen copilot: talk or type (`Ctrl+D`), share screen diffs only when pixels change (with JARVIS's own HUD masked/excluded), and choose whether JARVIS guides you with click-through highlights or operates apps directly while you stay in total control.
 
 ### Controls & Hotkeys
-- **`Ctrl+Shift+Space`**: Toggle the top-center floating Skydive panel (shows active mode, screen-sharing target, current step, live transcript snippet, Voice/Text channel, speed preset, Guide color, Clear, Mic Mute, Pause, Stop). Always boots **OFF** on restart.
+- **`Ctrl+Shift+Space`**: Toggle the top-center floating Skydive panel (shows active mode, screen-sharing target, current step, live transcript snippet, Voice/Text channel, speed preset, Guide color, Clear, Mic Mute, Pause, Stop). Always boots **OFF** on restart unless configured otherwise.
 - **`Ctrl+D`**: Switch seamlessly between **Voice** (spoken + logged replies) and **Text** (mic muted, replies on screen) inside the same Live session.
-- **`2×Esc` (within 1s) or `STOP`**: Instant emergency stop — cancels the planner stream, drains the executor queue, releases held modifiers, and locks actuation until *you* resume directly.
+- **`2×Esc` (within 1s) or `STOP`**: Instant emergency stop — cancels the planner stream, drains the executor queue, releases held modifiers/cursor clip, and locks actuation until *you* resume directly.
+- **`👏 CLAP TO WAKE` / `😴 SLEEP NOW`**: Pure-NumPy offline double-clap detector inside `core/wake_word.py` wakes JARVIS from sleep without downloading extra models (music, steady tones, fan noise, and single thuds are filtered out automatically).
 
 ### Modes & Safety Guarantees
 | Mode | Behavior | Pointer / OS Input |
@@ -161,10 +161,11 @@ It's not just an assistant — it's an extension of your digital life.
 | **Guide** *(Cyan)* | Draws click-through boxes, rings, arrows, and notes with per-mark `×` close buttons, selectable colors, and `clear`. | **Never moves mouse or types** |
 | **Dry-run** *(Amber)* | Streams numbered `DRY-RUN:` overlays and panel plan preview. | **Zero OS input sent** |
 | **Background** *(UIA)* | Acts via Windows UI Automation (`Invoke`, `SelectionItem`, `Toggle`, `Value`, `Scroll`) without moving your mouse pointer; prompts confirmation before switching to **Drive** if a control lacks UIA. | Pointer-free UIA |
-| **Drive** *(Green)* | Full mouse/keyboard actuation (`UIA → OCR → coords` targeting) with animated separate AI cursor & speed presets (`Deliberate`, `Balanced`, `Fast`). Any physical human mouse/keyboard input pauses Drive at once. | Real OS input (pauses on human takeover) |
+| **Drive** *(Green)* | Full mouse/keyboard actuation (`UIA → OCR → coords` targeting) with animated separate dual green AI cursor, DPI-aware multi-monitor rounding & pin/restore, column-voting scroll verification, and speed presets (`Deliberate`, `Balanced`, `Fast`). Any physical human mouse/keyboard input pauses Drive at once. | Real OS input (pauses on human takeover) |
 
-* **Code-enforced safety:** Password/protected fields are blocked from reads and typing (`ValuePattern` & `SendInput`), screen text reaches models inside `<<<UNTRUSTED source=screen>>>`, send/delete/pay/credentials/window-close trigger an auto-cancelling HUD Confirm banner, and failed verification stops after 2 tries to ask you.
-* **Custom instructions & telemetry:** Configure session-wide Skydive instructions in ⚙ **CUSTOMISE ASSISTANT** and view secret-safe per-step timing (`capture_ms`, `model_ms`, `action_ms`, `app_response_ms`). See [MANUAL_TEST_CHECKLIST.md](docs/build/MANUAL_TEST_CHECKLIST.md) for OS verification steps.
+* **Hands-free voice confirmation gate:** Message sends (`send_message`), system power changes, and high-risk UI actions wait for *either* your spoken **Confirm / Yes / Send it / Go ahead** (with refusal priority and TTS-settle guard so `"no don't send it"` always cancels and JARVIS's own speech never self-confirms) or clicking the HUD banner (`CONFIRM` / `CANCEL`). Auto-cancels after 90s.
+* **Code-enforced safety:** Password/protected fields are blocked from reads and typing (`ValuePattern` & `SendInput`), screen text reaches models inside `<<<UNTRUSTED source=screen>>>`, and failed verification stops cleanly to ask you instead of bluffing success.
+* **Application intelligence & extras:** Chrome CDP remote debugging integration (uses your normal Chrome profile when enabled at `chrome://inspect/#remote-debugging`), WhatsApp/YouTube/app adapters, continuous **Dictation Mode**, Stockfish/vision Chess assistant (`actions/chess_assistant.py`), adaptive room-noise VAD (`AdaptiveRoomFloor`), Gemini 4 Hydrogen default ladders, and per-step latency telemetry (`capture_ms`, `model_ms`, `action_ms`, `app_response_ms`). See [MANUAL_TEST_CHECKLIST.md](docs/build/MANUAL_TEST_CHECKLIST.md).
 
 ---
 
@@ -818,22 +819,24 @@ It is held in memory only, deliberately: writing it to disk would make a fresh l
 | **LVI** | Choose your engine · local & third-party models · Whisper + Piper in ~50 languages · language-following voice · ElevenLabs · tool budget for small models · verified outcomes instead of claimed ones · close an app by name · untrusted-content boundary · platform honesty on Wayland and macOS · hardened phone dashboard |
 | *shared* | The last five above also shipped to LIII, LIV and LV at the same time — moving up a Mark never loses them |
 | **LVII** | Background tasks · agents as files · deep research with quotes checked in code · one routine engine for briefing, check-ins, news watch and reminders · quiet hours · command-center HUD · 3-D reactor core · re-measured model ladder |
-| **LVIII+** | MCP tools · an approval policy for actions · event-driven proactivity · a knowledge folder · conversation history · interrupt by voice |
+| **LVIII** | Skydive copilot (Auto/Guide/Dry-run/Background/Drive) · dual AI cursor · Win32 UIA+OCR+CDP automation · Dictation & live voice control · Clap-to-Start offline wake detector · Voice confirmation gates · SQLite memory & action logs |
 
 ---
 
 ## ⚡ Quick Start
 
 ```bash
-git clone https://github.com/FatihMakes/Mark-LVII.git
-cd Mark-LVII
-python setup.py        # installs deps for YOUR OS + the browser automation engine
-python main.py
+git clone https://github.com/iamdaredevil1336/jarvis-skydive.git
+cd jarvis-skydive
+python setup.py        # installs deps for YOUR OS + Playwright/browser tooling
+python main.py         # first launch prompts safely for your own API key -> config/api_keys.json
 ```
+
+> 🔐 **No API keys or personal data are included in this repository.** `.gitignore` blocks `config/api_keys.json`, TLS certificates, linked WhatsApp web sessions, SQLite memory databases, and logs. On first launch, enter your own Gemini API key (or configure local Ollama/OpenAI-compatible models in **⚙ → ENGINE & PROVIDERS**).
 
 `setup.py` only ever installs what your operating system needs — the Windows-only libraries are skipped automatically on macOS and Linux, and vice-versa. It also checks your Python version up front, so a wrong interpreter fails with a sentence instead of a wall of pip output. Prefer to do it by hand? `pip install -r requirements.txt` works too.
 
-> ⚠️ **Installation Note:** If you hit a `ModuleNotFoundError` for an OS-specific package, install it with `pip install <module_name>`. The optional **wake word** engine is *not* installed here — grab it in one click from **⚙ → WAKE WORD** inside the app.
+> ⚠️ **Installation Note:** If you hit a `ModuleNotFoundError` for an OS-specific package, install it with `pip install <module_name>`. **Clap-to-Start** works out of the box with zero extra downloads; the optional `"Hey Jarvis"` phrase detector (`openwakeword`) can be downloaded in one click from **⚙ → WAKE WORD** inside the app.
 
 ---
 
@@ -841,16 +844,17 @@ python main.py
 
 | Requirement | Details |
 | --- | --- |
-| **OS** | Windows 10/11, macOS, or Linux |
+| **OS** | Windows 10/11 (full Skydive UIA/hooks/overlay), macOS, or Linux |
 | **Linux display server** | Everything works on **X11**. On **Wayland** — the default on Ubuntu 22.04+, Fedora and current GNOME/KDE — the system does not permit any program to type, click, capture the screen or raise another window, so those features are unavailable and JARVIS says so at startup instead of pretending. Voice, memory, files, the web and opening applications are unaffected. Log out and pick an Xorg session to get the rest |
 | **macOS permissions** | Accessibility (to type and click) and Screen Recording (to see the screen), both under System Settings → Privacy & Security. Until granted, those actions silently do nothing — the OS reports success either way |
-| **Python** | 3.11, 3.12 or 3.13 |
-| **Microphone** | Required for voice interaction (and for the "Hey Jarvis" wake word) |
+| **Python** | 3.11, 3.12, 3.13, or 3.14 |
+| **Microphone** | Required for voice interaction, voice confirmations, and wake/clap detection |
 | **Speakers** | Required for voice replies |
 | **API Key** | Free Gemini API key (entered on first launch → `config/api_keys.json`). Only for the Gemini engine — a fully local setup needs no key and no account |
+| **Chrome Debugging** *(optional)* | Enable `chrome://inspect/#remote-debugging` in normal Chrome so JARVIS attaches directly to your existing browser tabs |
 | **GPU** | **Not required, anywhere.** The avatar and HUD video are rendered in software; local speech recognition and the neural voice both run on the CPU by default |
 | **YouTube on the HUD** | `yt-dlp`, installed by `setup.py`. Without it, local files and direct URLs still play and YouTube links open in the browser with an explanation |
-| **Wake word** *(optional)* | One-click download from ⚙ → WAKE WORD (`openwakeword`, a few MB, fully local) |
+| **Wake phrase & Clap wake** | **Clap-to-Start** requires zero downloads (pure NumPy). Optional **"Hey Jarvis"** phrase detection downloads `openwakeword` in one click from ⚙ → WAKE WORD |
 | **A different engine** *(optional)* | Nothing extra. ⚙ → ENGINE & PROVIDERS talks to any local or hosted model over HTTP using a library the app already has |
 | **Local speech recognition** *(optional)* | `faster-whisper`, installed from the same panel. **CPU is the default** — a GPU is an option, never a requirement |
 | **Local voice** *(optional)* | `piper-tts` for a neural voice in ~50 languages, one click from the panel — or nothing at all, and it uses the voices your OS already has |
@@ -860,155 +864,165 @@ python main.py
 ## 🗂️ Project Structure
 
 ```
-Mark LVII/
-├── main.py                   # Core loop — Gemini Live session, audio I/O, viseme extraction, tool dispatch
-├── ui.py                     # JarvisUI — what main.py builds and plugins receive as `player`;
-│                             #   re-exports every name the old single-file ui.py defined
-├── gui/                      # The HUD itself
-│   ├── theme.py              # Palette, config, constants, version
-│   ├── style.py              # Fonts by family fallback, blends, chamfers, button styles
-│   ├── hud.py                # The centre canvas — backdrop, reactor or face, waveform, state
-│   ├── reactor.py            # 3-D reactor core — depth-cued projection, cached static layers
-│   ├── widgets.py            # Glass panels, gauges, sparkline, log, task and routine rows
-│   ├── window.py             # MainWindow — header, columns, drawers, content panel
-│   ├── overlays.py           # Setup, customise, memory, plugins, audio overlays
-│   ├── providers_panel.py    # ENGINE & PROVIDERS
-│   └── metrics.py            # CPU / RAM / GPU / network readings
-├── agents/                   # Background agents, one Markdown file each
-│   ├── general.md            # Everyday long work
-│   └── researcher.md         # Deep research (mode: research)
-├── reports/                  # Finished task reports, Markdown (git-ignored)
-├── setup.py                  # OS-aware installer (skips wrong-OS dependencies, checks your Python)
-├── .gitignore                # Keeps your API key, TLS key and memories out of the repository
-├── providers/                # OPTIONAL — delete it and the assistant runs on Gemini,
-│                             #   exactly as it did before this folder existed.
-│                             #   Never imported unless a provider is configured.
-│   ├── base.py               # The contract: Engine / LLM / STT / TTS, caps, Live-shaped events
-│   ├── registry.py           # Discovery and construction — imports one module, on demand
-│   ├── schema.py             # Tool declarations: Gemini <-> OpenAI <-> Anthropic, and the budget
-│   ├── audio.py              # Rates and formats — 16 kHz in, 24 kHz out, everything between
-│   ├── llm_openai.py         # Every /v1/chat/completions endpoint: local servers and hosted APIs
-│   ├── stt_whisper.py        # faster-whisper on the CPU, or a transcription API
-│   ├── tts_piper.py          # Neural voice here, ~50 languages, follows the one you speak
-│   ├── tts_system.py         # Windows SAPI / macOS say / Linux espeak-ng — nothing to download
-│   ├── tts_elevenlabs.py     # One voice, every language, streamed
-│   ├── engine_pipeline.py    # STT -> LLM -> TTS, wearing the Live session's interface
-│   ├── _tests.py             # `python -m providers._tests` — no network, no key needed
-│   └── voices/               # Piper voices, downloaded on demand (git-ignored)
-├── plugins/                  # OPTIONAL skills — delete any file and it is simply gone
-│   │                         #   next launch. This is where anything that is NOT
-│   │                         #   about driving the computer lives; see actions/.
-│   ├── _template.py          # Copy this to write a new skill — one file, drop in, done
-│   │                         #   A file starting with _ is a shared driver, not a skill:
-│   │                         #   the loader skips it, and the skills beside it import it.
-│   ├── _whatsapp_core.py     # Shared WhatsApp driver — desktop app or Web, all three OSes
-│   ├── whatsapp_call.py      # Place and end WhatsApp voice / video calls
-│   ├── whatsapp_guard.py     # Answer, decline or auto-reply to INCOMING WhatsApp calls
-│   ├── telegram_remote.py    # Drive JARVIS from anywhere over Telegram
-│   ├── chat_takeover.py      # Reads an on-screen chat and replies in it
-│   ├── screen_agent.py       # Looks at the screen and works it, step by step
-│   ├── gmail_control.py      # Read, search, send and draft email
-│   ├── calendar_control.py   # Read and create calendar events
-│   ├── obsidian_vault.py     # Read and write notes in an Obsidian vault
-│   ├── document_review.py    # Review a document and report what should change
-│   ├── excel_writer.py       # Spreadsheet output
-│   ├── code_helper.py        # Write and run small programs
-│   ├── dev_agent.py          # Multi-file project work
-│   ├── image_generator.py    # Generate images
-│   ├── upload_video.py       # Upload the video on your Desktop to YouTube
-│   ├── youtube_video.py      # Search, summarise and fetch transcripts
-│   ├── printer_control.py    # 3D printers, over MQTT
-│   ├── home_assistant.py     # Smart-home devices
-│   ├── game_updater.py       # Update or install games through their launcher
-│   ├── flight_finder.py      # Flight search
-│   ├── shopping_list.py      # Shopping list
-│   ├── pomodoro.py           # Pomodoro timer
-│   ├── water_reminder.py     # Hydration reminders with intake tracking
-│   ├── quiz.py               # Spoken quizzes
-│   ├── spaced_repetition.py  # Flashcard review
-│   ├── calorie_counter.py    # Food through the webcam
-│   └── pushup_counter.py     # Counts pushups through the webcam
-├── actions/                  # Bundled skills — each self-describes via a TOOL dict + handler
-│                             #   Everything here drives the COMPUTER, which is what decides
-│                             #   whether a new skill belongs in this folder at all.
-│   ├── web_search.py         # Gemini + DDG parallel search (news, research, price, compare)
-│   ├── screen_processor.py   # Screen & webcam capture for vision
-│   ├── background_tasks.py   # Start, check, steer, finish or cancel a background task
-│   ├── routines.py           # Add, list, change, run or remove routines; quiet hours
-│   ├── background_monitor.py # User-configured topic watching — daily DDG check
-│   ├── proactive.py          # The check-in prompt — time/context/rotation-aware
-│   ├── reminder.py           # OS-native scheduled notifications, also said aloud
-│   ├── system_monitor.py     # CPU / RAM / GPU / temperature telemetry
-│   ├── computer_settings.py  # Volume, brightness, WiFi, power (per-OS)
-│   ├── computer_control.py   # Keyboard shortcuts, mouse, window management
-│   ├── open_app.py           # Application launcher (per-OS name map)
-│   ├── browser_control.py    # Web browser control
-│   ├── file_controller.py    # File system operations
-│   ├── file_processor.py     # Document reading and summarization
-│   ├── send_message.py       # Messaging integration
-│   ├── weather_report.py     # Live weather data
-│   ├── video_player.py       # Plays video on the HUD, where the avatar normally is
-│   └── desktop.py            # Desktop and taskbar control
+Mark-LVIII/
+├── main.py                       # Core loop — Gemini Live session, audio I/O, clap/wake, voice confirmations, tool dispatch
+├── ui.py                         # JarvisUI — what main.py builds and plugins receive as `player`
+├── AGENTS.md                     # Developer & agent workspace rules
+├── readme.md                     # Complete documentation (this file)
+├── requirements.txt              # Python package requirements
+├── setup.py                      # OS-aware installer (skips wrong-OS dependencies, checks Python)
+├── .gitignore                    # Keeps API keys, TLS certs, WhatsApp sessions, and personal DBs out of git
+├── LICENSE                       # License text (CC BY-NC 4.0)
+├── gui/                          # The PyQt6 HUD itself
+│   ├── __init__.py
+│   ├── theme.py                  # Palette, config, constants, version
+│   ├── style.py                  # Fonts by family fallback, blends, chamfers, button styles
+│   ├── hud.py                    # Centre canvas — backdrop, reactor or face, waveform, state
+│   ├── reactor.py                # 3-D reactor core — depth-cued projection, cached static layers
+│   ├── widgets.py                # Glass panels, gauges, sparkline, log, task and routine rows
+│   ├── window.py                 # MainWindow — header, columns, drawers, wake/clap toggles, content panel
+│   ├── overlays.py               # Setup, customise, memory, plugins, audio & voice/click confirm banners
+│   ├── providers_panel.py        # ENGINE & PROVIDERS
+│   ├── skydive_overlay.py        # Click-through multi-monitor DPI overlay, per-mark close, dual AI cursor, top-center bar
+│   └── metrics.py                # CPU / RAM / GPU / network readings
+├── agents/                       # Background agents, one Markdown file each
+│   ├── general.md                # Everyday long work
+│   └── researcher.md             # Deep research (mode: research)
+├── providers/                    # OPTIONAL — never imported unless configured
+│   ├── __init__.py
+│   ├── base.py                   # Contract: Engine / LLM / STT / TTS, caps, Live-shaped events
+│   ├── registry.py               # Discovery and construction — on-demand import
+│   ├── schema.py                 # Tool declarations: Gemini <-> OpenAI <-> Anthropic, and budget
+│   ├── audio.py                  # Sample rates and formats — 16 kHz in, 24 kHz out
+│   ├── llm_openai.py             # /v1/chat/completions endpoints + Gemini 4 Hydrogen preset
+│   ├── stt_whisper.py            # faster-whisper on CPU or transcription API
+│   ├── tts_piper.py              # Neural voice, ~50 languages, follows spoken language
+│   ├── tts_system.py             # Windows SAPI / macOS say / Linux espeak-ng
+│   ├── tts_elevenlabs.py         # ElevenLabs streamed voice
+│   ├── engine_pipeline.py        # STT -> LLM -> TTS wearing the Live session interface + turn-end VAD
+│   └── _tests.py                 # `python -m providers._tests` — offline self-test suite (105 checks)
+├── plugins/                      # OPTIONAL skills (delete any file to remove it on next launch)
+│   ├── __init__.py
+│   ├── _template.py              # Single-file skill template
+│   ├── _whatsapp_core.py         # Shared WhatsApp Web/Desktop helpers
+│   ├── whatsapp_call.py          # Place/end WhatsApp voice/video calls
+│   ├── whatsapp_guard.py         # Incoming WhatsApp call triage
+│   ├── telegram_remote.py        # Control JARVIS via Telegram bot
+│   ├── chat_takeover.py          # Screen chat auto-responder
+│   ├── screen_agent.py           # Step-by-step vision agent
+│   ├── gmail_control.py          # Read, search, send and draft email
+│   ├── calendar_control.py       # Read and create calendar events
+│   ├── obsidian_vault.py         # Read/write notes in an Obsidian vault
+│   ├── document_review.py        # Review a document
+│   ├── excel_writer.py           # Spreadsheet generator
+│   ├── code_helper.py            # Standalone coding helper
+│   ├── dev_agent.py              # Multi-file dev launcher (VS Code / project runner)
+│   ├── image_generator.py        # Image generation
+│   ├── upload_video.py           # YouTube video uploader
+│   ├── youtube_video.py          # YouTube search, summary & transcripts
+│   ├── printer_control.py        # 3D printer telemetry/control over MQTT
+│   ├── home_assistant.py         # Smart-home device control
+│   ├── game_updater.py           # Game launcher updater
+│   ├── flight_finder.py          # Flight search
+│   ├── shopping_list.py          # Shopping list
+│   ├── pomodoro.py               # Pomodoro timer
+│   ├── water_reminder.py         # Hydration reminders
+│   ├── quiz.py                   # Spoken quizzes
+│   ├── spaced_repetition.py      # Flashcard review
+│   ├── calorie_counter.py        # Webcam food logging
+│   └── pushup_counter.py         # Webcam rep counter
+├── actions/                      # Bundled computer-control tools (never import Qt widgets)
+│   ├── web_search.py             # Gemini + DDG parallel search
+│   ├── screen_processor.py       # Screen & webcam capture for vision
+│   ├── background_tasks.py       # Start/steer/cancel background tasks
+│   ├── routines.py               # Routines & quiet hours
+│   ├── background_monitor.py     # Daily background topic watch
+│   ├── proactive.py              # Context-aware check-ins
+│   ├── reminder.py               # OS-native scheduled notifications
+│   ├── system_monitor.py         # CPU / RAM / GPU / temperature telemetry
+│   ├── computer_settings.py      # Volume, brightness, WiFi, power (per-OS)
+│   ├── computer_control.py       # Keyboard shortcuts, mouse, search/close actions
+│   ├── desktop.py                # Desktop and taskbar control
+│   ├── desktop_fast_tools.py     # Atomic fast tools: move, click, double_click, drag, scroll, type_text, press_key, read_screen
+│   ├── dictation_control.py      # Toggle Command vs continuous Dictation Mode
+│   ├── window_manager.py         # Active/background window listing, focusing & closing
+│   ├── open_app.py               # Application launcher (per-OS map)
+│   ├── browser_control.py        # Normal Chrome CDP + Playwright + fallback web automation
+│   ├── chess_assistant.py        # Board vision + Stockfish / AI best move & mouse execution
+│   ├── code_helper.py            # Run/debug local snippets
+│   ├── dev_agent.py              # VS Code / workspace automation
+│   ├── file_controller.py        # File & folder operations
+│   ├── file_processor.py         # Read/summarize documents
+│   ├── flight_finder.py          # Flight lookups
+│   ├── game_updater.py           # Game launcher checks
+│   ├── send_message.py           # Messaging (strictly voice or HUD confirmation-gated)
+│   ├── skydive_control.py        # Skydive desktop assistant tool surface
+│   ├── video_player.py           # Plays video on HUD
+│   ├── weather_report.py         # Live weather report
+│   └── youtube_video.py          # YouTube search/playback integration
 ├── memory/
-│   ├── memory_manager.py     # Load/save long_term.json — sessions, monitors, identity
-│   ├── config_manager.py     # api_keys.json access — key, OS, name, voice, colour, toggles
-│   ├── long_term.json        # Persistent store — created on first run
-│   ├── routines.json         # Your routines and quiet hours (git-ignored)
-│   └── tasks/                # Background tasks and their step-by-step checkpoints (git-ignored)
-├── dashboard/                # Phone control — paired by QR code, one-time key
-│   ├── server.py             # FastAPI + uvicorn; HTTP by default, HTTPS opt-in
-│   └── static/               # The phone page and its login screen
+│   ├── __init__.py
+│   ├── memory_manager.py         # SQLite + JSON preferences, sessions, episodic task memory
+│   └── config_manager.py         # Runtime access to git-ignored config/api_keys.json flags
+├── dashboard/                    # Phone control — paired by QR code, one-time key
+│   ├── __init__.py
+│   ├── server.py                 # FastAPI + uvicorn; HTTP default, HTTPS opt-in
+│   └── static/                   # Phone SPA & login screen (`app.html`, `login.html`, `crypto-js.min.js`)
 ├── core/
-│   ├── tasks/                # The background task engine
-│   │   ├── engine.py         # Queue, workers, budgets, checkpoints, resume, cancel / finish / steer
-│   │   ├── research.py       # Deep research stages; quotes checked against saved pages
-│   │   ├── agents.py         # Reads agents/*.md
-│   │   ├── tools.py          # What an agent may use — nothing that acts
-│   │   ├── web.py            # Page fetching with the private-address and redirect guard
-│   │   ├── brain.py          # One model turn with tools, on the same ladder
-│   │   ├── store.py          # Atomic JSON on disk
-│   │   └── desktop.py        # How a finished task is announced on this computer
-│   ├── routines/             # The routine engine
-│   │   ├── rules.py          # When a time rule next fires
-│   │   ├── engine.py         # Triggers, lateness, quiet hours
-│   │   └── desktop.py        # Built-in routines and the migration from old settings
-│   ├── outcome.py            # What a tool tells the model: done / unverified / failed /
-│   │                         #   ask / started, plus the untrusted-content wrapper
-│   ├── appidentity.py        # Which applications are running, which one the user named,
-│   │                         #   and which processes are the assistant's own (never a target)
-│   ├── lazyimport.py         # Heavy third-party imports paid only if they are used
-│   ├── platform_support.py   # What THIS machine permits — Wayland, macOS permissions —
-│   │                         #   reported to the user and to the model, never guessed at
-│   ├── gemini.py             # One place for every one-shot Gemini call — model ladder, timeouts,
-│   │                         #   cooldowns, and the configured provider as one more rung
-│   ├── prompt.txt            # All prompt wording — {tokens} are filled from the live system at startup
-│   ├── avatar.py             # Avatar renderer — lighting, pose, expression, mouth (QPainter)
-│   ├── avatar_mesh.py        # Head geometry — loads the face, generates skull/neck/rigs
-│   ├── face_model.obj        # The face itself (MediaPipe canonical model, Apache-2.0, 25 KB)
-│   ├── viseme.py             # Transcript → mouth shapes, fused with the audio's timing
-│   ├── echo.py               # Tells your voice from the assistant's own echo; self-calibrating
-│   ├── hotkey.py             # Push-to-talk chord — global on Windows, windowed fallback elsewhere
-│   ├── undo.py               # One shared undo stack — actions register how to reverse themselves
-│   ├── confirm.py            # Irreversible-action gate — the token is issued by the UI, not the model
-│   ├── audio_devices.py      # Microphone / speaker list — filtered, measured, resolved by name
-│   ├── plugin_loader.py      # Plugin engine — discovery, validation, crash isolation
-│   ├── action_loader.py      # Bundled-action engine — the built-in twin of plugin_loader
-│   ├── wake_word.py          # Local "Hey Jarvis" detector — own thread, offline, opt-in
-│   ├── skydive.py            # Skydive controller, Auto router, speed/color/safety coordination
-│   ├── skydive_parser.py     # Strict 19-verb streaming LineParser
-│   ├── skydive_executor.py   # Single cancellable FIFO queue + UIA -> OCR -> coords targeting
-│   ├── skydive_instant.py    # Deterministic fast-path instant command matcher
-│   ├── skydive_planner.py    # Streaming vision planner (gemini-3.8-flash), ScreenHistory & verifier
-│   ├── skydive_background.py # Pointer-free Windows UI Automation pattern driver
-│   ├── skydive_early.py      # Partial speech early reversible router & live verbal corrections
-│   ├── skydive_safety.py     # Code-level risk checks, password block & untrusted screen wrapper
-│   └── skydive_hooks.py      # Tagged SendInput + Win32 WH_KEYBOARD_LL/WH_MOUSE_LL takeover & 2×Esc
-├── gui/skydive_overlay.py    # Click-through multi-monitor DPI overlay, per-mark close, AI cursor, top-center bar
-├── actions/skydive_control.py# Skydive tool surface (never imports Qt widgets)
-├── tests/test_skydive.py     # Offline unit & Qt widget test suite
+│   ├── __init__.py
+│   ├── _smoke_harness.py         # Startup/module import & smoke verifier
+│   ├── tasks/                    # Background task engine (`__init__.py`, `engine.py`, `research.py`, `agents.py`, `tools.py`, `web.py`, `brain.py`, `store.py`, `desktop.py`)
+│   ├── routines/                 # Routine engine (`__init__.py`, `rules.py`, `engine.py`, `desktop.py`)
+│   ├── action_loader.py          # Auto-discovery of `actions/` TOOL dicts
+│   ├── action_logger.py          # Annotated screenshot & per-action click logs
+│   ├── app_adapters.py           # Dedicated adapters (Chrome, YouTube, WhatsApp, Explorer, VS Code, Notepad)
+│   ├── appidentity.py            # Process/window matching without targeting JARVIS itself
+│   ├── audio_devices.py          # Filtered/measured mic & speaker selection
+│   ├── avatar.py                 # Holographic avatar renderer
+│   ├── avatar_mesh.py            # Head geometry + rigs
+│   ├── chess_engine.py           # Chess board parser, legal move validator & engine bridge
+│   ├── cloud.py                  # Unified cloud vision/LLM helpers
+│   ├── code_checks.py            # Static & runtime repo safety checks
+│   ├── confirm.py                # Voice + HUD confirmation gate (zero model self-approval)
+│   ├── echo.py                   # AdaptiveRoomFloor & self-echo guard
+│   ├── face_model.obj            # MediaPipe canonical 468-vertex face mesh (Apache-2.0)
+│   ├── gemini.py                 # Model ladders (incl. Gemini 4 Hydrogen), cooldowns, REST sanitizers
+│   ├── hotkey.py                 # Global Win32 / windowed push-to-talk chords
+│   ├── installer.py              # Dependency install helper
+│   ├── lazyimport.py             # Deferred third-party module loader
+│   ├── llm_client.py             # Shared HTTP LLM client utilities
+│   ├── outcome.py                # Structured `done`/`unverified`/`failed`/`ask` + untrusted content markers
+│   ├── perception.py             # Combined UIA + OCR + screenshot element perception
+│   ├── platform_support.py       # OS capability probing (Win32, Wayland, macOS)
+│   ├── plugin_loader.py          # Crash-isolated plugin discovery
+│   ├── prompt.txt                # System prompt template hydrated from live capabilities
+│   ├── screenact.py              # DPI-aware mouse/keyboard actuation, cursor restore & Win32 clamping
+│   ├── screenview.py             # Fast desktop capture, UIA tree & OCR screen reader
+│   ├── search_pipeline.py        # Multi-source web/app search orchestration
+│   ├── stt.py                    # Speech-to-text helpers
+│   ├── tls.py                    # Local self-signed dashboard certificate generator
+│   ├── tts.py                    # Text-to-speech helper abstractions
+│   ├── undo.py                   # Reversible action stack
+│   ├── viseme.py                 # Audio+transcript lip-sync
+│   ├── voice_modes.py            # Command Mode vs continuous Dictation Mode state machine
+│   ├── wake_word.py              # Offline NumPy `ClapDetector` + local `WakeWordDetector`
+│   ├── skydive.py                # Skydive controller, Auto router & safety coordination
+│   ├── skydive_parser.py         # Strict 19-verb streaming LineParser
+│   ├── skydive_executor.py       # Cancellable FIFO queue + UIA -> OCR -> coords targeting
+│   ├── skydive_instant.py        # Deterministic fast-path instant command matcher
+│   ├── skydive_planner.py        # Streaming vision planner, ScreenHistory & step verifier
+│   ├── skydive_scroll.py         # Column-voting frame diff scroll verifier
+│   ├── skydive_background.py     # Pointer-free Windows UI Automation pattern driver
+│   ├── skydive_early.py          # Partial speech early reversible router & live corrections
+│   ├── skydive_safety.py         # Code-level risk checks, password block & untrusted screen wrapper
+│   └── skydive_hooks.py          # Tagged SendInput + Win32 takeover & 2×Esc hooks
+├── docs/build/                   # Architecture & engineering build logs (`PROMPT.md`, `PLAN.md`, `PROGRESS.md`, `DECISIONS.md`, `FREEFALL_NOTES.md`, `MANUAL_TEST_CHECKLIST.md`)
+├── tests/
+│   ├── test_skydive.py           # Offline unit & Qt widget test suite (53 tests)
+│   └── test_stage_a_real_clicks.py # Windows live click/DPI verification harness
 └── config/
-    ├── api_keys.json         # API key, name, voice, colour, toggles — created on first launch (git-ignored)
-    └── certs/                # Self-signed TLS pair for the phone dashboard — generated locally (git-ignored)
+    ├── __init__.py
+    └── jarvis.ico                # App icon (runtime `api_keys.json` & `certs/` are git-ignored)
 ```
 
 ---
