@@ -3321,26 +3321,35 @@ class MainWindow(QMainWindow):
     def _show_setup(self):
         ov = SetupOverlay(self.centralWidget())
         cw = self.centralWidget()
-        ow, oh = 460, 440
+        ow, oh = 470, 515
         ov.setGeometry(
             (cw.width()  - ow) // 2,
             (cw.height() - oh) // 2,
             ow, oh,
         )
-        ov.done.connect(self._on_setup_done)
+        ov.done_keys.connect(self._on_setup_done_keys)
         ov.show()
         self._overlay = ov
 
+    def _on_setup_done_keys(self, key: str, key2: str, os_name: str):
+        from memory.config_manager import save_gemini_fallback_keys, update_config
+        fields = {"os_system": os_name, "local_only": not key}
+        if key:
+            fields["gemini_api_key"] = key
+        update_config(**fields)
+        if key2 and key2 != key:
+            save_gemini_fallback_keys([key2])
+        self._finalize_setup(key, os_name)
+
     def _on_setup_done(self, key: str, os_name: str):
-        # Merged into the settings, never written over them. This used to replace
-        # the whole file with these two keys, so re-entering a key after an
-        # "API key invalid" error erased every other setting — the wake word, the
-        # local engine, plugin credentials, the assistant's name.
         from memory.config_manager import update_config
         fields = {"os_system": os_name, "local_only": not key}
         if key:
             fields["gemini_api_key"] = key
         update_config(**fields)
+        self._finalize_setup(key, os_name)
+
+    def _finalize_setup(self, key: str, os_name: str):
         try:
             from core import gemini as _gemini
             _gemini.api_key(refresh=True)

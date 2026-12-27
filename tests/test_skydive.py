@@ -4060,5 +4060,145 @@ class Phase6RegressionTests(unittest.TestCase):
         self.assertEqual(inferred_b.peek().uci(), "e7e5")
 
 
+class JarvisSetupWizardTests(unittest.TestCase):
+    def test_jarvis_setup_wizard_and_backup_gemini_key(self):
+        import io
+        import subprocess
+        from PyQt6.QtWidgets import QLabel
+
+        import jarvis_setup
+        from core import gemini as _gemini
+        from gui.overlays import SetupOverlay
+
+        # 1. Clickable Google AI Studio link helper & batch launcher
+        self.assertEqual(jarvis_setup.GEMINI_API_KEY_URL, "https://aistudio.google.com/app/apikey")
+        bat_text = (ROOT / "JARVIS_Setup.bat").read_text(encoding="utf-8")
+        self.assertIn("jarvis_setup.py", bat_text)
+
+        with mock.patch("webbrowser.open", return_value=True) as mock_open:
+            self.assertTrue(jarvis_setup.open_api_key_page())
+            mock_open.assert_called_once_with("https://aistudio.google.com/app/apikey", new=2)
+
+        # 2. Primary + optional 2nd backup Gemini key persisted cleanly in isolated temp config
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_dir = Path(tmp) / "config"
+            cfg_file = cfg_dir / "api_keys.json"
+            with (
+                mock.patch.object(config_manager, "CONFIG_DIR", cfg_dir),
+                mock.patch.object(config_manager, "CONFIG_FILE", cfg_file),
+                mock.patch.object(config_manager, "_CONFIG_CACHE", None),
+                mock.patch.object(_gemini, "_KEY_FILE", cfg_file),
+            ):
+                try:
+                    # Fresh setup with optional 2nd key omitted
+                    res0 = jarvis_setup.save_setup_keys("key-primary-only", "", os_system="windows")
+                    self.assertTrue(res0["ok"])
+                    self.assertTrue(res0["has_primary"])
+                    self.assertFalse(res0["has_backup"])
+                    self.assertFalse(res0["local_only"])
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-only")
+                    self.assertEqual(config_manager.get_gemini_fallback_keys(), [])
+                    self.assertEqual(_gemini.api_key(refresh=True), "key-primary-only")
+                    self.assertEqual(_gemini.fallback_keys(), [])
+
+                    # Primary + Optional 2nd Backup key
+                    res = jarvis_setup.save_setup_keys(
+                        "key-primary-test",
+                        "key-backup-test",
+                        os_system="windows",
+                    )
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["has_primary"])
+                    self.assertTrue(res["has_backup"])
+                    self.assertFalse(res["local_only"])
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-test")
+                    self.assertEqual(config_manager.get_gemini_fallback_keys(), ["key-backup-test"])
+                    self.assertEqual(_gemini.api_key(refresh=True), "key-primary-test")
+                    self.assertEqual(_gemini.fallback_keys(), ["key-backup-test"])
+
+                    # Updating primary while leaving backup blank keeps existing backup key intact
+                    res2 = jarvis_setup.save_setup_keys("key-primary-rotated", "", os_system="windows")
+                    self.assertTrue(res2["has_primary"])
+                    self.assertTrue(res2["has_backup"])
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-rotated")
+                    self.assertEqual(config_manager.get_gemini_fallback_keys(), ["key-backup-test"])
+
+                    # Adding only a 2nd backup key preserves existing primary key
+                    res3 = jarvis_setup.save_setup_keys("", "key-backup-added", os_system="windows")
+                    self.assertTrue(res3["has_primary"])
+                    self.assertTrue(res3["has_backup"])
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-rotated")
+                    self.assertEqual(
+                        config_manager.get_gemini_fallback_keys(),
+                        ["key-backup-added", "key-backup-test"],
+                    )
+                finally:
+                    _gemini.api_key(refresh=True)
+
+        # 3. SetupOverlay Qt widget exposes Google AI Studio clickable link & optional key2 signal
+        app = QApplication.instance() or QApplication([])
+        _ = app
+        overlay = SetupOverlay()
+        try:
+            link_labels = [
+                lbl for lbl in overlay.findChildren(QLabel)
+                if "aistudio.google.com/app/apikey" in lbl.text()
+            ]
+            self.assertTrue(link_labels, "SetupOverlay missing Google AI Studio link label")
+            self.assertTrue(link_labels[0].openExternalLinks())
+
+            emitted: list[tuple[str, str, str]] = []
+            overlay.done_keys.connect(lambda k1, k2, os_n: emitted.append((k1, k2, os_n)))
+            overlay._key_input.setText("qt-primary")
+            overlay._key2_input.setText("qt-backup")
+            overlay._submit()
+            overlay._key_input.setText("qt-only")
+            overlay._key2_input.setText("")
+            overlay._submit()
+            self.assertEqual(len(emitted), 2)
+            self.assertEqual(emitted[0][:2], ("qt-primary", "qt-backup"))
+            self.assertEqual(emitted[1][:2], ("qt-only", ""))
+        finally:
+            overlay.deleteLater()
+
+        # 4. Dependency downloader streams subprocess output cleanly (mocked Popen)
+        class _FakeProc:
+            def __init__(self, rc: int, lines: list[str]):
+                self.stdout = io.StringIO("".join(lines))
+                self._rc = rc
+
+            def wait(self) -> int:
+                return self._rc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_setup = Path(tmp) / "setup.py"
+            fake_setup.write_text("print('ok')\n", encoding="utf-8")
+            logs: list[str] = []
+            with mock.patch("subprocess.Popen", return_value=_FakeProc(0, ["Installing...\n", "Done!\n"])):
+                ok, msg = jarvis_setup.download_required_files(on_output=logs.append, script_path=fake_setup)
+            self.assertTrue(ok, msg)
+            self.assertIn("Installing...", logs)
+            self.assertIn("Done!", logs)
+
+            with mock.patch("subprocess.Popen", return_value=_FakeProc(2, ["boom\n"])):
+                ok_fail, msg_fail = jarvis_setup.download_required_files(on_output=lambda _s: None, script_path=fake_setup)
+            self.assertFalse(ok_fail)
+            self.assertIn("2", msg_fail)
+
+            ok_missing, _ = jarvis_setup.download_required_files(script_path=Path(tmp) / "missing_setup.py")
+            self.assertFalse(ok_missing)
+
+        # 5. CLI `--help` smoke check
+        help_run = subprocess.run(
+            [sys.executable, str(ROOT / "jarvis_setup.py"), "--help"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(help_run.returncode, 0, help_run.stderr)
+        self.assertIn("--cli", help_run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

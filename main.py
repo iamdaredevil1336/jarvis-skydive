@@ -3388,8 +3388,20 @@ class JarvisLive:
         client being rebuilt on every reconnect.
         """
         if self._engine_caps is None:
+            keys = []
+            try:
+                p_k = (_get_api_key() or "").strip()
+                if p_k:
+                    keys.append(p_k)
+            except Exception:
+                pass
+            for fk in _gemini.fallback_keys():
+                if fk and fk not in keys:
+                    keys.append(fk)
+            idx = int(getattr(self, "_live_key_idx", 0) or 0) % max(1, len(keys))
+            active_key = keys[idx] if keys else _get_api_key()
             client = genai.Client(
-                api_key=_get_api_key(),
+                api_key=active_key,
                 http_options={"api_version": "v1beta"},
             )
             async with client.aio.live.connect(model=live_model,
@@ -3695,6 +3707,16 @@ class JarvisLive:
                 # not start today": one model means one daily limit, and the
                 # limit always arrives mid-conversation.
                 if _gemini.note_live_failure(live_model, err_str):
+                    fb_list = _gemini.fallback_keys()
+                    if fb_list:
+                        cur_idx = int(getattr(self, "_live_key_idx", 0) or 0)
+                        total_keys = 1 + len(fb_list)
+                        if cur_idx + 1 < total_keys:
+                            self._live_key_idx = cur_idx + 1
+                            self.ui.write_log("SYS: Switching to backup Gemini API key due to quota/rate limit.")
+                            self._conn_backoff = 0
+                            continue
+                        self._live_key_idx = 0
                     nxt = _gemini.live_model()
                     self.ui.write_log(
                         f"SYS: Switching to {nxt.split('/')[-1]} — the previous "
@@ -3736,8 +3758,15 @@ class JarvisLive:
                     )
                     continue
 
-                # Invalid API key — stop hammering the API, prompt re-configuration
+                # Invalid API key — rotate to backup key if available, else prompt re-configuration
                 if "API key not valid" in err_str or "1007" in err_str:
+                    fb_list = _gemini.fallback_keys()
+                    cur_idx = int(getattr(self, "_live_key_idx", 0) or 0)
+                    if fb_list and cur_idx + 1 < (1 + len(fb_list)):
+                        self._live_key_idx = cur_idx + 1
+                        self.ui.write_log("SYS: Primary API key rejected — switching to backup Gemini API key.")
+                        self._conn_backoff = 1
+                        continue
                     self.ui.write_log("ERR: API key invalid — please re-enter your key.")
                     self.ui.set_state("SLEEPING")
                     self.ui.prompt_reconfig()

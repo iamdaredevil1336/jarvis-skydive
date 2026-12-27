@@ -61,6 +61,7 @@ class _HudOverlay(QWidget):
 
 class SetupOverlay(_HudOverlay):
     done = pyqtSignal(str, str)
+    done_keys = pyqtSignal(str, str, str)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -93,17 +94,27 @@ class SetupOverlay(_HudOverlay):
 
         layout.addWidget(_lbl("◈  INITIALISATION REQUIRED", 13, True))
         layout.addWidget(_lbl("Configure J.A.R.V.I.S. before first boot.", 9, color=C.PRI_DIM))
-        layout.addSpacing(6)
+        link_lbl = QLabel(
+            '<a href="https://aistudio.google.com/app/apikey" '
+            f'style="color:{C.PRI}; text-decoration:underline;">'
+            'Get your free Google Gemini API key (aistudio.google.com)</a>'
+        )
+        link_lbl.setOpenExternalLinks(True)
+        link_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        link_lbl.setFont(hud_font(8, QFont.Weight.Bold))
+        link_lbl.setStyleSheet("background: transparent;")
+        layout.addWidget(link_lbl)
+        layout.addSpacing(4)
 
         sep = QFrame(); sep.setFrameShape(QFrame.Shape.HLine)
         sep.setStyleSheet(f"color: {C.BORDER};"); layout.addWidget(sep)
         layout.addSpacing(4)
 
-        layout.addWidget(_lbl("GEMINI API KEY", 8, color=C.TEXT_DIM,
+        layout.addWidget(_lbl("GEMINI API KEY #1 (PRIMARY)", 8, color=C.TEXT_DIM,
                                align=Qt.AlignmentFlag.AlignLeft))
         self._key_input = QLineEdit()
         self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key_input.setPlaceholderText("AIza…")
+        self._key_input.setPlaceholderText("AIza… (primary Gemini API key)")
         self._key_input.setFont(hud_font(10))
         self._key_input.setFixedHeight(32)
         self._key_input.setStyleSheet(f"""
@@ -114,7 +125,18 @@ class SetupOverlay(_HudOverlay):
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
         """)
         layout.addWidget(self._key_input)
-        layout.addSpacing(12)
+        layout.addSpacing(4)
+
+        layout.addWidget(_lbl("GEMINI API KEY #2 (OPTIONAL — BACKUP FOR BETTER STABILITY)", 8, color=C.TEXT_DIM,
+                               align=Qt.AlignmentFlag.AlignLeft))
+        self._key2_input = QLineEdit()
+        self._key2_input.setEchoMode(QLineEdit.EchoMode.Password)
+        self._key2_input.setPlaceholderText("Optional 2nd Gemini key for automatic 429 quota failover")
+        self._key2_input.setFont(hud_font(9))
+        self._key2_input.setFixedHeight(30)
+        self._key2_input.setStyleSheet(self._key_input.styleSheet())
+        layout.addWidget(self._key2_input)
+        layout.addSpacing(8)
 
         sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet(f"color: {C.BORDER};"); layout.addWidget(sep2)
@@ -169,7 +191,7 @@ class SetupOverlay(_HudOverlay):
             }}
             QPushButton:hover {{ color: {C.TEXT}; border: 1px solid {C.BORDER_B}; }}
         """)
-        local_btn.clicked.connect(lambda: self.done.emit("", self._sel_os))
+        local_btn.clicked.connect(lambda: (self.done.emit("", self._sel_os), self.done_keys.emit("", "", self._sel_os)))
         layout.addWidget(local_btn)
 
     def _sel(self, key: str):
@@ -195,6 +217,7 @@ class SetupOverlay(_HudOverlay):
 
     def _submit(self):
         key = self._key_input.text().strip()
+        key2 = self._key2_input.text().strip()
         if not key:
             self._key_input.setStyleSheet(
                 self._key_input.styleSheet() +
@@ -202,6 +225,7 @@ class SetupOverlay(_HudOverlay):
             )
             return
         self.done.emit(key, self._sel_os)
+        self.done_keys.emit(key, key2, self._sel_os)
 
 
 class HueWheel(QWidget):

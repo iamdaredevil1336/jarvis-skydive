@@ -825,11 +825,33 @@ It is held in memory only, deliberately: writing it to disk would make a fresh l
 
 ## ⚡ Quick Start
 
+### Option A — 1-Click Guided Setup (Recommended on Windows / Desktop)
+
+1. Clone or download the repository:
+   ```bash
+   git clone https://github.com/iamdaredevil1336/jarvis-skydive.git
+   cd jarvis-skydive
+   ```
+2. Double-click **`JARVIS_Setup.bat`** (Windows) or run:
+   ```bash
+   python jarvis_setup.py
+   ```
+3. The setup window gives you:
+   - A **clickable link** directly to Google AI Studio (`https://aistudio.google.com/app/apikey`) to create/copy your key
+   - **Primary Gemini API Key** + **Optional 2nd Backup Gemini API Key** (automatic 429 quota/rate-limit failover for smoother, uninterrupted voice & Skydive)
+   - Automatic download & installation of all required Python packages and Playwright browsers (`setup.py`)
+4. Launch JARVIS:
+   ```bash
+   python main.py
+   ```
+
+### Option B — Manual CLI Setup
+
 ```bash
 git clone https://github.com/iamdaredevil1336/jarvis-skydive.git
 cd jarvis-skydive
 python setup.py        # installs deps for YOUR OS + Playwright/browser tooling
-python main.py         # first launch prompts safely for your own API key -> config/api_keys.json
+python main.py         # first launch prompts safely for Primary + optional 2nd backup API key -> config/api_keys.json
 ```
 
 > 🔐 **No API keys or personal data are included in this repository.** `.gitignore` blocks `config/api_keys.json`, TLS certificates, linked WhatsApp web sessions, SQLite memory databases, and logs. On first launch, enter your own Gemini API key (or configure local Ollama/OpenAI-compatible models in **⚙ → ENGINE & PROVIDERS**).
@@ -870,6 +892,8 @@ Mark-LVIII/
 ├── AGENTS.md                     # Developer & agent workspace rules
 ├── readme.md                     # Complete documentation (this file)
 ├── requirements.txt              # Python package requirements
+├── JARVIS_Setup.bat              # Double-click Windows setup launcher (opens setup wizard & installs deps)
+├── jarvis_setup.py               # GUI + CLI setup wizard (Google AI Studio link, 2 Gemini keys, installer)
 ├── setup.py                      # OS-aware installer (skips wrong-OS dependencies, checks Python)
 ├── .gitignore                    # Keeps API keys, TLS certs, WhatsApp sessions, and personal DBs out of git
 ├── LICENSE                       # License text (CC BY-NC 4.0)

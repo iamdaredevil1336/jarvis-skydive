@@ -95,14 +95,20 @@ def _read_for_write() -> dict:
     return {}
 
 @_locked
-def save_api_keys(gemini_api_key: str) -> None:
+def save_api_keys(gemini_api_key: str, backup_api_key: str = "") -> None:
     ensure_config_dir()
 
     data = _read_for_write()
 
-    data["gemini_api_key"] = gemini_api_key.strip()
-    if data["gemini_api_key"]:
+    primary = (gemini_api_key or "").strip()
+    backup = (backup_api_key or "").strip()
+    data["gemini_api_key"] = primary
+    if primary:
         data.pop("local_only", None)     # a key given is a choice to use Gemini again
+    if backup and backup != primary:
+        existing = [str(k or "").strip() for k in (data.get("gemini_fallback_keys") or []) if str(k or "").strip()]
+        merged = [backup] + [k for k in existing if k not in (backup, primary)]
+        data["gemini_fallback_keys"] = merged
     _write_config(data)
 
 def load_api_keys() -> dict:
@@ -141,6 +147,33 @@ def load_api_keys() -> dict:
 
 def get_gemini_key() -> str | None:
     return load_api_keys().get("gemini_api_key")
+
+
+def get_gemini_fallback_keys() -> list[str]:
+    """Return optional backup Gemini API keys (excluding empty strings and the primary key)."""
+    data = load_api_keys()
+    primary = str(data.get("gemini_api_key") or "").strip()
+    raw = data.get("gemini_fallback_keys") or []
+    out: list[str] = []
+    for item in raw if isinstance(raw, list) else []:
+        k = str(item or "").strip()
+        if k and k != primary and k not in out:
+            out.append(k)
+    return out
+
+
+@_locked
+def save_gemini_fallback_keys(keys: list[str]) -> None:
+    ensure_config_dir()
+    data = _read_for_write()
+    primary = str(data.get("gemini_api_key") or "").strip()
+    cleaned: list[str] = []
+    for item in keys or []:
+        k = str(item or "").strip()
+        if k and k != primary and k not in cleaned:
+            cleaned.append(k)
+    data["gemini_fallback_keys"] = cleaned
+    _write_config(data)
 
 def is_configured() -> bool:
     key = get_gemini_key()
