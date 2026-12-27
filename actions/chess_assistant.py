@@ -29,6 +29,8 @@ _BOARD_CACHE: dict[str, Any] = {
     "rect": None,          # (left, top, width, height) in desktop logical px
     "bottom_side": "white",
     "last_fen": "",
+    "post_move_fen": "",
+    "post_move_gray": None,
     "updated_at": 0.0,
 }
 _CACHE_TTL_S = 120.0
@@ -415,6 +417,32 @@ def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: b
     board_obj = chess_engine.normalize_fen_board(fen_board, turn=turn_char) if fen_board else None
     backup_data: dict[str, Any] = {}
 
+    # Fast, artwork-immune legal-delta tracking from our last settled post-move board
+    if (
+        board_obj is None
+        and not force_redetect
+        and _BOARD_CACHE.get("post_move_fen")
+        and _BOARD_CACHE.get("post_move_gray") is not None
+    ):
+        try:
+            import chess
+            img, _pm, mon_log = img_ctx or _capture_screen_pil()
+            img_ctx = (img, _pm, mon_log)
+            px_l, px_t, px_w, px_h = _logical_rect_to_phys(rect, img.size, mon_log)
+            crop_cur = img.crop((px_l, px_t, min(img.width, px_l + px_w), min(img.height, px_t + px_h)))
+            cur_gray = chess_engine.board_gray_array(crop_cur)
+            prev_b = chess.Board(str(_BOARD_CACHE["post_move_fen"]))
+            inferred = chess_engine.infer_opponent_move_from_boards(
+                prev_b,
+                _BOARD_CACHE["post_move_gray"],
+                cur_gray,
+                bottom_side=side,
+            )
+            if inferred is not None and (not bottom_override or inferred.turn == (chess.BLACK if side == "black" else chess.WHITE)):
+                board_obj = inferred
+        except Exception:
+            board_obj = None
+
     if board_obj is None:
         img, _pm, mon_log = img_ctx or _capture_screen_pil()
         px_l, px_t, px_w, px_h = _logical_rect_to_phys(rect, img.size, mon_log)
@@ -423,14 +451,16 @@ def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: b
 
         prompt = (
             f"Read this sharp chess board image carefully (rim labels show files & ranks; bottom_side={side}).\n"
+            "Some boards use stylized or custom piece art (helmets, skulls, minimal icons) — distinguish King (cross/crown top) from Queen (multiple points/coronet), Bishop (slit/mitre), and Pawn cleanly.\n"
+            "Check the two highlighted squares showing the last move so 'turn' matches whose turn it is NOW.\n"
             "Return 'rows': an array of EXACTLY 8 strings from rank 8 down to rank 1, where each string has EXACTLY 8 characters "
             "(White=PNBRQK uppercase, Black=pnbrqk lowercase, '.'=empty square — e.g. 'rnbqkbnr', '........', 'R..QRK..').\n"
-            "CRITICAL: Verify EVERY piece including BOTH Kings: there MUST be 1 White King ('K') and 1 Black King ('k'). Do not confuse a King with a Queen or Rook.\n"
-            "Also include your best move ('best_from', 'best_to', 'san', 'reason') for the player at the bottom.\n"
+            "CRITICAL: Verify EVERY piece including BOTH Kings: there MUST be 1 White King ('K') and 1 Black King ('k').\n"
+            "Also suggest a strong legal move ('best_from', 'best_to', 'san', 'reason') for the active turn.\n"
             'Return ONLY valid JSON: {"bottom_side": "white"|"black", "turn": "w"|"b", "rows": ["...", ...], '
             '"best_from": "e2", "best_to": "e4", "san": "e4", "reason": "one short sentence"}'
         )
-        resp = gemini.call([prompt, labeled], tier=gemini.FAST, timeout_ms=16_000)
+        resp = gemini.call([prompt, labeled], tier=gemini.SMART, timeout_ms=20_000)
         data = _extract_json_obj(getattr(resp, "text", "") if resp is not None else "")
         if not data:
             return {"ok": False, "error": "Could not read chess board from screen right now."}
@@ -451,7 +481,7 @@ def _read_position_and_best_move(*, bottom_override: str = "", force_redetect: b
 
     if board_obj is not None:
         _BOARD_CACHE["last_fen"] = board_obj.fen()
-        best = chess_engine.find_best_move(board_obj.fen(), max_time_s=1.4, max_depth=4)
+        best = chess_engine.find_best_move(board_obj.fen(), max_time_s=2.2, max_depth=6)
         if best.get("ok"):
             return {
                 "ok": True,
@@ -658,6 +688,18 @@ def move_piece(
                 except Exception:
                     updated_fen = ""
             _BOARD_CACHE["last_fen"] = updated_fen
+            _BOARD_CACHE["post_move_fen"] = updated_fen
+            if updated_fen and pre_to_patch is not None:
+                try:
+                    time.sleep(0.16)
+                    img_pm, _pm2, mon_pm = _capture_screen_pil()
+                    px_l, px_t, px_w, px_h = _logical_rect_to_phys(rect, img_pm.size, mon_pm)
+                    crop_pm = img_pm.crop((px_l, px_t, min(img_pm.width, px_l + px_w), min(img_pm.height, px_t + px_h)))
+                    _BOARD_CACHE["post_move_gray"] = chess_engine.board_gray_array(crop_pm)
+                except Exception:
+                    _BOARD_CACHE["post_move_gray"] = None
+            else:
+                _BOARD_CACHE["post_move_gray"] = None
 
         action_logger.log_action(
             "chess_move",
@@ -701,7 +743,7 @@ def chess_assistant(parameters: dict, player=None, **_ctx) -> str:
     action = str(p.get("action") or "suggest_move").strip().lower()
 
     if action == "reset_board":
-        _BOARD_CACHE.update({"rect": None, "last_fen": "", "updated_at": 0.0})
+        _BOARD_CACHE.update({"rect": None, "last_fen": "", "post_move_fen": "", "post_move_gray": None, "updated_at": 0.0})
         return outcome.done("chess_assistant", action="reset_board", detail="Cleared cached board coordinates and FEN.")
 
     if action in ("set_board", "detect_board"):

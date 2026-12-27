@@ -498,6 +498,15 @@ def save_preferred_browser(browser: str) -> None:
     _save_flag("preferred_browser", b)
 
 
+def get_chrome_cdp_auto_attach() -> bool:
+    """Only attach Playwright CDP automatically when explicitly enabled by the user."""
+    return bool(load_api_keys().get("chrome_cdp_auto_attach", False))
+
+
+def save_chrome_cdp_auto_attach(enabled: bool) -> None:
+    _save_flag("chrome_cdp_auto_attach", bool(enabled))
+
+
 # ── Audio devices ────────────────────────────────────────────────────────────
 # Stored as device NAMES, not sounddevice indices. Indices shift every time a
 # USB device is plugged in or removed, so a saved index silently starts pointing

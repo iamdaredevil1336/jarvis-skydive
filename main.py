@@ -157,7 +157,7 @@ def _pcm_level(samples) -> float:
 # F2 is high for spread vowels (/i/, /e/) and low for rounded ones (/u/, /o/).
 # Extra time beyond the device's reported output latency before the microphone
 # is trusted again: covers room decay and the speaker's own settling.
-_TAIL_MARGIN = 0.45
+_TAIL_MARGIN = 0.55
 
 # How long a sent turn may go unanswered before the session is presumed dead.
 #
@@ -2449,7 +2449,7 @@ class JarvisLive:
                 skydive_barge_in=self._skydive_barge_in,
                 is_user_speech=is_user,
                 barge_hits=self._barge_hits,
-                required_blocks=self._echo.required_blocks,
+                required_blocks=max(5, self._echo.required_blocks + 2),
             )
             self._barge_hits = dec.barge_hits
             if dec.feed_wake:
@@ -2647,7 +2647,7 @@ class JarvisLive:
                                 asst_kw = (getattr(self, "_asst_name", "jarvis") or "jarvis").strip().lower()
                                 with self._speaking_lock:
                                     currently_speaking = self._is_speaking
-                                if currently_speaking and (
+                                if currently_speaking and not self._tail_active() and (
                                     asst_kw in low_partial
                                     or any(w in low_partial.split() for w in ("stop", "quiet", "ruko", "cancel"))
                                 ):

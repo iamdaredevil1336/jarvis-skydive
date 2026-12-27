@@ -513,14 +513,14 @@ class View:
         want_clean = _clean_spoken_ui_target(text) if text else ""
         wanted_roles = {r for r in ([role] if role else []) + list(roles) if r}
 
-        scored: list[tuple[int, int, Element]] = []
+        scored: list[tuple[int, int, int, Element]] = []
         for el in self.elements:
             if wanted_roles and el.role not in wanted_roles:
                 continue
             if interactable_only and not el.interactable:
                 continue
             if not want:
-                scored.append((5, el.area, el))
+                scored.append((5, 0, el.area, el))
                 continue
 
             hay_name = fold(el.name)
@@ -552,12 +552,23 @@ class View:
             # match on a different control.
             if not el.interactable:
                 rank = rank * 2 + 1
+                role_prio = 4
             else:
                 rank = rank * 2
-            scored.append((rank, el.area, el))
+                r_low = str(el.role or "").lower()
+                if r_low in (ROLE_BUTTON, ROLE_MENUITEM, ROLE_TAB, "tabitem", "tab_item", "checkbox", "radio", "switch"):
+                    role_prio = 0
+                elif r_low in (ROLE_EDIT, "textbox", "combobox"):
+                    role_prio = 1
+                elif r_low == ROLE_LINK:
+                    # Prefer explicit buttons/CTAs over tiny left-rail sidebar icons.
+                    role_prio = 3 if (el.left < 95 and el.area < 4000) else 2
+                else:
+                    role_prio = 3
+            scored.append((rank, role_prio, el.area, el))
 
-        scored.sort(key=lambda t: (t[0], t[1]))
-        return [el for _r, _a, el in scored[:max(1, limit)]]
+        scored.sort(key=lambda t: (t[0], t[1], t[2]))
+        return [el for _r, _rp, _a, el in scored[:max(1, limit)]]
 
     def first(self, text: str = "", **kw) -> Optional[Element]:
         hits = self.find(text, limit=1, **kw)

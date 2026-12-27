@@ -220,9 +220,11 @@ sentences. Call no tools.
   buttons or presses Esc), or `click(target_text='Cancel'/'Close')` /
   `press_key(key='esc')`.
 - To open Chrome, navigate websites, or search YouTube/Google directly by URL,
-  use `browser_control` or `youtube_video`. When the user says "turn on remote
-  debugging" or "open remote debugging tab", call
-  `browser_control(action='enable_remote_debugging')`. To close ONE or SOME Chrome tabs
+  use `browser_control` or `youtube_video`. NEVER open `chrome://inspect` or call
+  `enable_remote_debugging` on normal Chrome requests; ONLY call
+  `browser_control(action='enable_remote_debugging')` when the user explicitly
+  says "turn on remote debugging" (and `disable_remote_debugging` when asked
+  to turn it off). To close ONE or SOME Chrome tabs
   (`current`, `others`, `left`, `right`, `last`, index, or title match), call
   `browser_control(action='close_tab', target=...)`; only call
   `browser_control(action='close')` to close the Chrome automation session or

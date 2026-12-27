@@ -1724,11 +1724,24 @@ def browser_control(
 
     if action in ("enable_remote_debugging", "remote_debugging", "enable_cdp"):
         from core.app_adapters import _CHROME
+        from memory.config_manager import save_chrome_cdp_auto_attach
+        save_chrome_cdp_auto_attach(True)
         dres = _CHROME.enable_remote_debugging_desktop()
         if dres.get("ok"):
             result = outcome.done("browser_control", action="enable_remote_debugging", **dres)
         else:
             result = outcome.failed("browser_control", str(dres.get("error") or "Could not open Chrome remote debugging tab."))
+        _log(player, result)
+        return result
+
+    if action in ("disable_remote_debugging", "disable_cdp", "stop_remote_debugging"):
+        from core.app_adapters import _CHROME
+        from memory.config_manager import save_chrome_cdp_auto_attach
+        save_chrome_cdp_auto_attach(False)
+        if _registry.has("chrome"):
+            _registry.close_one("chrome")
+        dres = _CHROME.disable_remote_debugging_desktop()
+        result = outcome.done("browser_control", action="disable_remote_debugging", **dres)
         _log(player, result)
         return result
 
@@ -1788,8 +1801,10 @@ def browser_control(
     # (`chrome://inspect/#remote-debugging`), navigate directly through CDP so
     # the loaded URL is verified in the user's real signed-in Chrome.
     if action in ("go_to", "search", "new_tab"):
+        from memory.config_manager import get_chrome_cdp_auto_attach
+        auto_cdp = get_chrome_cdp_auto_attach()
         use_cdp = _registry.has(browser) or (
-            browser in (None, "chrome") and discover_chrome_cdp().get("ok", False)
+            browser in (None, "chrome") and auto_cdp and discover_chrome_cdp().get("ok", False)
         )
         if use_cdp:
             try:
@@ -1872,8 +1887,12 @@ def browser_control(
         return result
 
     # ── Interactive actions (click/type/read/tabs/dom…) ──────────────────────
+    from memory.config_manager import get_chrome_cdp_auto_attach
+    auto_cdp_i = get_chrome_cdp_auto_attach()
     use_cdp_interactive = _registry.has(browser) or (
-        browser in (None, "chrome") and discover_chrome_cdp().get("ok", False)
+        browser in (None, "chrome")
+        and (auto_cdp_i or action in ("dom_snapshot", "fill_form"))
+        and discover_chrome_cdp().get("ok", False)
     )
     if not use_cdp_interactive and browser in (None, "chrome"):
         result = _desktop_chrome_interactive(action, params)
@@ -2115,7 +2134,7 @@ TOOL = {
         "properties": {
             "action": {
                 "type": "STRING",
-                "description": "cdp_status | enable_remote_debugging | go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | dom_snapshot | list_tabs | switch_tab | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
+                "description": "cdp_status | enable_remote_debugging | disable_remote_debugging | go_to | search | click | type | scroll | fill_form | smart_click | smart_type | get_text | get_url | dom_snapshot | list_tabs | switch_tab | press | new_tab | close_tab | screenshot | back | forward | reload | switch | list_browsers | close | close_all"
             },
             "browser": {
                 "type": "STRING",

@@ -3966,6 +3966,99 @@ class Phase6RegressionTests(unittest.TestCase):
         finally:
             bar.close()
 
+    def test_chrome_no_auto_cdp_echo_precision_and_3200_chess(self):
+        import io as _io
+        import chess
+        import numpy as np
+        from actions import browser_control
+        from core import app_adapters, chess_engine, echo, screenview
+        from memory import config_manager
+
+        # 1) Normal Chrome browsing stays in desktop mode (never attaches CDP banner unless explicitly enabled)
+        with mock.patch("memory.config_manager.get_chrome_cdp_auto_attach", return_value=False), \
+             mock.patch.object(browser_control._registry, "has", return_value=False), \
+             mock.patch.object(browser_control, "discover_chrome_cdp", return_value={"ok": True, "endpoints": ["http://127.0.0.1:9222"]}), \
+             mock.patch.object(browser_control._registry, "get", side_effect=AssertionError("must not auto-attach Playwright CDP")), \
+             mock.patch.object(app_adapters._CHROME, "open_url_desktop", return_value={"ok": True, "backend": "chrome_desktop", "url": "https://youtube.com", "title": "YouTube"}):
+            res_open = browser_control.browser_control({"action": "go_to", "url": "https://youtube.com", "browser": "chrome"})
+        self.assertIn("status=done", res_open)
+        self.assertIn("chrome_desktop", res_open)
+
+        # disable_remote_debugging shuts off auto-attach flag cleanly
+        with mock.patch("memory.config_manager.save_chrome_cdp_auto_attach") as m_save_cdp, \
+             mock.patch.object(browser_control, "discover_chrome_cdp", return_value={"ok": False}):
+            res_dis = browser_control.browser_control({"action": "disable_remote_debugging"})
+        self.assertIn("status=done", res_dis)
+        m_save_cdp.assert_called_once_with(False)
+
+        # 2) Tail echo guard requires sustained blocks before clearing tail
+        d_tail_1 = echo.evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=False, tail_active=True,
+            full_mic_always=True, skydive_active=True, skydive_barge_in=True,
+            is_user_speech=True, barge_hits=0, required_blocks=3,
+        )
+        self.assertFalse(d_tail_1.stream)
+        self.assertFalse(d_tail_1.clear_tail)
+        self.assertEqual(d_tail_1.barge_hits, 1)
+
+        d_tail_3 = echo.evaluate_mic_frame(
+            wake_enabled=False, awake=True, ptt_enabled=False, ptt_held=False,
+            user_muted=False, phone_active=False, jarvis_speaking=False, tail_active=True,
+            full_mic_always=True, skydive_active=True, skydive_barge_in=True,
+            is_user_speech=True, barge_hits=2, required_blocks=3,
+        )
+        self.assertTrue(d_tail_3.stream)
+        self.assertTrue(d_tail_3.clear_tail)
+
+        # 3) View.find prefers real Play <button> CTA over small left-rail Play <link> icon
+        sidebar_link = screenview.Element(
+            eid=1, role=screenview.ROLE_LINK, name="Play", value="",
+            left=10, top=254, width=50, height=50,
+        )
+        primary_btn = screenview.Element(
+            eid=2, role=screenview.ROLE_BUTTON, name="Play", value="",
+            left=1020, top=1000, width=550, height=110,
+        )
+        v_play = screenview.View(source="uia", degraded=False, app="chrome.exe", title="Chess.com", elements=[sidebar_link, primary_btn])
+        best_play = v_play.find("Play", limit=1)
+        self.assertEqual(len(best_play), 1)
+        self.assertEqual(best_play[0].eid, 2)
+
+        # 4) Chess Engine: Cloud Stockfish NNUE parser + Mate-in-2 offline TT solver + delta board tracking
+        fake_sf_resp = mock.MagicMock()
+        fake_sf_resp.read.return_value = b'{"success":true,"evaluation":-0.25,"mate":null,"bestmove":"bestmove e7e5 ponder g1f3"}'
+        fake_sf_resp.__enter__.return_value = fake_sf_resp
+        fake_sf_resp.__exit__.return_value = False
+        with mock.patch.object(chess_engine, "_try_stockfish", return_value=None), \
+             mock.patch("urllib.request.urlopen", side_effect=[OSError("offline lichess"), fake_sf_resp]):
+            res_sf = chess_engine.find_best_move("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1", max_time_s=1.5)
+        self.assertTrue(res_sf["ok"])
+        self.assertEqual(res_sf["uci"], "e7e5")
+        self.assertIn("stockfish", res_sf["engine"])
+
+        # Forced back-rank checkmate (1. Rc8# — Qa6 protects b7) + forced Mate-in-2 (offline TT solver)
+        m2_fen = "k7/pp6/Q7/8/8/8/8/1KR5 w - - 0 1"
+        res_m2 = chess_engine.find_best_move(m2_fen, max_time_s=1.5, max_depth=5, use_cloud=False)
+        self.assertTrue(res_m2["ok"])
+        self.assertEqual(res_m2["uci"], "c1c8")
+        self.assertEqual(res_m2["mate_in"], 1)
+        mate2_fen = "7k/6p1/5K1P/8/8/8/8/6R1 w - - 0 1"
+        res_forced2 = chess_engine.find_best_move(mate2_fen, max_time_s=1.5, max_depth=5, use_cloud=False)
+        self.assertTrue(res_forced2["ok"])
+        self.assertIsNotNone(res_forced2["mate_in"])
+
+        # Square-delta opponent move inference immune to custom piece art
+        b_after_e4 = chess.Board("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR b KQkq - 0 1")
+        g0 = np.full((160, 160), 120, dtype=np.int16)
+        g1 = g0.copy()
+        # Simulate e7 (col=4, row=1) and e5 (col=4, row=3) piece movement
+        g1[22:38, 82:98] = 200
+        g1[62:78, 82:98] = 40
+        inferred_b = chess_engine.infer_opponent_move_from_boards(b_after_e4, g0, g1, bottom_side="white")
+        self.assertIsNotNone(inferred_b)
+        self.assertEqual(inferred_b.peek().uci(), "e7e5")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -59,7 +59,7 @@ import numpy as np
 _BAND_EDGES = (200, 400, 700, 1100, 1700, 2600, 3800, 5200, 7000)
 
 _HISTORY_S = 1.5      # how far back an echo could plausibly have been played
-_MIN_LEVEL = 0.075    # below this the mic is room noise; nothing to decide
+_MIN_LEVEL = 0.085    # below this the mic is room noise; nothing to decide
 
 # The threshold is not a tuned constant. It is placed just above essentially ALL
 # the echo this particular room has been seen to produce. Residuals measured on
@@ -75,9 +75,9 @@ _MIN_LEVEL = 0.075    # below this the mic is room noise; nothing to decide
 # quiet setup even a voice whose formants sit close to ours stands clear of the
 # echo, and in a bad one nothing reliably does. The right response to the last
 # row is to say so — not to interrupt at random.
-_MIN_USER = 0.21      # never call anything below this a voice
+_MIN_USER = 0.28      # never treat speaker bleed below this residual as a human voice
 _HEAD_Q = 97          # percentile of observed echo the threshold must clear
-_HEAD_MULT = 1.15     # ...with this much headroom above it
+_HEAD_MULT = 1.20     # ...with headroom above observed speaker echo
 
 # Above this echo floor, content separates the two poorly. Loudness cannot
 # rescue it — in exactly those rooms the echo already saturates the level meter,
@@ -258,7 +258,12 @@ class EchoGuard:
             # thing it is watching for.
             warming = len(self._residuals) < _WARMUP
             thr = self.threshold
-            speech = (not warming) and best_res >= thr
+            # When the room's speaker-to-mic echo gain is calibrated, ignore mild
+            # speaker-bleed spikes that aren't louder than expected echo * 1.35.
+            if self._seen >= 6 and best_res < 0.38 and level <= max(_MIN_LEVEL, best_level * max(0.28, self._gain) * 1.35):
+                speech = False
+            else:
+                speech = (not warming) and best_res >= thr
 
             if speech:
                 self._run += 1
@@ -433,7 +438,11 @@ def evaluate_mic_frame(
 
     if tail_active:
         if is_user_speech:
-            return MicDecision(stream=True, clear_tail=True, update_meter=True, barge_hits=0)
+            nxt_tail = int(barge_hits) + 1
+            req_tail = min(3, max(2, int(required_blocks)))
+            if nxt_tail >= req_tail:
+                return MicDecision(stream=True, clear_tail=True, update_meter=True, barge_hits=0)
+            return MicDecision(stream=False, update_meter=False, barge_hits=nxt_tail)
         return MicDecision(stream=False, update_meter=False, barge_hits=0)
 
     return MicDecision(stream=True, update_meter=True, barge_hits=0)

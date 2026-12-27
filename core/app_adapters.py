@@ -177,7 +177,10 @@ class ChromeAdapter:
     @staticmethod
     def cdp_status() -> dict[str, Any]:
         from actions.browser_control import _registry, discover_chrome_cdp
+        from memory.config_manager import get_chrome_cdp_auto_attach
 
+        if not _registry.has("chrome") and not get_chrome_cdp_auto_attach():
+            return None, "Auto-CDP attach is disabled (desktop Chrome mode active)."
         diag = discover_chrome_cdp()
         sess = _registry.get_existing("chrome")
         diag["attached"] = bool(sess is not None and getattr(sess, "_attached_cdp", False))
@@ -193,7 +196,10 @@ class ChromeAdapter:
                 return None, str(exc)
 
         from actions.browser_control import _registry, discover_chrome_cdp
+        from memory.config_manager import get_chrome_cdp_auto_attach
 
+        if not _registry.has("chrome") and not get_chrome_cdp_auto_attach():
+            return None, "Auto-CDP attach is disabled (desktop Chrome mode active)."
         diag = discover_chrome_cdp()
         if not diag.get("ok") and not _registry.has("chrome"):
             return None, str(diag.get("diagnostic") or "Normal Chrome CDP is not reachable.")
@@ -619,6 +625,21 @@ class ChromeAdapter:
             "detail": (
                 "Opened chrome://inspect/#remote-debugging in Chrome, but Chrome's security switch "
                 "needs you to click Allow / Discover checkbox inside the opened tab before CDP attaches."
+            ),
+        }
+
+    def disable_remote_debugging_desktop(self) -> dict[str, Any]:
+        """Disconnect auto-CDP session and ensure normal Chrome browsing avoids the debugging bar."""
+        from actions.browser_control import discover_chrome_cdp
+
+        diag = discover_chrome_cdp()
+        return {
+            "ok": True,
+            "cdp_auto_attach": False,
+            "cdp_still_listening": bool(diag.get("ok")),
+            "backend": "chrome_desktop",
+            "detail": (
+                "Disabled JARVIS auto-CDP attachment cleanly (normal Chrome will no longer attach Playwright debugging on Chrome commands)."
             ),
         }
 
