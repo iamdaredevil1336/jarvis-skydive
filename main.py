@@ -337,17 +337,17 @@ def _render_prompt(template: str, values: dict) -> str:
 
 def _get_api_key() -> str:
     with open(API_CONFIG_PATH, "r", encoding="utf-8") as f:
-        return json.load(f)["gemini_api_key"]
+        return str(json.load(f).get("gemini_api_key") or "").strip()
 
 
 def _gemini_usable() -> bool:
-    """A Gemini key is stored, and the user has not chosen to run without Gemini."""
+    """A valid Gemini key is stored, and the user has not chosen to run without Gemini."""
     try:
-        from memory.config_manager import load_api_keys
+        from memory.config_manager import has_valid_gemini_key, load_api_keys
         cfg = load_api_keys()
     except Exception:
         return False
-    return bool(str(cfg.get("gemini_api_key") or "").strip()) and not cfg.get("local_only")
+    return has_valid_gemini_key(cfg) and not cfg.get("local_only")
 
 
 def _load_system_prompt() -> str:
@@ -886,6 +886,8 @@ class JarvisLive:
         self._clap_wake_enabled = get_clap_wake_enabled()
         self._awake             = not self._wake_enabled
         self._wake_detector: WakeWordDetector | None = None
+        self._wake_init_lock    = threading.Lock()
+        self._wake_warm_failed  = False
         self._clap_detector: ClapDetector | None = (
             ClapDetector(
                 on_detect=self._on_clap_detected,
@@ -943,7 +945,10 @@ class JarvisLive:
         return oww or clap
 
     def _sleep_hint(self) -> str:
-        has_oww = bool(self._wake_detector and self._wake_detector.ready)
+        has_oww = bool(
+            (self._wake_detector and self._wake_detector.ready)
+            or (self._wake_enabled and wake_is_ready() and not getattr(self, "_wake_warm_failed", False))
+        )
         has_clap = bool(self._clap_wake_enabled and self._clap_detector is not None)
         if has_oww and has_clap:
             return "Say 'Hey Jarvis' or clap twice to wake me."
@@ -955,15 +960,31 @@ class JarvisLive:
         """Load the wake detector (and clap detector when enabled). Idempotent."""
         clap_ok = self._ensure_clap_detector()
         oww_ok = False
-        if wake_is_ready():
-            if self._wake_detector is None:
-                self._wake_detector = WakeWordDetector(
-                    on_detect=self._on_wake_detected,
-                    logger=lambda m: print(f"[Wake] {m}"),
-                    notify=lambda m: self.ui.write_log(f"SYS: {m}"),
-                )
-            oww_ok = True if self._wake_detector.ready else self._wake_detector.start()
+        with self._wake_init_lock:
+            if wake_is_ready():
+                if self._wake_detector is None:
+                    self._wake_detector = WakeWordDetector(
+                        on_detect=self._on_wake_detected,
+                        logger=lambda m: print(f"[Wake] {m}"),
+                        notify=lambda m: self.ui.write_log(f"SYS: {m}"),
+                    )
+                oww_ok = True if self._wake_detector.ready else self._wake_detector.start()
+        self._wake_warm_failed = bool(wake_is_ready() and not oww_ok)
         return oww_ok or clap_ok
+
+    def _warm_wake_async(self) -> None:
+        """Load OpenWakeWord off-thread so startup and Live connect are never stalled."""
+        ok = False
+        try:
+            ok = self._ensure_wake_detector()
+        except Exception:
+            ok = bool(self._ensure_clap_detector())
+        if not ok and self._wake_enabled and not self._awake:
+            self.ui.write_log(
+                "SYS: Wake word could not start — listening normally instead. "
+                "Turn WAKE WORD off and on in CONTROLS to set it up again."
+            )
+            self.wake(reason="wake detector unavailable")
 
     def _on_wake_detected(self) -> None:
         """Called from the detector thread when 'Hey Jarvis' is heard."""
@@ -2815,8 +2836,12 @@ class JarvisLive:
                         if calls:
                             self._keep_task(asyncio.create_task(_run_tool_batch()))
         except Exception as e:
-            print(f"[JARVIS] ❌ Recv: {e}")
-            traceback.print_exc()
+            err_low = str(e).lower()
+            if not self._awake and ("inactivity" in err_low or "1008" in err_low):
+                print("[JARVIS] Sleep socket closed (idle timeout) — refreshing quietly.")
+            else:
+                print(f"[JARVIS] ❌ Recv: {e}")
+                traceback.print_exc()
             raise
 
     async def _play_audio(self):
@@ -3465,13 +3490,19 @@ class JarvisLive:
         # cannot be opened at them.
         audio_devices.configure(SEND_SAMPLE_RATE, RECEIVE_SAMPLE_RATE)
 
-        # Enumerate audio devices and warm Windows OCR worker off-thread.
+        # Enumerate audio devices, warm Windows OCR, and load wake detector off-thread.
         audio_devices.prefetch()
         try:
             from core import screenview
             screenview.warm_ocr()
         except Exception:
             pass
+        if self._wake_enabled:
+            threading.Thread(
+                target=self._warm_wake_async,
+                daemon=True,
+                name="wake-detector-warm",
+            ).start()
 
         # Start dashboard (optional — needs: pip install fastapi "uvicorn[standard]" cryptography)
         try:
@@ -3506,20 +3537,42 @@ class JarvisLive:
                 # below behaves any differently.
                 self._engine_caps = self._resolve_engine_caps()
                 if self._engine_caps is None and not _gemini_usable():
-                    # Nothing can hold the conversation: Gemini has no key (or the
-                    # user chose not to use it) and no local engine is set up.
-                    # Connecting anyway failed with a bare KeyError every few
-                    # seconds and told nobody anything.
+                    # Nothing can hold the conversation: Gemini has no valid key (or
+                    # local_only was selected) and no local engine is configured yet.
+                    # If neither Setup nor Providers is currently open, prompt the user
+                    # instead of trapping JARVIS in SLEEPING forever.
+                    win = getattr(self.ui, "_win", None)
+                    setup_open = bool(getattr(win, "_overlay", None) and win._overlay.isVisible())
+                    prov_open = bool(getattr(win, "_providers_overlay", None) and win._providers_overlay.isVisible())
                     if not getattr(self, "_no_engine_said", False):
                         self._no_engine_said = True
                         self.ui.write_log(
-                            "SYS: No Gemini key and no local engine set up yet — open ⚙ → "
-                            "ENGINE & PROVIDERS and choose MY OWN SETUP, or add a Gemini key.")
+                            "SYS: No valid Gemini key and no local engine configured — opening Setup.")
+                    if not setup_open and not prov_open:
+                        self.ui.set_state("SLEEPING")
+                        self.ui.prompt_reconfig()
+                        while win is not None and not win._ready:
+                            await asyncio.sleep(0.5)
+                        self._no_engine_said = False
+                        continue
                     self.ui.set_state("SLEEPING")
-                    await asyncio.sleep(5)
+                    await asyncio.sleep(2)
                     continue
                 self._no_engine_said = False
                 config = self._build_config()
+
+                # Prepare instant wake detection (ClapDetector is 0 ms; OpenWakeWord finishes
+                # loading on its background thread without blocking Live WebSocket connect).
+                first_connect = not getattr(self, "_connected_once", False)
+                wake_ok = False
+                if self._wake_enabled:
+                    clap_ok = self._ensure_clap_detector()
+                    oww_ready_now = bool(self._wake_detector and self._wake_detector.ready)
+                    wake_ok = bool(
+                        clap_ok
+                        or oww_ready_now
+                        or (wake_is_ready() and not getattr(self, "_wake_warm_failed", False))
+                    )
 
                 # The conversation itself. `_open_session` gives back a Gemini
                 # Live session or a local pipeline wearing the same interface —
@@ -3580,16 +3633,11 @@ class JarvisLive:
                     # to sleep for good and only a button could wake it — which
                     # reads exactly as "the wake word stopped working after a
                     # restart". It stays awake now and says why.
-                    first_connect = not getattr(self, "_connected_once", False)
                     self._connected_once = True
-                    wake_ok = False
-                    if self._wake_enabled:
-                        # Off the event loop: the first model load takes seconds.
-                        wake_ok = await asyncio.to_thread(self._ensure_wake_detector)
-                        if not wake_ok:
-                            self.ui.write_log(
-                                "SYS: Wake word could not start — listening normally instead. "
-                                "Turn WAKE WORD off and on in CONTROLS to set it up again.")
+                    if self._wake_enabled and not wake_ok:
+                        self.ui.write_log(
+                            "SYS: Wake word could not start — listening normally instead. "
+                            "Turn WAKE WORD off and on in CONTROLS to set it up again.")
                     if self._wake_enabled and wake_ok and (first_connect or not self._awake):
                         self._awake = False
                         clap_det = getattr(self, "_clap_detector", None)
@@ -3663,6 +3711,10 @@ class JarvisLive:
             except SystemExit:
                 raise
             except BaseException as e:
+                if isinstance(e, asyncio.CancelledError):
+                    cur_task = asyncio.current_task()
+                    if cur_task is not None and cur_task.cancelling() > 0:
+                        raise
                 # Catches both Exception and BaseExceptionGroup (Python 3.11+
                 # TaskGroup raises BaseExceptionGroup when tasks are cancelled
                 # externally, which `except Exception` would miss, letting the
@@ -3698,6 +3750,18 @@ class JarvisLive:
                     continue
 
                 err_str = str(e)
+                _idle_sleep_drop = (not self._awake) and (
+                    "inactivity" in err_str.lower()
+                    or "1008" in err_str
+                    or any(
+                        "inactivity" in str(sub).lower() or "1008" in str(sub)
+                        for sub in getattr(e, "exceptions", ())
+                    )
+                )
+                if _idle_sleep_drop:
+                    print("[JARVIS] Idle sleep connection closed — reconnecting silently.")
+                    self._conn_backoff = 1
+                    continue
                 print(f"[JARVIS] Error ({type(e).__name__}): {e}")
                 traceback.print_exc()
 

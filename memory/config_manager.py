@@ -2,6 +2,7 @@ import copy
 import functools
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -94,6 +95,43 @@ def _read_for_write() -> dict:
         pass
     return {}
 
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def validate_gemini_api_key(key: str, *, allow_empty: bool = False) -> str | None:
+    """Return None when *key* looks like a real Gemini API key, else an error message."""
+    k = str(key or "").strip()
+    if not k:
+        return None if allow_empty else "Please enter your Google Gemini API key."
+    if _WIN_DRIVE_RE.match(k) or "\\" in k or "/" in k or "://" in k:
+        return (
+            "That looks like a file path or URL, not a Gemini API key "
+            "(copy the key from https://aistudio.google.com/app/apikey)."
+        )
+    if any(ch.isspace() for ch in k):
+        return "Gemini API keys cannot contain spaces or line breaks."
+    if len(k) < 15:
+        return "That API key looks too short — check that you copied the full key."
+    return None
+
+
+def has_valid_gemini_key(cfg: dict | None = None) -> bool:
+    data = cfg if isinstance(cfg, dict) else load_api_keys()
+    key = str(data.get("gemini_api_key") or "").strip()
+    return validate_gemini_api_key(key, allow_empty=False) is None
+
+
+def has_local_pipeline(cfg: dict | None = None) -> bool:
+    data = cfg if isinstance(cfg, dict) else load_api_keys()
+    providers = data.get("providers")
+    if not isinstance(providers, dict):
+        return False
+    if str(providers.get("mode") or "").lower() != "pipeline":
+        return False
+    pipe = providers.get("pipeline")
+    return isinstance(pipe, dict) and bool(str(pipe.get("llm") or "").strip())
+
+
 @_locked
 def save_api_keys(gemini_api_key: str, backup_api_key: str = "") -> None:
     ensure_config_dir()
@@ -102,6 +140,12 @@ def save_api_keys(gemini_api_key: str, backup_api_key: str = "") -> None:
 
     primary = (gemini_api_key or "").strip()
     backup = (backup_api_key or "").strip()
+    err_p = validate_gemini_api_key(primary, allow_empty=True)
+    if err_p:
+        raise ValueError(err_p)
+    err_b = validate_gemini_api_key(backup, allow_empty=True)
+    if err_b:
+        raise ValueError(f"Backup key invalid: {err_b}")
     data["gemini_api_key"] = primary
     if primary:
         data.pop("local_only", None)     # a key given is a choice to use Gemini again
@@ -157,7 +201,7 @@ def get_gemini_fallback_keys() -> list[str]:
     out: list[str] = []
     for item in raw if isinstance(raw, list) else []:
         k = str(item or "").strip()
-        if k and k != primary and k not in out:
+        if k and k != primary and k not in out and validate_gemini_api_key(k, allow_empty=False) is None:
             out.append(k)
     return out
 
@@ -171,13 +215,15 @@ def save_gemini_fallback_keys(keys: list[str]) -> None:
     for item in keys or []:
         k = str(item or "").strip()
         if k and k != primary and k not in cleaned:
+            err = validate_gemini_api_key(k, allow_empty=False)
+            if err:
+                raise ValueError(err)
             cleaned.append(k)
     data["gemini_fallback_keys"] = cleaned
     _write_config(data)
 
 def is_configured() -> bool:
-    key = get_gemini_key()
-    return bool(key and len(key) > 15)
+    return has_valid_gemini_key()
 
 
 def get_assistant_name() -> str:

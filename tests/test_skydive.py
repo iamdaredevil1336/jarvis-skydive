@@ -4090,52 +4090,68 @@ class JarvisSetupWizardTests(unittest.TestCase):
                 mock.patch.object(_gemini, "_KEY_FILE", cfg_file),
             ):
                 try:
+                    # Reject folder paths pasted by mistake instead of real API keys
+                    self.assertIsNotNone(config_manager.validate_gemini_api_key(str(ROOT)))
+                    self.assertIsNotNone(config_manager.validate_gemini_api_key("short"))
+                    self.assertIsNone(config_manager.validate_gemini_api_key("test-valid-primary-key-12345"))
+                    self.assertIsNone(config_manager.validate_gemini_api_key("AQ.dummy.format.0123456789"))
+                    with self.assertRaises(ValueError):
+                        jarvis_setup.save_setup_keys(str(ROOT), "", os_system="windows")
+
+                    # local_only without a local LLM pipeline must report has_local_pipeline() == False
+                    self.assertFalse(config_manager.has_local_pipeline({"local_only": True, "providers": {"mode": "gemini"}}))
+                    self.assertTrue(
+                        config_manager.has_local_pipeline({"providers": {"mode": "pipeline", "pipeline": {"llm": "ollama/qwen3:8b"}}})
+                    )
+                    self.assertFalse(config_manager.has_valid_gemini_key({"gemini_api_key": str(ROOT)}))
+
                     # Fresh setup with optional 2nd key omitted
-                    res0 = jarvis_setup.save_setup_keys("key-primary-only", "", os_system="windows")
+                    res0 = jarvis_setup.save_setup_keys("key-primary-only-12345", "", os_system="windows")
                     self.assertTrue(res0["ok"])
                     self.assertTrue(res0["has_primary"])
                     self.assertFalse(res0["has_backup"])
                     self.assertFalse(res0["local_only"])
-                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-only")
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-only-12345")
                     self.assertEqual(config_manager.get_gemini_fallback_keys(), [])
-                    self.assertEqual(_gemini.api_key(refresh=True), "key-primary-only")
+                    self.assertEqual(_gemini.api_key(refresh=True), "key-primary-only-12345")
                     self.assertEqual(_gemini.fallback_keys(), [])
 
                     # Primary + Optional 2nd Backup key
                     res = jarvis_setup.save_setup_keys(
-                        "key-primary-test",
-                        "key-backup-test",
+                        "key-primary-test-12345",
+                        "key-backup-test-12345",
                         os_system="windows",
                     )
                     self.assertTrue(res["ok"])
                     self.assertTrue(res["has_primary"])
                     self.assertTrue(res["has_backup"])
                     self.assertFalse(res["local_only"])
-                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-test")
-                    self.assertEqual(config_manager.get_gemini_fallback_keys(), ["key-backup-test"])
-                    self.assertEqual(_gemini.api_key(refresh=True), "key-primary-test")
-                    self.assertEqual(_gemini.fallback_keys(), ["key-backup-test"])
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-test-12345")
+                    self.assertEqual(config_manager.get_gemini_fallback_keys(), ["key-backup-test-12345"])
+                    self.assertEqual(_gemini.api_key(refresh=True), "key-primary-test-12345")
+                    self.assertEqual(_gemini.fallback_keys(), ["key-backup-test-12345"])
 
                     # Updating primary while leaving backup blank keeps existing backup key intact
-                    res2 = jarvis_setup.save_setup_keys("key-primary-rotated", "", os_system="windows")
+                    res2 = jarvis_setup.save_setup_keys("key-primary-rotated-123", "", os_system="windows")
                     self.assertTrue(res2["has_primary"])
                     self.assertTrue(res2["has_backup"])
-                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-rotated")
-                    self.assertEqual(config_manager.get_gemini_fallback_keys(), ["key-backup-test"])
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-rotated-123")
+                    self.assertEqual(config_manager.get_gemini_fallback_keys(), ["key-backup-test-12345"])
 
                     # Adding only a 2nd backup key preserves existing primary key
-                    res3 = jarvis_setup.save_setup_keys("", "key-backup-added", os_system="windows")
+                    res3 = jarvis_setup.save_setup_keys("", "key-backup-added-12345", os_system="windows")
                     self.assertTrue(res3["has_primary"])
                     self.assertTrue(res3["has_backup"])
-                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-rotated")
+                    self.assertEqual(config_manager.get_gemini_key(), "key-primary-rotated-123")
                     self.assertEqual(
                         config_manager.get_gemini_fallback_keys(),
-                        ["key-backup-added", "key-backup-test"],
+                        ["key-backup-added-12345", "key-backup-test-12345"],
                     )
                 finally:
                     _gemini.api_key(refresh=True)
 
-        # 3. SetupOverlay Qt widget exposes Google AI Studio clickable link & optional key2 signal
+        # 3. SetupOverlay Qt widget exposes Google AI Studio clickable link, Show/Hide toggle & path rejection
+        from PyQt6.QtWidgets import QLineEdit
         app = QApplication.instance() or QApplication([])
         _ = app
         overlay = SetupOverlay()
@@ -4147,17 +4163,30 @@ class JarvisSetupWizardTests(unittest.TestCase):
             self.assertTrue(link_labels, "SetupOverlay missing Google AI Studio link label")
             self.assertTrue(link_labels[0].openExternalLinks())
 
+            self.assertEqual(overlay._key_input.echoMode(), QLineEdit.EchoMode.Password)
+            overlay._key1_eye.click()
+            self.assertEqual(overlay._key_input.echoMode(), QLineEdit.EchoMode.Normal)
+            overlay._key1_eye.click()
+            self.assertEqual(overlay._key_input.echoMode(), QLineEdit.EchoMode.Password)
+
             emitted: list[tuple[str, str, str]] = []
             overlay.done_keys.connect(lambda k1, k2, os_n: emitted.append((k1, k2, os_n)))
-            overlay._key_input.setText("qt-primary")
-            overlay._key2_input.setText("qt-backup")
+
+            # Folder path pasted by accident must be blocked cleanly without emitting
+            overlay._key_input.setText(str(ROOT))
             overlay._submit()
-            overlay._key_input.setText("qt-only")
+            self.assertEqual(len(emitted), 0)
+            self.assertFalse(overlay._err_lbl.isHidden())
+
+            overlay._key_input.setText("qt-primary-valid-key-12345")
+            overlay._key2_input.setText("qt-backup-valid-key-12345")
+            overlay._submit()
+            overlay._key_input.setText("qt-only-valid-key-123456")
             overlay._key2_input.setText("")
             overlay._submit()
             self.assertEqual(len(emitted), 2)
-            self.assertEqual(emitted[0][:2], ("qt-primary", "qt-backup"))
-            self.assertEqual(emitted[1][:2], ("qt-only", ""))
+            self.assertEqual(emitted[0][:2], ("qt-primary-valid-key-12345", "qt-backup-valid-key-12345"))
+            self.assertEqual(emitted[1][:2], ("qt-only-valid-key-123456", ""))
         finally:
             overlay.deleteLater()
 

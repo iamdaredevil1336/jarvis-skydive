@@ -53,12 +53,22 @@ def save_setup_keys(
     k1 = (primary_key or "").strip()
     k2 = (backup_key or "").strip()
 
+    if not local_only:
+        err1 = config_manager.validate_gemini_api_key(k1, allow_empty=True)
+        if err1:
+            raise ValueError(err1)
+        err2 = config_manager.validate_gemini_api_key(k2, allow_empty=True)
+        if err2:
+            raise ValueError(f"Backup Key #2 invalid: {err2}")
+
     existing = config_manager.load_api_keys()
-    had_primary = bool(str(existing.get("gemini_api_key") or "").strip())
+    had_primary = config_manager.has_valid_gemini_key(existing)
 
     fields: dict = {"os_system": os_val}
     if local_only:
         fields["local_only"] = True
+        if not had_primary:
+            fields["gemini_api_key"] = ""
         config_manager.update_config(**fields)
     else:
         fields["local_only"] = False
@@ -80,7 +90,7 @@ def save_setup_keys(
         "ok": True,
         "os_system": os_val,
         "local_only": bool(final_cfg.get("local_only", False)),
-        "has_primary": bool(str(final_cfg.get("gemini_api_key") or "").strip()) or had_primary,
+        "has_primary": config_manager.has_valid_gemini_key(final_cfg) or had_primary,
         "has_backup": bool(config_manager.get_gemini_fallback_keys()),
     }
 
@@ -121,7 +131,7 @@ def download_required_files(
 def _has_saved_primary() -> tuple[bool, bool]:
     try:
         from memory import config_manager
-        has_p = bool(str(config_manager.get_gemini_key() or "").strip())
+        has_p = config_manager.has_valid_gemini_key()
         has_b = bool(config_manager.get_gemini_fallback_keys())
         return has_p, has_b
     except Exception:
@@ -318,6 +328,8 @@ def _run_tk_gui() -> int:
     )
 
     def _start_setup() -> None:
+        from memory import config_manager
+
         k1 = key1_var.get().strip()
         k2 = key2_var.get().strip()
         local_only = bool(local_only_var.get())
@@ -330,7 +342,24 @@ def _run_tk_gui() -> int:
             key1_ent.focus_set()
             return
 
-        res = save_setup_keys(k1, k2, local_only=local_only)
+        if not local_only:
+            err1 = config_manager.validate_gemini_api_key(k1, allow_empty=has_p)
+            if err1:
+                messagebox.showwarning("Invalid Primary Gemini Key", err1)
+                key1_ent.focus_set()
+                return
+            err2 = config_manager.validate_gemini_api_key(k2, allow_empty=True)
+            if err2:
+                messagebox.showwarning("Invalid Backup Gemini Key #2", err2)
+                key2_ent.focus_set()
+                return
+
+        try:
+            res = save_setup_keys(k1, k2, local_only=local_only)
+        except Exception as exc:
+            messagebox.showwarning("Invalid API Key", str(exc))
+            key1_ent.focus_set()
+            return
         install_btn.configure(state="disabled", text="Downloading Required Files...")
         status_var.set("Installing Python dependencies & Playwright browsers (this may take a few minutes)...")
         pbar.start(12)
@@ -381,24 +410,38 @@ def _run_tk_gui() -> int:
 
 
 def _run_cli() -> int:
+    from memory import config_manager
+
     print("=== JARVIS Mark LVIII Setup ===")
     print(f"Get your free Google Gemini API key here:\n  {GEMINI_API_KEY_URL}\n")
     if input("Open Google AI Studio in your browser now? [y/N]: ").strip().lower() in ("y", "yes"):
         open_api_key_page()
 
     has_p, has_b = _has_saved_primary()
-    hint1 = " (leave blank to keep existing)" if has_p else " (or leave blank for local-only mode)"
-    k1 = input(f"Enter Gemini API Key #1 [Primary]{hint1}: ").strip()
     local_only = False
-    if not k1 and not has_p:
-        local_only = input("Continue without Gemini key in Local Models Only mode? [y/N]: ").strip().lower() in ("y", "yes")
-        if not local_only:
-            print("Setup cancelled — a primary key or local-only mode is required.")
-            return 1
+    while True:
+        hint1 = " (leave blank to keep existing)" if has_p else " (or leave blank for local-only mode)"
+        k1 = input(f"Enter Gemini API Key #1 [Primary]{hint1}: ").strip()
+        if not k1 and not has_p:
+            local_only = input("Continue without Gemini key in Local Models Only mode? [y/N]: ").strip().lower() in ("y", "yes")
+            if not local_only:
+                print("Setup cancelled — a primary key or local-only mode is required.")
+                return 1
+            break
+        err1 = config_manager.validate_gemini_api_key(k1, allow_empty=has_p)
+        if not err1:
+            break
+        print(f"[!] {err1}")
+
     k2 = ""
     if not local_only:
         hint2 = " (optional, keeps existing if blank)" if has_b else " (optional — press Enter to skip)"
-        k2 = input(f"Enter Gemini API Key #2 [Backup/Better Working]{hint2}: ").strip()
+        while True:
+            k2 = input(f"Enter Gemini API Key #2 [Backup/Better Working]{hint2}: ").strip()
+            err2 = config_manager.validate_gemini_api_key(k2, allow_empty=True)
+            if not err2:
+                break
+            print(f"[!] {err2}")
 
     res = save_setup_keys(k1, k2, local_only=local_only)
     print(f"Saved config/api_keys.json (primary={res['has_primary']}, backup={res['has_backup']}, os={res['os_system']}).")

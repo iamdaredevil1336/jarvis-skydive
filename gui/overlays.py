@@ -62,6 +62,8 @@ class _HudOverlay(QWidget):
 class SetupOverlay(_HudOverlay):
     done = pyqtSignal(str, str)
     done_keys = pyqtSignal(str, str, str)
+    _OW = 480
+    _OH = 560
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -112,31 +114,61 @@ class SetupOverlay(_HudOverlay):
 
         layout.addWidget(_lbl("GEMINI API KEY #1 (PRIMARY)", 8, color=C.TEXT_DIM,
                                align=Qt.AlignmentFlag.AlignLeft))
-        self._key_input = QLineEdit()
-        self._key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key_input.setPlaceholderText("AIza… (primary Gemini API key)")
-        self._key_input.setFont(hud_font(10))
-        self._key_input.setFixedHeight(32)
-        self._key_input.setStyleSheet(f"""
+        self._key_base_ss = f"""
             QLineEdit {{
                 background: #000d12; color: {C.TEXT};
                 border: 1px solid {C.BORDER}; border-radius: 3px; padding: 4px 8px;
             }}
             QLineEdit:focus {{ border: 1px solid {C.PRI}; }}
-        """)
-        layout.addWidget(self._key_input)
+        """
+
+        def _make_key_row(placeholder: str, height: int) -> tuple[QLineEdit, QPushButton]:
+            row = QHBoxLayout(); row.setSpacing(6)
+            edit = QLineEdit()
+            edit.setEchoMode(QLineEdit.EchoMode.Password)
+            edit.setPlaceholderText(placeholder)
+            edit.setFont(hud_font(9 if height < 32 else 10))
+            edit.setFixedHeight(height)
+            edit.setStyleSheet(self._key_base_ss)
+            eye = QPushButton("Show")
+            eye.setFont(hud_font(8, QFont.Weight.Bold))
+            eye.setFixedSize(56, height)
+            eye.setCursor(Qt.CursorShape.PointingHandCursor)
+            eye.setStyleSheet(f"""
+                QPushButton {{
+                    background: #000d12; color: {C.TEXT_DIM};
+                    border: 1px solid {C.BORDER}; border-radius: 3px;
+                }}
+                QPushButton:hover {{ color: {C.PRI}; border: 1px solid {C.PRI}; }}
+            """)
+
+            def _toggle(_checked=False, e=edit, b=eye):
+                vis = e.echoMode() == QLineEdit.EchoMode.Normal
+                e.setEchoMode(QLineEdit.EchoMode.Password if vis else QLineEdit.EchoMode.Normal)
+                b.setText("Show" if vis else "Hide")
+
+            eye.clicked.connect(_toggle)
+            row.addWidget(edit, 1)
+            row.addWidget(eye)
+            layout.addLayout(row)
+            return edit, eye
+
+        self._key_input, self._key1_eye = _make_key_row("AIza… / AQ… (primary Gemini API key)", 32)
         layout.addSpacing(4)
 
         layout.addWidget(_lbl("GEMINI API KEY #2 (OPTIONAL — BACKUP FOR BETTER STABILITY)", 8, color=C.TEXT_DIM,
                                align=Qt.AlignmentFlag.AlignLeft))
-        self._key2_input = QLineEdit()
-        self._key2_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._key2_input.setPlaceholderText("Optional 2nd Gemini key for automatic 429 quota failover")
-        self._key2_input.setFont(hud_font(9))
-        self._key2_input.setFixedHeight(30)
-        self._key2_input.setStyleSheet(self._key_input.styleSheet())
-        layout.addWidget(self._key2_input)
-        layout.addSpacing(8)
+        self._key2_input, self._key2_eye = _make_key_row("Optional 2nd Gemini key for automatic 429 quota failover", 30)
+        layout.addSpacing(6)
+
+        self._err_lbl = QLabel("")
+        self._err_lbl.setWordWrap(True)
+        self._err_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        self._err_lbl.setFont(hud_font(8, QFont.Weight.Bold))
+        self._err_lbl.setStyleSheet(f"color: {C.RED}; background: transparent;")
+        self._err_lbl.hide()
+        layout.addWidget(self._err_lbl)
+        layout.addSpacing(4)
 
         sep2 = QFrame(); sep2.setFrameShape(QFrame.Shape.HLine)
         sep2.setStyleSheet(f"color: {C.BORDER};"); layout.addWidget(sep2)
@@ -216,14 +248,31 @@ class SetupOverlay(_HudOverlay):
                 """)
 
     def _submit(self):
+        from memory.config_manager import validate_gemini_api_key
+
         key = self._key_input.text().strip()
         key2 = self._key2_input.text().strip()
-        if not key:
+        self._key_input.setStyleSheet(self._key_base_ss)
+        self._key2_input.setStyleSheet(self._key_base_ss)
+
+        err1 = validate_gemini_api_key(key, allow_empty=False)
+        if err1:
             self._key_input.setStyleSheet(
-                self._key_input.styleSheet() +
-                f" QLineEdit {{ border: 1px solid {C.RED}; }}"
+                self._key_base_ss + f" QLineEdit {{ border: 1px solid {C.RED}; }}"
             )
+            self._err_lbl.setText(err1)
+            self._err_lbl.show()
             return
+        err2 = validate_gemini_api_key(key2, allow_empty=True)
+        if err2:
+            self._key2_input.setStyleSheet(
+                self._key_base_ss + f" QLineEdit {{ border: 1px solid {C.RED}; }}"
+            )
+            self._err_lbl.setText(f"Backup Key #2: {err2}")
+            self._err_lbl.show()
+            return
+
+        self._err_lbl.hide()
         self.done.emit(key, self._sel_os)
         self.done_keys.emit(key, key2, self._sel_os)
 

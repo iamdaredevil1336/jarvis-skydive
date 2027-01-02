@@ -1170,10 +1170,10 @@ class MainWindow(QMainWindow):
         self._fit_side_columns()
         cw = self.centralWidget()
         if self._overlay and self._overlay.isVisible():
-            ow, oh = 460, 390
+            ow, oh = SetupOverlay._OW, min(SetupOverlay._OH, max(320, cw.height() - 16))
             self._overlay.setGeometry(
-                (cw.width()  - ow) // 2,
-                (cw.height() - oh) // 2,
+                max(0, (cw.width()  - ow) // 2),
+                max(0, (cw.height() - oh) // 2),
                 ow, oh,
             )
         if self._remote_overlay and self._remote_overlay.isVisible():
@@ -3310,21 +3310,24 @@ class MainWindow(QMainWindow):
             self._state_chip.set_state(state)
 
     def _check_config(self) -> bool:
+        from memory.config_manager import has_local_pipeline, has_valid_gemini_key
+
         d = _read_full_config()
         if not d.get("os_system"):
             return False
-        providers = d.get("providers") if isinstance(d.get("providers"), dict) else {}
-        # A Gemini key, or a choice to run without one: a local engine needs no key.
-        return bool(d.get("gemini_api_key") or d.get("local_only")
-                    or str(providers.get("mode") or "").lower() == "pipeline")
+        # Require either an actually valid Gemini key (not local_only) OR a configured local LLM pipeline.
+        return (has_valid_gemini_key(d) and not d.get("local_only")) or has_local_pipeline(d)
 
     def _show_setup(self):
+        if self._overlay and self._overlay.isVisible():
+            self._overlay.raise_()
+            return
         ov = SetupOverlay(self.centralWidget())
         cw = self.centralWidget()
-        ow, oh = 470, 515
+        ow, oh = SetupOverlay._OW, min(SetupOverlay._OH, max(320, cw.height() - 16))
         ov.setGeometry(
-            (cw.width()  - ow) // 2,
-            (cw.height() - oh) // 2,
+            max(0, (cw.width()  - ow) // 2),
+            max(0, (cw.height() - oh) // 2),
             ow, oh,
         )
         ov.done_keys.connect(self._on_setup_done_keys)
@@ -3332,22 +3335,20 @@ class MainWindow(QMainWindow):
         self._overlay = ov
 
     def _on_setup_done_keys(self, key: str, key2: str, os_name: str):
-        from memory.config_manager import save_gemini_fallback_keys, update_config
-        fields = {"os_system": os_name, "local_only": not key}
+        from memory.config_manager import has_valid_gemini_key, save_api_keys, update_config
+
         if key:
-            fields["gemini_api_key"] = key
-        update_config(**fields)
-        if key2 and key2 != key:
-            save_gemini_fallback_keys([key2])
+            update_config(os_system=os_name, local_only=False)
+            save_api_keys(key, key2)
+        else:
+            fields: dict = {"os_system": os_name, "local_only": True}
+            if not has_valid_gemini_key():
+                fields["gemini_api_key"] = ""
+            update_config(**fields)
         self._finalize_setup(key, os_name)
 
     def _on_setup_done(self, key: str, os_name: str):
-        from memory.config_manager import update_config
-        fields = {"os_system": os_name, "local_only": not key}
-        if key:
-            fields["gemini_api_key"] = key
-        update_config(**fields)
-        self._finalize_setup(key, os_name)
+        self._on_setup_done_keys(key, "", os_name)
 
     def _finalize_setup(self, key: str, os_name: str):
         try:

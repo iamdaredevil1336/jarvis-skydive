@@ -35,8 +35,10 @@ The wizard gives you:
 3. 📦 Automatic installation of OS-specific dependencies & Playwright browsers (`setup.py`).
 
 Launch JARVIS:
+- **Windows:** Double-click **`JARVIS.bat`** *(auto-selects Python 3.11–3.14 with installed packages, bypassing the Windows Store stub)*
+- **CLI / macOS / Linux:**
 ```bash
-python main.py
+py main.py             # Windows (or python3 main.py on macOS / Linux)
 ```
 
 ### Option B — Manual CLI or 100% Local Mode
@@ -111,7 +113,7 @@ Always boots **OFF** on launch. Pick how hands-on JARVIS should be per task:
 
 | Path | Role |
 | :--- | :--- |
-| `JARVIS_Setup.bat` · `jarvis_setup.py` · `setup.py` | Double-click Windows launcher, GUI/CLI 2-key setup wizard, OS-aware package installer |
+| `JARVIS.bat` · `JARVIS_Setup.bat` · `jarvis_setup.py` · `setup.py` | Double-click Windows launchers, GUI/CLI 2-key setup wizard, OS-aware package installer |
 | `main.py` · `ui.py` | Live session coordinator, audio/wake/confirmation pipeline, `JarvisUI` bridge |
 | `gui/` | PyQt6 Command HUD, 3D reactor, holographic face, `SkydiveAnnotationOverlay` & dual AI cursor |
 | `core/` | Skydive engine (`skydive*.py`), UIA/OCR perception, DPI-safe `screenact`, `chess_engine`, `confirm`, `echo`, `wake_word`, `tasks/`, `routines/` |
@@ -126,6 +128,7 @@ Always boots **OFF** on launch. Pick how hands-on JARVIS should be per task:
 
 ```text
 Mark-LVIII/
+├── JARVIS.bat                    # Windows 1-click launcher (picks verified Python & starts main.py)
 ├── JARVIS_Setup.bat              # Windows 1-click setup launcher
 ├── jarvis_setup.py               # GUI + CLI setup wizard (AI Studio link, 2 Gemini keys, installer)
 ├── setup.py                      # OS-aware pip + Playwright installer
